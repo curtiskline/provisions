@@ -7,7 +7,13 @@ Provisions is for a small household that wants to own its list. You deploy your 
 Cloudflare account. There is no hosted service and no sign-up page: the people who can sign in are
 the addresses you list.
 
-![The shopping list: lines to buy, with checked lines below](docs/screenshots/list.png)
+<p align="center">
+  <img src="docs/screenshots/list.png" width="230" alt="The shopping list: lines to buy, with checked lines below">
+  &nbsp;
+  <img src="docs/screenshots/add.png" width="230" alt="The Add screen: the grid of regular items and the search box">
+  &nbsp;
+  <img src="docs/screenshots/paste.png" width="230" alt="Pasted lines being reviewed before they are added">
+</p>
 
 ## What it does
 
@@ -15,14 +21,8 @@ the addresses you list.
 - Keeps working offline. Changes wait on the phone and are sent when there is a connection.
 - Add by tapping. The grid shows what you buy most, in fixed positions. It starts empty and fills as
   you buy, or from an import. Search finds anything bought before.
-
-![The Add screen: the grid of regular items and the search box](docs/screenshots/add.png)
-
 - Paste a list of ingredients or notes. Each line is split into an item and a note, and you check
   the result before it is added.
-
-![Pasted lines being reviewed before they are added](docs/screenshots/paste.png)
-
 - Installs to the home screen on iPhone and Android. It is a web app, not a store app.
 - Sign-in is a six-digit code sent by email to an address on your list. There are no passwords.
 - Imports a Todoist export, so the grid starts out knowing what you buy.
