@@ -156,8 +156,10 @@ test("what the screen shows is on disk: an add, check, un-check, edit and remove
   await expect(a.list.openLine(item)).toBeVisible();
   await backOnline();
 
-  // A check.
+  // A check. The network goes first: the test then asserts that the check is still waiting to be
+  // sent, and with the network up it sometimes reached the server before the reload.
   await slowCommits(a.page, 400);
+  await a.context.setOffline(true);
   await a.list.check(item);
   await reloadOffline();
   await expect(a.list.checkedLine(item)).toBeVisible();
