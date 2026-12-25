@@ -1,0 +1,1116 @@
+// The deployer's admin tool. Plain Node 24 TypeScript, no dependencies:
+//
+//   node scripts/admin.ts import <csv> [--timezone <zone>] [--dry-run] [--wipe] [--warm-up <trips>] [--report <file>]
+//   node scripts/admin.ts export [--out <file>]
+//   node scripts/admin.ts restore <export-file>
+//   node scripts/admin.ts check
+//   node scripts/admin.ts rekey
+//   node scripts/admin.ts end-sessions <address>
+//   node scripts/admin.ts sign-in-code <address>
+//
+// Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
+// (https only; plain http for localhost and 127.0.0.1) with the admin token from the owner-only
+// token FILE ($XDG_CONFIG_HOME/provisions/admin-token, else ~/.config/provisions/admin-token),
+// which is the recommended way, or from PROVISIONS_ADMIN_TOKEN. The token is never taken from a
+// command-line argument, never printed, and scrubbed from every message this tool writes.
+//
+// Household data (the CSV, export files, the merge report) is never read from or written inside this
+// repository. Files this tool writes go to a per-user data folder ($XDG_DATA_HOME/provisions, else
+// ~/.local/share/provisions, mode 0700) with mode 0600, under a timestamped name, and never replace
+// an existing file.
+//
+// Nothing the server or a file says is trusted: every answer is checked by shape before it is used
+// or printed, every paging loop is bounded, and everything this tool prints passes through one
+// output path that removes the token and replaces control characters (terminal escape sequences,
+// clipboard writes, forged lines) with "?".
+//
+// A restore or import is validated in full, and every batch built, BEFORE the first request: a
+// wipe never starts for a file the server would then refuse.
+//
+// Run it only yourself, against your own deployment; its output is not for pull requests or issues.
+//
+// The logic is in `main(argv, env, deps)`, which returns an exit code and writes through injected
+// functions, so the tests drive it with a fake `fetch` and never touch a network.
+
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  buildExportFile,
+  CHECK_PAGE_ROWS,
+  EXPORT_PAGE_ROWS,
+  EXPORT_TABLES,
+  type ExportFile,
+  type ExportRows,
+  ID_PATTERN,
+  type ImportBatch,
+  type ImportRows,
+  MAX_FILE_ROWS,
+  parseExportText,
+  splitIntoBatches,
+  validateRows,
+} from "../shared/export-format.ts";
+import { CHECK_PHASES } from "../shared/invariants.ts";
+import { MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
+import { DEFAULT_WARM_UP_TRIPS, formatReplay, replay } from "./import/replay.ts";
+import { formatCounts, formatMergeReport, planImport } from "./import/tasks-csv.ts";
+
+// ---- dependencies ------------------------------------------------------------------------------
+
+export interface Deps {
+  fetch: typeof fetch;
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+  now: () => Date;
+  sleep: (ms: number) => Promise<void>;
+  /** The repository folder: nothing is read from or written inside it. */
+  repoRoot: string;
+  /** Writes ALL of `text` to an open file and forces it to disk before returning. */
+  writeFd: (fd: number, text: string) => void;
+}
+
+const defaultDeps = (): Deps => ({
+  fetch: (input, init) => fetch(input, init),
+  stdout: (text) => process.stdout.write(text),
+  stderr: (text) => process.stderr.write(text),
+  now: () => new Date(),
+  sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+  repoRoot: resolve(import.meta.dirname, ".."),
+  // writeFileSync on a descriptor loops until every byte is written (a plain writeSync may write
+  // less than it was given); fsync makes the bytes durable before a wipe is allowed to start.
+  writeFd: (fd, text) => {
+    writeFileSync(fd, text);
+    fsyncSync(fd);
+  },
+});
+
+/** A failure whose message is safe to show (it never carries household content or the token). */
+export class ToolError extends Error {}
+
+type Env = Record<string, string | undefined>;
+
+const USAGE = `Usage: node scripts/admin.ts <command> [options]
+
+  init
+  import <csv> [--timezone <zone>] [--dry-run] [--wipe] [--warm-up <trips>] [--report <file>]
+  export [--out <file>]
+  restore <export-file>
+  check
+  rekey
+  end-sessions <address>
+  sign-in-code <address>
+
+Common: --url <deployment URL> (or PROVISIONS_URL).
+
+The admin token: keep it in the token FILE ~/.config/provisions/admin-token (mode 600, in a folder
+only you can write, one line). That is the recommended way. PROVISIONS_ADMIN_TOKEN also works, but
+an environment variable is visible to every process you start. The token is never accepted on the
+command line.
+
+The address you give sign-in-code and end-sessions is part of the command line, so it appears in
+your shell history.
+`;
+
+const CLOUD_REMINDER =
+  "Reminder: keep this file out of cloud-synced folders (iCloud Drive, Dropbox, OneDrive, Google Drive).";
+
+// ---- limits on what the server can make this tool do -------------------------------------------
+
+/**
+ * The most bytes read from one answer. A page of 200 rows is about 60 to 120 KB in practice (a row
+ * is a few hundred bytes); even 200 rows of 80 KB each, far past anything a household produces,
+ * fit. 16 MiB is therefore about a hundred times a normal page, and still small enough that a
+ * hostile or broken server cannot make the tool buffer something huge.
+ */
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** The most pages one export or check may read (a page is 100 to 200 rows; the row cap is lower). */
+export const MAX_PAGES = 10_000;
+/** The most wipe calls in one run, and the most rows it may report deleted. */
+export const MAX_WIPE_CALLS = 10_000;
+export const MAX_WIPE_ROWS = 5_000_000;
+/** The biggest input file (CSV or export) the tool will read. */
+export const MAX_INPUT_BYTES = 256 * 1024 * 1024;
+
+// ---- what may be printed -----------------------------------------------------------------------
+
+/**
+ * C0 and C1 controls except newline, DEL, the bidirectional and zero-width controls
+ * (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069) and the line and paragraph separators.
+ */
+const UNSAFE_TEXT =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+  /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/** Text safe to show or save as a report: unsafe characters become "?". */
+export const printable = (text: string): string => text.replace(UNSAFE_TEXT, "?");
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** An ID from the server, for printing: only IDs in the app's alphabet are shown. */
+const shownId = (value: unknown): string =>
+  typeof value === "string" && ID_PATTERN.test(value) ? value : "<invalid id>";
+
+const KIND = /^[a-z-]{1,40}$/;
+const CODE = /^\d{4,10}$/;
+
+// ---- paths -------------------------------------------------------------------------------------
+
+const homeOf = (env: Env): string => env.HOME || homedir();
+
+/**
+ * True when `target` is the folder `root` or anywhere under it. Both must be real paths. A sibling
+ * whose name merely starts with two dots ("..data") is NOT outside: only ".." itself is.
+ */
+export function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  const outside = rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  return !outside;
+}
+
+/** Path segments that mean "synced to a cloud service". Cheap and exact; not exhaustive. */
+const CLOUD_SEGMENTS = [
+  ["Library", "Mobile Documents"],
+  ["Library", "CloudStorage"],
+];
+const CLOUD_FOLDERS = /^(Dropbox|OneDrive.*|iCloud Drive.*|Google Drive.*|Box Sync|Box)$/;
+
+function cloudSynced(real: string): boolean {
+  const parts = real.split(sep);
+  if (parts.some((part) => CLOUD_FOLDERS.test(part))) return true;
+  return CLOUD_SEGMENTS.some((pair) =>
+    parts.some((part, i) => part === pair[0] && parts[i + 1] === pair[1]),
+  );
+}
+
+/**
+ * The real path, with the case the disk stores: on a case-insensitive volume (the macOS default)
+ * "/Repo/x" and "/repo/x" are one file, and only the native realpath says which spelling is real.
+ */
+const realPath = (path: string): string => realpathSync.native(path);
+
+function realRoot(deps: Deps): string {
+  return realPath(deps.repoRoot);
+}
+
+/** The real path of a file to READ. Refused when it is missing or inside the repository. */
+function readablePath(file: string, deps: Deps): string {
+  let real: string;
+  try {
+    real = realPath(resolve(file));
+  } catch {
+    throw new ToolError("that file does not exist or cannot be read");
+  }
+  if (isInside(realRoot(deps), real)) {
+    throw new ToolError(
+      "refusing to read household data from inside the repository; move the file outside it",
+    );
+  }
+  const info = statSync(real);
+  if (!info.isFile()) throw new ToolError("that path is not a file");
+  if (info.size > MAX_INPUT_BYTES) throw new ToolError("that file is too large to read");
+  return real;
+}
+
+/** Makes (if needed) and checks the default per-user data folder. */
+function dataDir(env: Env, deps: Deps): string {
+  const base =
+    env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME)
+      ? env.XDG_DATA_HOME
+      : join(homeOf(env), ".local", "share");
+  const dir = join(base, "provisions");
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const real = realPath(dir);
+  if (isInside(realRoot(deps), real)) {
+    throw new ToolError("the data folder is inside the repository; set XDG_DATA_HOME elsewhere");
+  }
+  const mode = statSync(real).mode;
+  if ((mode & 0o077) !== 0) {
+    throw new ToolError("the data folder is accessible to other users; run chmod 700 on it");
+  }
+  return real;
+}
+
+/**
+ * Creates a NEW file (never replacing one) with mode 0600, writes ALL the text and forces it to
+ * disk. `file` is an explicit path, or undefined for the default folder with a timestamped name.
+ * Returns the path. A file that could not be written completely is removed and is an error, so a
+ * caller never goes on (for instance to a wipe) believing a copy exists.
+ */
+function writeNewFile(
+  file: string | undefined,
+  stem: string,
+  text: string,
+  env: Env,
+  deps: Deps,
+): string {
+  const stamp = deps
+    .now()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+  const candidates: string[] = [];
+  let directory: string;
+  if (file === undefined) {
+    directory = dataDir(env, deps);
+    candidates.push(join(directory, `${stem}-${stamp}.json`));
+    for (let n = 2; n <= 20; n++) candidates.push(join(directory, `${stem}-${stamp}-${n}.json`));
+  } else {
+    const absolute = resolve(file);
+    try {
+      directory = realPath(dirname(absolute));
+    } catch {
+      throw new ToolError("the folder for that output file does not exist");
+    }
+    candidates.push(join(directory, basename(absolute)));
+  }
+  const root = realRoot(deps);
+  if (isInside(root, directory) || candidates.some((candidate) => isInside(root, candidate))) {
+    throw new ToolError(
+      "refusing to write household data inside the repository; choose a folder outside it",
+    );
+  }
+  if (cloudSynced(directory)) {
+    throw new ToolError("refusing to write household data into a cloud-synced folder");
+  }
+  for (const candidate of candidates) {
+    let fd: number;
+    try {
+      // "wx": create only, and never follow a link at the final component. The mode is set at creation.
+      fd = openSync(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw new ToolError("could not create the output file");
+    }
+    try {
+      deps.writeFd(fd, text);
+    } catch {
+      closeSync(fd);
+      try {
+        unlinkSync(candidate);
+      } catch {
+        // nothing more can be done
+      }
+      throw new ToolError("could not write the output file completely");
+    }
+    closeSync(fd);
+    return candidate;
+  }
+  throw new ToolError("refusing to overwrite an existing file");
+}
+
+// ---- token and target --------------------------------------------------------------------------
+
+/** One trailing line break is trimmed; anything else that is whitespace is refused. */
+function cleanToken(raw: string): string {
+  const token = raw.replace(/\r?\n$/, "");
+  if (/\s/.test(token)) {
+    throw new ToolError(
+      "the admin token contains a space or line break; it must be one line with nothing else on it",
+    );
+  }
+  if (token.length < MIN_ADMIN_TOKEN_LENGTH) {
+    throw new ToolError(`the admin token must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters`);
+  }
+  return token;
+}
+
+function readToken(env: Env): string {
+  const fromEnv = env.PROVISIONS_ADMIN_TOKEN;
+  if (fromEnv) return cleanToken(fromEnv);
+  const base =
+    env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME)
+      ? env.XDG_CONFIG_HOME
+      : join(homeOf(env), ".config");
+  const file = join(base, "provisions", "admin-token");
+  let info: ReturnType<typeof statSync>;
+  try {
+    info = statSync(file);
+  } catch {
+    throw new ToolError(
+      "no admin token: create ~/.config/provisions/admin-token (mode 600) or set PROVISIONS_ADMIN_TOKEN",
+    );
+  }
+  if (!info.isFile()) throw new ToolError("the admin token path is not a file");
+  if ((info.mode & 0o077) !== 0) {
+    throw new ToolError("the admin token file is readable by others; run chmod 600 on it");
+  }
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+    throw new ToolError("the admin token file belongs to another user");
+  }
+  // Anyone who can write the folder can swap the file for another.
+  if ((statSync(dirname(file)).mode & 0o022) !== 0) {
+    throw new ToolError(
+      "the folder holding the admin token file is writable by others; run chmod 700 on it",
+    );
+  }
+  return cleanToken(readFileSync(file, "utf8"));
+}
+
+export function parseTarget(text: string | undefined): URL {
+  if (!text) throw new ToolError("no deployment: pass --url or set PROVISIONS_URL");
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ToolError("the deployment URL is not a valid URL");
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+    throw new ToolError("the deployment must be an https URL (http is allowed only for localhost)");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new ToolError("the deployment URL must not contain credentials");
+  }
+  if ((url.pathname !== "/" && url.pathname !== "") || url.search !== "" || url.hash !== "") {
+    throw new ToolError("the deployment URL must be just the origin, such as https://example.com");
+  }
+  return url;
+}
+
+// ---- the HTTP client ---------------------------------------------------------------------------
+
+type Json = Record<string, unknown>;
+interface Reply {
+  status: number;
+  body: Json;
+}
+
+/** The body as text, never holding more than `max` bytes. */
+async function readText(response: Response, max: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > max) {
+    await response.body?.cancel();
+    throw new ToolError("the server's answer is larger than this tool will read");
+  }
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      throw new ToolError("the server's answer is larger than this tool will read");
+    }
+    parts.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+class Client {
+  private readonly base: URL;
+  private readonly token: string;
+  private readonly deps: Deps;
+  constructor(base: URL, token: string, deps: Deps) {
+    this.base = base;
+    this.token = token;
+    this.deps = deps;
+  }
+
+  /** POSTs JSON. Network failures and 5xx answers are retried (the calls are all safe to repeat). */
+  async post(path: string, body: unknown, retries = 3): Promise<Reply> {
+    const url = new URL(path, this.base);
+    for (let attempt = 0; ; attempt++) {
+      let response: Response;
+      try {
+        response = await this.deps.fetch(url, {
+          method: "POST",
+          redirect: "error", // never follow a redirect: the token must go to this host only
+          headers: {
+            authorization: `Bearer ${this.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(60_000),
+        });
+      } catch (error) {
+        if (attempt < retries) {
+          await this.deps.sleep(500 * 2 ** attempt);
+          continue;
+        }
+        const name = error instanceof Error ? error.name : "error";
+        throw new ToolError(`could not reach the server (${name})`);
+      }
+      let parsed: Json = {};
+      try {
+        const value: unknown = JSON.parse(await readText(response, MAX_RESPONSE_BYTES));
+        if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+          parsed = value as Json;
+        }
+      } catch (error) {
+        if (error instanceof ToolError) throw error;
+        // not JSON: treated as an empty body
+      }
+      if (response.status >= 500 && attempt < retries) {
+        await this.deps.sleep(500 * 2 ** attempt);
+        continue;
+      }
+      return { status: response.status, body: parsed };
+    }
+  }
+
+  /** Like `post` but a non-200 answer is an error naming the status and a short error code. */
+  async call(path: string, body: unknown, retries = 3): Promise<Json> {
+    const reply = await this.post(path, body, retries);
+    if (reply.status === 200) return reply.body;
+    throw new ToolError(failure(reply));
+  }
+}
+
+/** A message for a refused call: the status and the server's short code, nothing else it sent. */
+function failure(reply: Reply): string {
+  const code = typeof reply.body.error === "string" ? reply.body.error : "";
+  const safe = /^[a-z_]{1,40}$/.test(code) ? ` (${code})` : "";
+  if (reply.status === 401) return "the server refused the admin token (401)";
+  if (reply.status === 404)
+    return "the server has no admin routes here, or the admin token is not set there (404)";
+  if (reply.status === 409 && code === "wipe_incomplete") {
+    return "an earlier wipe did not finish; run the same command again with --wipe to finish it";
+  }
+  return `the server answered ${reply.status}${safe}`;
+}
+
+// ---- commands ----------------------------------------------------------------------------------
+
+interface Context {
+  client: () => Client;
+  say: (...lines: string[]) => void;
+  env: Env;
+  deps: Deps;
+}
+
+const BATCH_REPORT_EVERY = 10;
+
+/** Cuts rows into batches (every one within the request limit) or says which row cannot be sent. */
+function buildBatches(rows: Partial<ImportRows>): ImportBatch[] {
+  const split = splitIntoBatches(rows);
+  if (!split.ok) throw new ToolError(`${split.error}; nothing was sent`);
+  return split.value;
+}
+
+async function sendBatches(ctx: Context, batches: ImportBatch[]): Promise<void> {
+  let done = 0;
+  for (const batch of batches) {
+    const answer = await ctx.client().call("/api/admin/import/batch", batch);
+    if (typeof answer.counts !== "object" || answer.counts === null) {
+      throw new ToolError("unexpected answer to a batch");
+    }
+    done += 1;
+    if (done % BATCH_REPORT_EVERY === 0 || done === batches.length) {
+      ctx.say(`  sent ${done} of ${batches.length} batches`);
+    }
+  }
+}
+
+/** Begins an import, wiping first when asked (repeating the call until the wipe is done). */
+async function begin(ctx: Context, wipe: boolean): Promise<void> {
+  if (!wipe) {
+    const reply = await ctx.client().post("/api/admin/import/begin", {});
+    if (reply.status === 409 && reply.body.error === "has_data") {
+      throw new ToolError(
+        "the household already holds data; to replace it use --wipe (an export is taken first)",
+      );
+    }
+    if (reply.status !== 200) throw new ToolError(failure(reply));
+    return;
+  }
+  let removed = 0;
+  for (let calls = 0; calls < MAX_WIPE_CALLS; calls++) {
+    const answer = await ctx.client().call("/api/admin/import/begin", { wipe: true });
+    const { deleted, more } = answer;
+    if (!isCount(deleted) || typeof more !== "boolean") {
+      throw new ToolError("unexpected answer to a wipe call");
+    }
+    removed += deleted;
+    if (removed > MAX_WIPE_ROWS) throw new ToolError("the server reports deleting too many rows");
+    if (!more) {
+      ctx.say(`  wiped ${removed} rows`);
+      return;
+    }
+    if (deleted === 0) {
+      throw new ToolError("the server says rows remain but deleted none; stopping the wipe");
+    }
+  }
+  throw new ToolError("the wipe did not finish");
+}
+
+async function finish(ctx: Context): Promise<void> {
+  const answer = await ctx.client().call("/api/admin/import/finish", {});
+  if (typeof answer.epoch !== "string") throw new ToolError("unexpected answer to finish");
+}
+
+const STATES = ["empty", "importing", "ready"] as const;
+type State = (typeof STATES)[number];
+
+async function status(ctx: Context): Promise<{ hasData: boolean; wiping: boolean }> {
+  const answer = await ctx.client().call("/api/admin/status", {});
+  if (!STATES.includes(answer.state as State) || typeof answer.hasData !== "boolean") {
+    throw new ToolError("unexpected answer to a status request");
+  }
+  return { hasData: answer.hasData, wiping: answer.wiping === true };
+}
+
+/** An export page's header, checked by shape. */
+function pageHeader(page: Json): { state: State; epoch: string; sequence: number } {
+  const { state, epoch, sequence } = page;
+  if (
+    !STATES.includes(state as State) ||
+    typeof epoch !== "string" ||
+    epoch.length > 128 ||
+    !isCount(sequence)
+  ) {
+    throw new ToolError("unexpected answer to an export page");
+  }
+  return { state: state as State, epoch, sequence };
+}
+
+/** A cursor the server handed back: a known table and a short string. */
+function exportCursor(value: unknown): { table: (typeof EXPORT_TABLES)[number]; after: string } {
+  const cursor = value as { table?: unknown; after?: unknown } | null;
+  if (
+    typeof cursor !== "object" ||
+    cursor === null ||
+    !EXPORT_TABLES.includes(cursor.table as (typeof EXPORT_TABLES)[number]) ||
+    typeof cursor.after !== "string" ||
+    cursor.after.length > 400
+  ) {
+    throw new ToolError("unexpected answer to an export page");
+  }
+  return cursor as { table: (typeof EXPORT_TABLES)[number]; after: string };
+}
+
+/** Reads every table, page by page, retrying while the data changes underneath. */
+async function exportAll(ctx: Context): Promise<ExportFile> {
+  const client = ctx.client();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const rows: ExportRows = { items: [], pointers: [], adds: [], purchases: [] };
+    let first: { state: State; epoch: string; sequence: number } | null = null;
+    let last = 0;
+    let consistent = true;
+    let total = 0;
+    let cursor: { table: (typeof EXPORT_TABLES)[number]; after: string } = {
+      table: "items",
+      after: "",
+    };
+    const sent = new Set<string>();
+    for (let pages = 0; ; pages++) {
+      if (pages >= MAX_PAGES) throw new ToolError("the export has too many pages; stopping");
+      sent.add(JSON.stringify(cursor));
+      const page = await client.call("/api/admin/export", { cursor });
+      const here = pageHeader(page);
+      if (first === null) first = here;
+      else if (
+        here.state !== first.state ||
+        here.epoch !== first.epoch ||
+        here.sequence !== first.sequence
+      ) {
+        consistent = false;
+        break;
+      }
+      last = here.sequence;
+      if (
+        page.table !== cursor.table ||
+        !Array.isArray(page.rows) ||
+        page.rows.length > EXPORT_PAGE_ROWS
+      ) {
+        throw new ToolError("unexpected answer to an export page");
+      }
+      total += page.rows.length;
+      if (total > MAX_FILE_ROWS) throw new ToolError("the export has too many rows; stopping");
+      (rows[cursor.table] as unknown[]).push(...page.rows);
+      if (page.next === null) break;
+      const next = exportCursor(page.next);
+      if (
+        sent.has(JSON.stringify(next)) ||
+        EXPORT_TABLES.indexOf(next.table) < EXPORT_TABLES.indexOf(cursor.table)
+      ) {
+        throw new ToolError("the server's export cursor did not advance; stopping");
+      }
+      cursor = next;
+    }
+    if (consistent && first !== null) {
+      return buildExportFile({
+        exportedAt: ctx.deps.now().toISOString(),
+        epoch: first.epoch,
+        state: first.state,
+        sequenceStart: first.sequence,
+        sequenceEnd: last,
+        rows,
+      });
+    }
+    ctx.say("  the data changed while it was being read; reading again");
+    await ctx.deps.sleep(1000);
+  }
+  throw new ToolError("the data kept changing while it was being read; try again later");
+}
+
+const countLine = (rows: ExportRows) =>
+  `${rows.items.length} items, ${rows.pointers.length} pointers, ${rows.adds.length} adds, ${rows.purchases.length} purchases`;
+
+/** Whether text would pass a restore: the whole file validated, and every batch buildable. */
+function restorable(text: string, now: number): boolean {
+  const parsed = parseExportText(text, now);
+  return parsed.ok && splitIntoBatches(parsed.value.rows).ok;
+}
+
+/** Exports to a file and reports whether the file would pass restore validation. */
+async function exportToFile(
+  ctx: Context,
+  out: string | undefined,
+): Promise<{ path: string; valid: boolean }> {
+  const file = await exportAll(ctx);
+  const text = `${JSON.stringify(file)}\n`;
+  const valid = restorable(text, ctx.deps.now().getTime());
+  const path = writeNewFile(out, "provisions-export", text, ctx.env, ctx.deps);
+  ctx.say(`Exported ${countLine(file.rows)} to ${path}`);
+  ctx.say(CLOUD_REMINDER);
+  if (!valid) ctx.say("WARNING: this export would not pass restore validation.");
+  return { path, valid };
+}
+
+/** The safety export before a wipe. Refuses to go on when the export is not restorable. */
+async function exportBeforeWipe(ctx: Context): Promise<void> {
+  const { hasData, wiping } = await status(ctx);
+  if (!hasData) return;
+  if (wiping) {
+    // What is left is the remainder of a household whose safety export was taken when this wipe began.
+    ctx.say(
+      "An earlier wipe did not finish; its safety export was taken then. Continuing the wipe.",
+    );
+    return;
+  }
+  ctx.say("The household holds data; exporting it before the wipe.");
+  const { valid } = await exportToFile(ctx, undefined);
+  if (!valid) throw new ToolError("stopping: the safety export is not restorable");
+}
+
+async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<number> {
+  const [csv] = args;
+  if (csv === undefined || args.length !== 1) throw new UsageError("import takes one CSV file");
+  const warmUp = opts["warm-up"] === undefined ? DEFAULT_WARM_UP_TRIPS : Number(opts["warm-up"]);
+  if (!Number.isInteger(warmUp) || warmUp < 0)
+    throw new UsageError("--warm-up must be a whole number");
+
+  const text = readFileSync(readablePath(csv, ctx.deps), "utf8");
+  const planned = await planImport(
+    text,
+    opts.timezone === undefined ? {} : { timeZone: opts.timezone },
+  );
+  if (!planned.ok) throw new ToolError(planned.error);
+  const plan = planned.value;
+  const merge = formatMergeReport(plan.report);
+  const trips = formatReplay(replay(plan, { warmUpTrips: warmUp }));
+
+  // Everything the server will check, over the whole plan, before the first request.
+  const rows: ImportRows = {
+    items: plan.items,
+    pointers: [],
+    adds: [],
+    purchases: plan.purchases,
+    ops: plan.ops,
+  };
+  const checked = validateRows(
+    rows as unknown as Record<string, unknown>,
+    "plan",
+    ctx.deps.now().getTime(),
+  );
+  const split = checked.ok ? splitIntoBatches(checked.value) : checked;
+  const problem = split.ok ? null : split.error;
+
+  if (opts.report !== undefined) {
+    const path = writeNewFile(
+      opts.report,
+      "provisions-report",
+      `${printable(merge.join("\n"))}\n`,
+      ctx.env,
+      ctx.deps,
+    );
+    ctx.say(`Merge report written to ${path}`);
+  }
+  if (opts["dry-run"]) {
+    // A dry run sends nothing at all: no token is read and no network call is made.
+    for (const line of [...merge, "", ...trips]) ctx.say(line);
+    if (problem !== null) {
+      ctx.say("", `WARNING: the server would refuse this import (${problem}).`);
+    }
+    ctx.say("", "Dry run: nothing was sent.");
+    return problem === null ? 0 : 1;
+  }
+  if (!split.ok) {
+    throw new ToolError(
+      `the import would be refused by the server (${split.error}); nothing was sent`,
+    );
+  }
+
+  for (const line of formatCounts(plan.report)) ctx.say(line);
+  if (opts.wipe) await exportBeforeWipe(ctx);
+  await begin(ctx, opts.wipe === true);
+  await sendBatches(ctx, split.value);
+  await finish(ctx);
+  ctx.say("Import finished. Run the check command to verify the data.");
+  return 0;
+}
+
+/** Makes a fresh deployment ready with an empty list; running it again changes nothing. */
+async function cmdInit(ctx: Context, args: string[]): Promise<number> {
+  if (args.length > 0) throw new UsageError("init takes no arguments");
+  const reply = await ctx.client().post("/api/admin/init", {});
+  if (reply.status === 200) {
+    if (typeof reply.body.created !== "boolean") throw new ToolError("unexpected answer to init");
+    ctx.say(reply.body.created ? "Set up: the list is ready and empty." : "Already set up.");
+    return 0;
+  }
+  const { error } = reply.body;
+  if (reply.status === 409 && error === "importing") {
+    throw new ToolError(
+      "an import is under way, so the list cannot be set up empty; finish it by running the import command again, or start over with import --wipe",
+    );
+  }
+  if (reply.status === 409 && error === "has_data") {
+    throw new ToolError(
+      "the server is not set up but already holds rows; to replace them run import with --wipe",
+    );
+  }
+  throw new ToolError(failure(reply));
+}
+
+async function cmdRestore(ctx: Context, args: string[]): Promise<number> {
+  const [file] = args;
+  if (file === undefined || args.length !== 1)
+    throw new UsageError("restore takes one export file");
+  const text = readFileSync(readablePath(file, ctx.deps), "utf8");
+  // Everything is validated, and every batch built, before the first network call.
+  const parsed = parseExportText(text, ctx.deps.now().getTime());
+  if (!parsed.ok) throw new ToolError(`the export file is not valid (${parsed.error})`);
+  const { rows } = parsed.value;
+  const batches = buildBatches(rows);
+  ctx.say(`Restoring ${countLine(rows)}.`);
+  if (parsed.value.rekeyed > 0) {
+    ctx.say(
+      `The file was written under older matching rules; ${parsed.value.rekeyed} items were re-keyed.`,
+    );
+  }
+  await exportBeforeWipe(ctx);
+  await begin(ctx, true);
+  await sendBatches(ctx, batches);
+  await finish(ctx);
+  ctx.say("Restore finished; checking the data.");
+  return cmdCheck(ctx);
+}
+
+async function cmdExport(ctx: Context, opts: Options): Promise<number> {
+  const { valid } = await exportToFile(ctx, opts.out);
+  return valid ? 0 : 1;
+}
+
+/** One check page, by shape: the counts and IDs are the only things that go on to be printed. */
+function checkPageOf(page: Json): {
+  phase: string;
+  checked: number;
+  counts: [string, number][];
+  ids: Map<string, string[]>;
+  next: { phase: string; after: string } | null;
+} {
+  const { phase, checked, counts, ids, next } = page;
+  const bad = () => new ToolError("unexpected answer to a check page");
+  if (
+    !CHECK_PHASES.includes(phase as (typeof CHECK_PHASES)[number]) ||
+    !isCount(checked) ||
+    checked > CHECK_PAGE_ROWS ||
+    typeof counts !== "object" ||
+    counts === null ||
+    Array.isArray(counts) ||
+    typeof ids !== "object" ||
+    ids === null ||
+    Array.isArray(ids)
+  ) {
+    throw bad();
+  }
+  const countList = Object.entries(counts as Json).map(([kind, n]): [string, number] => {
+    if (!KIND.test(kind) || !isCount(n)) throw bad();
+    return [kind, n];
+  });
+  const idMap = new Map<string, string[]>();
+  for (const [kind, list] of Object.entries(ids as Json)) {
+    if (!KIND.test(kind) || !Array.isArray(list) || list.length > 20) throw bad();
+    idMap.set(kind, list.map(shownId));
+  }
+  let nextCursor: { phase: string; after: string } | null = null;
+  if (next !== null) {
+    const cursor = next as { phase?: unknown; after?: unknown } | undefined;
+    if (
+      typeof cursor !== "object" ||
+      cursor === null ||
+      !CHECK_PHASES.includes(cursor.phase as (typeof CHECK_PHASES)[number]) ||
+      typeof cursor.after !== "string" ||
+      cursor.after.length > 400
+    ) {
+      throw bad();
+    }
+    nextCursor = { phase: cursor.phase as string, after: cursor.after };
+  }
+  return { phase: phase as string, checked, counts: countList, ids: idMap, next: nextCursor };
+}
+
+async function cmdCheck(ctx: Context): Promise<number> {
+  const totals = new Map<string, number>();
+  const ids = new Map<string, string[]>();
+  let checked = 0;
+  let cursor: { phase: string; after: string } = { phase: "items", after: "" };
+  const sent = new Set<string>();
+  for (let pages = 0; ; pages++) {
+    if (pages >= MAX_PAGES) throw new ToolError("the check has too many pages; stopping");
+    sent.add(JSON.stringify(cursor));
+    const page = checkPageOf(await ctx.client().call("/api/admin/check", { cursor }));
+    checked += page.checked;
+    if (checked > MAX_FILE_ROWS * 2) throw new ToolError("the check reports too many rows");
+    for (const [kind, n] of page.counts) totals.set(kind, (totals.get(kind) ?? 0) + n);
+    for (const [kind, list] of page.ids) {
+      ids.set(kind, [...(ids.get(kind) ?? []), ...list].slice(0, 20));
+    }
+    if (page.next === null) break;
+    if (
+      sent.has(JSON.stringify(page.next)) ||
+      CHECK_PHASES.indexOf(page.next.phase as (typeof CHECK_PHASES)[number]) <
+        CHECK_PHASES.indexOf(cursor.phase as (typeof CHECK_PHASES)[number])
+    ) {
+      throw new ToolError("the server's check cursor did not advance; stopping");
+    }
+    cursor = page.next;
+  }
+  const violations = [...totals.values()].reduce((a, b) => a + b, 0);
+  ctx.say(
+    `Checked ${checked} rows: ${violations === 0 ? "no violations" : `${violations} violations`}.`,
+  );
+  for (const [kind, n] of totals)
+    ctx.say(`  ${kind}: ${n} (ids: ${(ids.get(kind) ?? []).join(", ")})`);
+  if (totals.has("item-key-not-from-name")) {
+    ctx.say("Some item keys are out of date with the matching rules; run the rekey command.");
+  }
+  return violations === 0 ? 0 : 1;
+}
+
+/** The most item IDs `rekey` prints for a refusal. */
+const REKEY_IDS_SHOWN = 50;
+
+async function cmdRekey(ctx: Context, args: string[]): Promise<number> {
+  if (args.length > 0) throw new UsageError("rekey takes no arguments");
+  const reply = await ctx.client().post("/api/admin/rekey", {});
+  if (reply.status === 200) {
+    const { checked, changed } = reply.body;
+    if (!isCount(checked) || !isCount(changed)) throw new ToolError("unexpected answer to rekey");
+    ctx.say(`Checked ${checked} items: ${changed} re-keyed.`);
+    return 0;
+  }
+  const { error, items } = reply.body;
+  if (reply.status === 409 && (error === "collision" || error === "empty_key")) {
+    if (!Array.isArray(items) || items.length > MAX_FILE_ROWS) {
+      throw new ToolError("unexpected answer to rekey");
+    }
+    const shown = items.slice(0, REKEY_IDS_SHOWN).map(shownId);
+    const more = items.length > shown.length ? ` and ${items.length - shown.length} more` : "";
+    if (error === "collision") {
+      ctx.say(
+        `${items.length} items would share a match key under the current rules, so nothing was changed.`,
+        `Items involved: ${shown.join(", ")}${more}`,
+        "Combine them in the app, then run rekey again.",
+      );
+    } else {
+      ctx.say(
+        `${items.length} items have a name that gives no match key, so nothing was changed.`,
+        `Items involved: ${shown.join(", ")}${more}`,
+        "Rename them in the app, then run rekey again.",
+      );
+    }
+    return 1;
+  }
+  if (reply.status === 409 && error === "not_ready") {
+    throw new ToolError("the household is not ready (it is empty or an import is under way)");
+  }
+  throw new ToolError(failure(reply));
+}
+
+function addressArg(args: string[]): string {
+  const [address] = args;
+  if (address === undefined || args.length !== 1 || !address.includes("@")) {
+    throw new UsageError("this command takes one email address");
+  }
+  return address;
+}
+
+async function cmdEndSessions(ctx: Context, args: string[]): Promise<number> {
+  const email = addressArg(args);
+  await ctx.client().call("/api/admin/sessions/end", { email }, 0);
+  ctx.say("Sessions ended.");
+  return 0;
+}
+
+async function cmdSignInCode(ctx: Context, args: string[]): Promise<number> {
+  const email = addressArg(args);
+  const reply = await ctx.client().post("/api/admin/sign-in-code", { email }, 0);
+  if (reply.status === 403) {
+    ctx.say("That address is not on the allow-list; no code was made.");
+    return 1;
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  const { code, expiresInSeconds } = reply.body;
+  if (typeof code !== "string" || !CODE.test(code) || !isCount(expiresInSeconds)) {
+    throw new ToolError("unexpected answer to a sign-in code request");
+  }
+  ctx.say(`${code} (valid for ${Math.round(expiresInSeconds / 60)} minutes)`);
+  return 0;
+}
+
+// ---- main --------------------------------------------------------------------------------------
+
+class UsageError extends Error {}
+
+interface Options {
+  url?: string;
+  timezone?: string;
+  "dry-run"?: boolean;
+  wipe?: boolean;
+  out?: string;
+  report?: string;
+  "warm-up"?: string;
+  help?: boolean;
+}
+
+/** Runs the tool. Returns the exit code: 0 done, 1 failed, 2 wrong usage. */
+export async function main(
+  argv: string[],
+  env: Env,
+  overrides: Partial<Deps> = {},
+): Promise<number> {
+  const deps: Deps = { ...defaultDeps(), ...overrides };
+  const secrets: string[] = [];
+  const scrub = (text: string): string => {
+    let out = text;
+    for (const secret of secrets) out = out.split(secret).join("[token]");
+    return out.replace(/Bearer\s+\S+/gi, "Bearer [token]");
+  };
+  // The ONE output path: the token is removed, then control characters are replaced, so nothing a
+  // server or a file says can move the cursor, set the clipboard or forge a line.
+  const out = (text: string) => deps.stdout(printable(scrub(text)));
+  const err = (text: string) => deps.stderr(printable(scrub(text)));
+  const say = (...lines: string[]) => {
+    for (const line of lines) out(`${line}\n`);
+  };
+
+  // The token is never taken from an argument, in any spelling.
+  if (argv.some((arg) => /^-{1,2}t(oken)?(=|$)/i.test(arg) || /^--token/i.test(arg))) {
+    err(
+      "The token is never accepted on the command line. Use the token file or PROVISIONS_ADMIN_TOKEN.\n",
+    );
+    return 2;
+  }
+
+  let parsed: { values: Options; positionals: string[] };
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        url: { type: "string" },
+        timezone: { type: "string" },
+        "dry-run": { type: "boolean" },
+        wipe: { type: "boolean" },
+        out: { type: "string" },
+        report: { type: "string" },
+        "warm-up": { type: "string" },
+        help: { type: "boolean" },
+      },
+    }) as { values: Options; positionals: string[] };
+  } catch {
+    err(`Unrecognised option or missing value.\n${USAGE}`);
+    return 2;
+  }
+  const { values: opts, positionals } = parsed;
+  const [command, ...args] = positionals;
+  if (opts.help || command === undefined) {
+    out(USAGE);
+    return command === undefined && !opts.help ? 2 : 0;
+  }
+
+  let client: Client | undefined;
+  const ctx: Context = {
+    env,
+    deps,
+    say,
+    client: () => {
+      if (client === undefined) {
+        // Checked in this order so a bad target is refused before the token file is even read.
+        const target = parseTarget(opts.url ?? env.PROVISIONS_URL);
+        const token = readToken(env);
+        secrets.push(token);
+        client = new Client(target, token, deps);
+      }
+      return client;
+    },
+  };
+
+  try {
+    switch (command) {
+      case "init":
+        return await cmdInit(ctx, args);
+      case "import":
+        return await cmdImport(ctx, args, opts);
+      case "export":
+        if (args.length > 0) throw new UsageError("export takes no arguments");
+        return await cmdExport(ctx, opts);
+      case "restore":
+        return await cmdRestore(ctx, args);
+      case "check":
+        return await cmdCheck(ctx);
+      case "rekey":
+        return await cmdRekey(ctx, args);
+      case "end-sessions":
+        return await cmdEndSessions(ctx, args);
+      case "sign-in-code":
+        return await cmdSignInCode(ctx, args);
+      default:
+        throw new UsageError("unknown command");
+    }
+  } catch (error) {
+    if (error instanceof UsageError) {
+      err(`${error.message}\n${USAGE}`);
+      return 2;
+    }
+    if (error instanceof ToolError) {
+      err(`${error.message}\n`);
+      return 1;
+    }
+    // Anything else: the error's name and message, scrubbed of the token.
+    const name = error instanceof Error ? error.name : "Error";
+    const message = error instanceof Error ? error.message : "";
+    err(`unexpected ${name}${message ? `: ${message}` : ""}\n`);
+    return 1;
+  }
+}
+
+if (import.meta.main) {
+  process.exitCode = await main(process.argv.slice(2), process.env);
+}

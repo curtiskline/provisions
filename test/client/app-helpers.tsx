@@ -1,0 +1,352 @@
+// Helpers for rendering the app shell: mount with react-dom + act, small DOM actions, and a
+// fully wired set of services whose edges (network, sync engine, install, update) are fakes.
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { vi } from "vitest";
+import { App } from "../../src/app.tsx";
+import type { AppServices } from "../../src/app-context.tsx";
+import type { AuthClient } from "../../src/auth/client.ts";
+import type { KeyValue } from "../../src/auth/pending.ts";
+import { LocalStore } from "../../src/data/store.ts";
+import type { ChannelLike, SyncEngine, SyncSnapshot } from "../../src/data/sync.ts";
+import type { InstallEnvironment, InstallPrompt } from "../../src/pwa/install.ts";
+import { createUpdater, type UpdateDeps, type Updater } from "../../src/pwa/update.ts";
+import { SessionController } from "../../src/session.ts";
+import { dbName, testClock } from "./helpers.ts";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// ---------------------------------------------------------------- DOM
+
+export interface Mounted {
+  el: HTMLElement;
+  root: Root;
+  unmount(): Promise<void>;
+}
+
+const mounted: Mounted[] = [];
+
+export async function mount(node: ReactNode): Promise<Mounted> {
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  await act(async () => {
+    root.render(node);
+  });
+  const m: Mounted = {
+    el,
+    root,
+    async unmount() {
+      await act(async () => root.unmount());
+      el.remove();
+    },
+  };
+  mounted.push(m);
+  return m;
+}
+
+export async function cleanupMounted(): Promise<void> {
+  for (const m of mounted.splice(0)) await m.unmount().catch(() => undefined);
+  // Sheets and the router touch the history and the body.
+  document.body.replaceChildren();
+}
+
+/** Let pending promises and timers settle inside act. */
+export async function settle(times = 4): Promise<void> {
+  for (let i = 0; i < times; i++) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+export async function click(el: Element | null): Promise<void> {
+  if (el === null) throw new Error("nothing to click");
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  // What an action changes is shown once it is on disk (a few ticks of the test database).
+  await settle(3);
+}
+
+export async function type(input: Element | null, value: string): Promise<void> {
+  if (!(input instanceof HTMLInputElement)) throw new Error("not an input");
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+export function button(root: ParentNode, name: string | RegExp): HTMLButtonElement | null {
+  const match = (text: string) =>
+    typeof name === "string" ? text.trim() === name : name.test(text);
+  return (
+    ([...root.querySelectorAll("button")].find(
+      (b) => match(b.textContent ?? "") || match(b.getAttribute("aria-label") ?? ""),
+    ) as HTMLButtonElement | undefined) ?? null
+  );
+}
+
+export const text = (root: ParentNode) => root.textContent ?? "";
+
+// ---------------------------------------------------------------- fakes
+
+export function memoryStorage(initial: Record<string, string> = {}): KeyValue & {
+  data: Map<string, string>;
+} {
+  const data = new Map(Object.entries(initial));
+  return {
+    data,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => void data.set(key, value),
+    removeItem: (key) => void data.delete(key),
+  };
+}
+
+export const idleSnapshot: SyncSnapshot = {
+  state: "idle",
+  catchingUp: false,
+  updateRequired: false,
+  online: true,
+  visible: true,
+  attention: 0,
+  problemReason: null,
+  storeError: null,
+};
+
+export class FakeEngine {
+  calls: string[];
+  private snap: SyncSnapshot = idleSnapshot;
+  private readonly listeners = new Set<() => void>();
+  constructor(calls: string[] = []) {
+    this.calls = calls;
+  }
+  start = () => void this.calls.push("engine.start");
+  stop = async () => void this.calls.push("engine.stop");
+  resume = async () => void this.calls.push("engine.resume");
+  subscribe = (l: () => void) => {
+    this.listeners.add(l);
+    return () => void this.listeners.delete(l);
+  };
+  getSnapshot = () => this.snap;
+  set(patch: Partial<SyncSnapshot>) {
+    this.snap = { ...this.snap, ...patch };
+    for (const l of [...this.listeners]) l();
+  }
+}
+
+export function fakeAuth(calls: string[] = []): AuthClient & {
+  [K in keyof AuthClient]: ReturnType<typeof vi.fn>;
+} {
+  return {
+    session: vi.fn(async () => {
+      calls.push("auth.session");
+      return { kind: "signed-in", email: "alex@example.com" } as const;
+    }),
+    sendCode: vi.fn(async () => {
+      calls.push("auth.sendCode");
+      return "sent" as const;
+    }),
+    verifyCode: vi.fn(async () => {
+      calls.push("auth.verifyCode");
+      return "ok" as const;
+    }),
+    signOut: vi.fn(async () => {
+      calls.push("auth.signOut");
+      return "done" as const;
+    }),
+  };
+}
+
+/** A broadcast bus: a message posted on one channel reaches every other channel of that name. */
+export function channelBus() {
+  const channels = new Set<ChannelLike & { id: number }>();
+  let next = 0;
+  return {
+    create(): ChannelLike {
+      const channel: ChannelLike & { id: number } = {
+        id: next++,
+        onmessage: null,
+        close: () => void channels.delete(channel),
+        postMessage: (message) => {
+          for (const other of channels) {
+            if (other !== channel) queueMicrotask(() => other.onmessage?.({ data: message }));
+          }
+        },
+      };
+      channels.add(channel);
+      return channel;
+    },
+  };
+}
+
+export function fakeInstall(available = false): InstallPrompt & { prompted: number } {
+  const install = {
+    prompted: 0,
+    getSnapshot: () => available,
+    subscribe: () => () => undefined,
+    prompt: async () => {
+      install.prompted += 1;
+    },
+  };
+  return install;
+}
+
+export const DESKTOP: InstallEnvironment = {
+  userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/130",
+  platform: "Linux x86_64",
+  maxTouchPoints: 0,
+  navigatorStandalone: false,
+  displayStandalone: false,
+};
+export const IPHONE_SAFARI_TAB: InstallEnvironment = {
+  userAgent:
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1",
+  platform: "iPhone",
+  maxTouchPoints: 5,
+  navigatorStandalone: false,
+  displayStandalone: false,
+};
+
+export function fakeUpdateDeps(overrides: Partial<UpdateDeps> = {}): UpdateDeps {
+  return {
+    currentBuild: "build-1",
+    skipWaiting: () => undefined,
+    checkForUpdate: () => undefined,
+    reload: () => undefined,
+    isEditing: () => false,
+    onFocusChange: () => () => undefined,
+    guard: { get: () => null, set: () => undefined },
+    every: () => () => undefined,
+    later: () => () => undefined,
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------- services
+
+export interface TestApp {
+  services: AppServices;
+  session: SessionController;
+  store: LocalStore;
+  engine: FakeEngine;
+  auth: ReturnType<typeof fakeAuth>;
+  storage: ReturnType<typeof memoryStorage>;
+  calls: string[];
+  updater: Updater;
+  clock: { ms: number };
+  wake: () => void;
+  clearedCaches: () => number;
+  destroySpy: ReturnType<typeof vi.spyOn>;
+}
+
+export interface TestAppOptions {
+  store?: LocalStore;
+  storage?: ReturnType<typeof memoryStorage>;
+  calls?: string[];
+  auth?: ReturnType<typeof fakeAuth>;
+  bus?: ReturnType<typeof channelBus>;
+  environment?: InstallEnvironment;
+  online?: boolean;
+  /** Whether the page is in the foreground (default: yes). */
+  visible?: () => boolean;
+  updater?: Updater;
+  install?: InstallPrompt;
+  tabId?: string;
+  /** Replace the fake engine (the pending sign-out test uses the real one). */
+  engine?: SyncEngine;
+}
+
+export function makeApp(options: TestAppOptions = {}): TestApp {
+  const calls = options.calls ?? [];
+  const store = options.store ?? new LocalStore({ name: dbName(), clock: testClock() });
+  const original = store.destroy.bind(store);
+  const destroySpy = vi.spyOn(store, "destroy");
+  destroySpy.mockImplementation(async () => {
+    calls.push("store.destroy");
+    await original();
+  });
+  const engine = new FakeEngine(calls);
+  const auth = options.auth ?? fakeAuth(calls);
+  const storage = options.storage ?? memoryStorage();
+  const clock = { ms: 1_800_000_000_000 };
+  const bus = options.bus ?? channelBus();
+  let wake: () => void = () => undefined;
+  let cleared = 0;
+  const session = new SessionController({
+    store,
+    engine: options.engine ?? (engine as unknown as SyncEngine),
+    auth,
+    storage,
+    tabId: options.tabId,
+    createChannel: () => {
+      const channel = bus.create();
+      const post = channel.postMessage.bind(channel);
+      channel.postMessage = (message) => {
+        calls.push("channel.post");
+        post(message);
+      };
+      return channel;
+    },
+    clearRuntimeCaches: async () => {
+      cleared += 1;
+      calls.push("caches.clear");
+    },
+    requestPersistence: async () => {
+      calls.push("persist");
+      return true;
+    },
+    isOnline: () => options.online ?? true,
+    ...(options.visible === undefined ? {} : { isVisible: options.visible }),
+    onWake: (callback) => {
+      wake = callback;
+      return () => undefined;
+    },
+  });
+  const updater = options.updater ?? createUpdater(fakeUpdateDeps());
+  const services: AppServices = {
+    session,
+    updater,
+    install: options.install ?? fakeInstall(),
+    auth,
+    storage,
+    now: () => clock.ms,
+    environment: () => options.environment ?? DESKTOP,
+  };
+  return {
+    services,
+    session,
+    store,
+    engine,
+    auth,
+    storage,
+    calls,
+    updater,
+    clock,
+    wake: () => wake(),
+    clearedCaches: () => cleared,
+    destroySpy,
+  };
+}
+
+/** Render the whole app and start its session. */
+/** A store with a finished first pull and one waiting change, closed again so start-up opens it. */
+export async function seededStore(): Promise<LocalStore> {
+  const store = new LocalStore({ name: dbName(), clock: testClock() });
+  await store.open();
+  store.transaction(() => store.setInitialised(true));
+  store.addText("Oat milk");
+  await store.whenPersisted();
+  await store.close();
+  return store;
+}
+
+export async function renderApp(app: TestApp): Promise<Mounted> {
+  const m = await mount(<App services={app.services} />);
+  await act(async () => {
+    await app.session.start();
+  });
+  await settle();
+  return m;
+}

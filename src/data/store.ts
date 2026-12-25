@@ -1,0 +1,773 @@
+// The phone's local store: a ClientState over IndexedDB, the cached view every screen reads, and
+// the actions screens call.
+//
+// All state lives in memory after load. ClientState is synchronous, IndexedDB is not, so:
+//  - a `transaction` runs against memory and records its writes; if it throws, memory is restored
+//    exactly and nothing is persisted; if it succeeds, the writes go to disk as ONE IndexedDB
+//    transaction, strictly in the order the transactions ran (a serial promise chain). A commit
+//    that fails stops the chain, so disk is always the state after some prefix of the transactions.
+//  - a failed commit puts the store in the error state (actions refused), re-reads memory from disk
+//    so memory never claims what disk does not have, and tells subscribers. Nothing is deleted.
+//  - `destroy()` is the only thing that deletes the database.
+
+import {
+  buildView,
+  type ClientState,
+  type Mark,
+  type SyncStatus,
+  type View,
+} from "../../shared/client-merge.ts";
+import { issueStamp } from "../../shared/clock.ts";
+import { resolveItem } from "../../shared/items.ts";
+import { jsonBytes, MAX_OPERATION_BYTES } from "../../shared/limits.ts";
+import { MAX_NOTE_LENGTH, matchKey, validateLengths } from "../../shared/normalize.ts";
+import { MAX_IDS_PER_OP, type Op, type OpBase, type OpType } from "../../shared/ops.ts";
+import { parseEntry } from "../../shared/parse-entry.ts";
+import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
+import { replaceControlCharacters } from "../../shared/value-rules.ts";
+import {
+  type CheckedLine,
+  type GridEntry,
+  gridView,
+  type ListLine,
+  listView,
+  type OpenLine,
+  type SearchView,
+  searchView,
+  type ViewInput,
+  type ViewTime,
+} from "../../shared/views.ts";
+import {
+  DB_NAME,
+  type Disk,
+  type DiskSnapshot,
+  deleteDatabase,
+  type OpenDisk,
+  openDisk,
+  SCHEMA_VERSION,
+  StoreError,
+  type Write,
+} from "./db.ts";
+import { type DeviceClock, localDateAt, randomId, systemClock, viewTimeOf } from "./device.ts";
+import { JournaledState } from "./memory.ts";
+
+export { StoreError } from "./db.ts";
+
+/** "opening": not open yet, or opening; "loading": open but the first pull is not complete. */
+export type Phase = "opening" | "loading" | "ready" | "error";
+
+export interface StoreOptions {
+  /** Database name. Default "provisions". */
+  name?: string;
+  /** Device time and time zone. Default: the real ones. */
+  clock?: DeviceClock;
+  /** Source of random IDs. Default crypto.randomUUID. */
+  newId?: () => string;
+  /** How to open the disk. Default: IndexedDB. Tests wrap it to fail or watch commits. */
+  openDisk?: OpenDisk;
+}
+
+/** What a screen shows for an operation the server did not apply, resolved from the operation. */
+export interface MarkNotice {
+  mark: Mark;
+  opType: OpType;
+  /**
+   * The item the operation was about, by name (null when no local row names it any more):
+   * add: the typed name the operation carries, else the item its ID resolves to;
+   * edit, check, remove: the item of the first of its adds that is still held;
+   * uncheck: the same, over its targets;
+   * rename: the item's current name; combine: the source's name; dont-suggest: the item's name.
+   */
+  itemName: string | null;
+  /** rename: the name that was asked for; combine: the target's name. */
+  requestedName: string | null;
+  /** "not-applied" only: the name of the item that already holds the name. */
+  ownerName: string | null;
+}
+
+/** One value per change, for useSyncExternalStore: same object until something changes. */
+export interface StoreSnapshot {
+  /** Bumps on every change, including phase and status. */
+  version: number;
+  /**
+   * Bumps only when rows, the queue or the marks change (what `getView()` depends on), and only
+   * once that change is on disk: a screen that re-reads the store when this moves never shows
+   * something a reload would lose.
+   */
+  dataVersion: number;
+  phase: Phase;
+  error: StoreError | null;
+  status: SyncStatus;
+  /** True once a complete first pull has happened. False with phase "loading" is NOT an empty list. */
+  initialised: boolean;
+  queueLength: number;
+  marks: MarkNotice[];
+}
+
+export interface ActionResult {
+  /** The operations this action queued, in order. */
+  opIds: string[];
+  /** Resolves when they are on disk; rejects if a commit failed. */
+  persisted: Promise<void>;
+}
+
+export type AddTextResult =
+  | ({
+      kind: "added";
+      itemId: string;
+      /** The name to show: the existing item's, or the parsed name of the new one. */
+      name: string;
+      /** True when no local item matched and a new item was proposed. */
+      isNew: boolean;
+      note: string;
+      addId: string;
+    } & ActionResult)
+  | { kind: "empty" }
+  | { kind: "invalid"; field: "name" | "note"; max: number };
+
+export interface LineOptions {
+  note?: string;
+  urgent?: boolean;
+}
+
+type WithoutBase<T> = T extends unknown ? Omit<T, keyof OpBase> : never;
+type OpFields = WithoutBase<Op>;
+
+const noop = () => undefined;
+
+function chunks<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/**
+ * Room kept in an operation for everything but the list: its ID, device, stamp and the rest come to
+ * about 250 bytes, and a little more is kept in hand.
+ */
+const OP_ENVELOPE_BYTES = 1024;
+
+/**
+ * Split un-check targets into groups whose operation stays under the server's size limit.
+ * Each target names an add and the checks to cancel (about 100 bytes with one check), so the
+ * count limit alone would allow about 20 KB; the size is measured instead.
+ */
+function chunksByBytes<T>(items: readonly T[]): T[][] {
+  const budget = MAX_OPERATION_BYTES - OP_ENVELOPE_BYTES;
+  const out: T[][] = [];
+  let current: T[] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const size = jsonBytes(item) + 1;
+    if (current.length > 0 && (current.length >= MAX_IDS_PER_OP || bytes + size > budget)) {
+      out.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(item);
+    bytes += size;
+  }
+  if (current.length > 0) out.push(current);
+  return out;
+}
+
+export class LocalStore extends JournaledState implements ClientState {
+  private readonly name: string;
+  private readonly deviceClock: DeviceClock;
+  private readonly newId: () => string;
+  private readonly openDiskFn: OpenDisk;
+
+  private disk: Disk | null = null;
+  private openState: "closed" | "opening" | "open" = "closed";
+  private error: StoreError | null = null;
+  private opening: Promise<Phase> | null = null;
+
+  /** Resolves when everything committed so far is on disk; rejected once a commit has failed. */
+  private tail: Promise<void> = Promise.resolve();
+  private recovery: Promise<void> = Promise.resolve();
+
+  private version = 0;
+  /** Counts every change to rows, queue or marks in memory (the view cache's key). */
+  private dataVersion = 0;
+  /** The `dataVersion` whose changes have all reached disk: what the snapshot publishes. */
+  private shownVersion = 0;
+  private snapshotCache: StoreSnapshot | null = null;
+  private viewCache: { dataVersion: number; view: View; input: ViewInput } | null = null;
+  private readonly listeners = new Set<() => void>();
+
+  constructor(options: StoreOptions = {}) {
+    super();
+    this.name = options.name ?? DB_NAME;
+    this.deviceClock = options.clock ?? systemClock;
+    this.newId = options.newId ?? randomId;
+    this.openDiskFn = options.openDisk ?? openDisk;
+    this.loadEmpty();
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  get phase(): Phase {
+    if (this.error !== null) return "error";
+    if (this.openState !== "open") return "opening";
+    return this.isInitialised() ? "ready" : "loading";
+  }
+
+  /**
+   * Open the database and read everything into memory in one read transaction. Resolves with the
+   * resulting phase and never rejects: a failure to open, or a database newer than this code, is
+   * the "error" phase and nothing is written or deleted. Calling it again retries (or reopens after
+   * the connection was closed).
+   */
+  open(): Promise<Phase> {
+    if (this.opening === null) {
+      this.opening = this.doOpen().finally(() => {
+        this.opening = null;
+      });
+    }
+    return this.opening;
+  }
+
+  private async doOpen(): Promise<Phase> {
+    await this.tail.catch(noop);
+    await this.recovery;
+    this.disk?.close();
+    this.disk = null;
+    this.error = null;
+    this.openState = "opening";
+    this.emit();
+    let disk: Disk | null = null;
+    try {
+      disk = await this.openDiskFn(this.name, {
+        onVersionChange: () => this.closeForOtherTab(disk),
+        onClose: () => this.closeForOtherTab(disk),
+      });
+      const snapshot = await disk.readAll();
+      if (
+        typeof snapshot.meta.schemaVersion === "number" &&
+        snapshot.meta.schemaVersion > SCHEMA_VERSION
+      ) {
+        throw new StoreError("newer-schema");
+      }
+      const deviceId = await disk.ensureDeviceId(this.newId());
+      this.loadSnapshot(snapshot, deviceId);
+      this.disk = disk;
+      this.openState = "open";
+      this.tail = Promise.resolve();
+      this.dataVersion += 1;
+      this.shownVersion = this.dataVersion;
+    } catch (error) {
+      disk?.close();
+      this.openState = "closed";
+      this.error =
+        error instanceof StoreError ? error : new StoreError("open-failed", { cause: error });
+    }
+    this.emit();
+    return this.phase;
+  }
+
+  /** Another tab wants to upgrade or delete the database (or the browser dropped it): let go. */
+  private closeForOtherTab(disk: Disk | null): void {
+    if (disk === null) return;
+    if (disk !== this.disk) {
+      disk.close();
+      return;
+    }
+    if (this.error === null) {
+      this.error = new StoreError("closed");
+      this.emit();
+    }
+    // Commits already queued still run (they were accepted); then the connection closes.
+    void this.tail.catch(noop).then(() => disk.close());
+  }
+
+  /** Let go of the connection (after pending commits). Keeps all data on disk; reopen with open(). */
+  async close(): Promise<void> {
+    if (this.error === null) this.error = new StoreError("closed");
+    await this.tail.catch(noop);
+    await this.recovery;
+    this.disk?.close();
+    this.disk = null;
+    this.openState = "closed";
+    this.emit();
+  }
+
+  /**
+   * Identifies the last commit queued so far: it changes whenever another commit is queued. A
+   * caller that waits for `whenPersisted()` compares it before and after, and waits again if it moved.
+   */
+  commitTail(): Promise<void> {
+    return this.tail;
+  }
+
+  /**
+   * Resolves when nothing is queued any more: waits again for any commit queued while it waited.
+   * Rejects if a commit failed.
+   */
+  async whenSettled(): Promise<void> {
+    for (;;) {
+      const tail = this.tail;
+      await this.whenPersisted();
+      if (this.tail === tail) return;
+    }
+  }
+
+  /** Resolves when everything written so far is on disk. Rejects if a commit failed. */
+  async whenPersisted(): Promise<void> {
+    try {
+      await this.tail;
+    } finally {
+      await this.recovery;
+    }
+  }
+
+  /**
+   * Replace memory with what is on disk (another tab changed it). Waits for this tab's own
+   * commits first, and retries if more were made while reading.
+   */
+  async reloadFromDisk(): Promise<void> {
+    for (;;) {
+      this.assertOpen();
+      const disk = this.disk as Disk;
+      const tail = this.tail;
+      await this.whenPersisted();
+      if (this.tail !== tail) continue;
+      const snapshot = await disk.readAll();
+      if (this.tail !== tail) continue;
+      this.replaceFromDisk(snapshot);
+      return;
+    }
+  }
+
+  private replaceFromDisk(snapshot: DiskSnapshot): void {
+    this.loadSnapshot(snapshot, this.getDeviceId(), true);
+    this.dataVersion += 1;
+    this.shownVersion = this.dataVersion;
+    this.emit();
+  }
+
+  /**
+   * Sign-out: close the connection and delete the database. The ONLY deletion. Pending commits are
+   * let go first. Memory is cleared whether or not the delete succeeds. Reopen with open().
+   */
+  async destroy(): Promise<void> {
+    this.error = new StoreError("closed");
+    this.emit();
+    await this.tail.catch(noop);
+    await this.recovery;
+    this.disk?.close();
+    this.disk = null;
+    this.openState = "closed";
+    this.loadEmpty();
+    this.dataVersion += 1;
+    this.shownVersion = this.dataVersion;
+    this.tail = Promise.resolve();
+    this.emit();
+    await deleteDatabase(this.name);
+  }
+
+  // ---------------------------------------------------------------- guards
+
+  private assertOpen(): void {
+    if (this.error !== null) throw this.error;
+    if (this.openState !== "open") throw new StoreError("not-open");
+  }
+
+  protected assertWritable(): void {
+    this.assertOpen();
+  }
+
+  // ---------------------------------------------------------------- commits
+
+  protected onCommitted(writes: Write[], dataTouched: boolean): void {
+    if (dataTouched) this.dataVersion += 1;
+    const version = this.dataVersion;
+    const disk = this.disk as Disk;
+    this.tail = this.tail.then(async () => {
+      try {
+        await disk.commit(writes);
+      } catch (cause) {
+        throw this.commitFailed(cause);
+      }
+      // On disk: now the screens may show it (a reload would show the same).
+      if (version > this.shownVersion) {
+        this.shownVersion = version;
+        this.emit();
+      }
+    });
+    // Handled here so a caller that never awaits it cannot cause an unhandled rejection.
+    this.tail.catch(noop);
+    this.emit();
+  }
+
+  /** A commit did not land: stop accepting actions and make memory match disk again. */
+  private commitFailed(cause: unknown): StoreError {
+    if (this.error?.code === "commit-failed") return this.error;
+    const error = new StoreError("commit-failed", { cause });
+    this.error = error;
+    this.emit();
+    const disk = this.disk;
+    this.recovery = (async () => {
+      try {
+        if (disk === null) throw new Error("no connection");
+        this.loadSnapshot(await disk.readAll(), this.getDeviceId());
+      } catch {
+        error.reloadFailed = true;
+      }
+      this.dataVersion += 1;
+      this.shownVersion = this.dataVersion;
+      this.emit();
+    })();
+    return error;
+  }
+
+  // ---------------------------------------------------------------- subscription
+
+  /** For useSyncExternalStore: stable between changes. */
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /** For useSyncExternalStore: the same object until something changes. */
+  getSnapshot = (): StoreSnapshot => {
+    if (this.snapshotCache === null) {
+      const marks = this.getMarks();
+      this.snapshotCache = {
+        version: this.version,
+        dataVersion: this.shownVersion,
+        phase: this.phase,
+        error: this.error,
+        status: this.getStatus(),
+        initialised: this.isInitialised(),
+        queueLength: this.getQueue().length,
+        marks: marks.map((mark) => this.describeMark(mark)),
+      };
+    }
+    return this.snapshotCache;
+  };
+
+  private emit(): void {
+    this.version += 1;
+    this.snapshotCache = null;
+    for (const listener of [...this.listeners]) {
+      try {
+        listener();
+      } catch {
+        // one bad listener must not stop the others
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- the view
+
+  /** Server rows with the queue replayed. Rebuilt only when rows, queue or marks change. */
+  getView(): View {
+    return this.currentView().view;
+  }
+
+  /** The view's rows in the shape the view functions take; cached with the view. */
+  getViewInput(): ViewInput {
+    return this.currentView().input;
+  }
+
+  private currentView(): { view: View; input: ViewInput } {
+    // Inside a transaction the rows are in flux: never read the cache there (a second action of the
+    // same transaction must see the first one's writes) and never cache what is built there.
+    if (
+      this.inTransaction() ||
+      this.viewCache === null ||
+      this.viewCache.dataVersion !== this.dataVersion
+    ) {
+      const view = buildView(this);
+      const built = { dataVersion: this.dataVersion, view, input: view.input() };
+      if (!this.inTransaction()) this.viewCache = built;
+      return built;
+    }
+    return this.viewCache;
+  }
+
+  /** "Now" and the UTC offset, from the injectable clock. */
+  viewTime(): ViewTime {
+    return viewTimeOf(this.deviceClock);
+  }
+
+  getList(): ListLine[] {
+    return listView(this.getViewInput(), this.viewTime());
+  }
+
+  getGrid(frozenOrder?: readonly string[]): GridEntry[] {
+    return gridView(this.getViewInput(), this.viewTime(), frozenOrder);
+  }
+
+  search(query: string, limit?: number): SearchView {
+    return searchView(this.getViewInput(), this.viewTime(), query, limit);
+  }
+
+  /** Resolve what a mark is about, for the "could not be saved" list. */
+  describeMark(mark: Mark): MarkNotice {
+    const store = this.getView().store;
+    const nameOf = (id: string) => resolveItem(store, id)?.name ?? null;
+    const nameOfAdds = (ids: readonly string[]) => {
+      for (const id of ids) {
+        const add = store.getAdd(id);
+        if (add !== undefined) return nameOf(add.itemId);
+      }
+      return null;
+    };
+    const op = mark.op;
+    let itemName: string | null = null;
+    let requestedName: string | null = null;
+    switch (op.type) {
+      case "add":
+        itemName = op.name ?? nameOf(op.itemId);
+        break;
+      case "edit":
+      case "check":
+      case "remove":
+        itemName = nameOfAdds(op.addIds);
+        break;
+      case "uncheck":
+        itemName = nameOfAdds(op.targets.map((target) => target.addId));
+        break;
+      case "rename":
+        itemName = nameOf(op.itemId);
+        requestedName = op.name;
+        break;
+      case "combine":
+        itemName = nameOf(op.sourceId);
+        requestedName = nameOf(op.targetId);
+        break;
+      case "dont-suggest":
+        itemName = nameOf(op.itemId);
+        break;
+    }
+    return {
+      mark,
+      opType: op.type,
+      itemName,
+      requestedName,
+      ownerName: mark.outcome === "not-applied" ? nameOf(mark.ownerItemId) : null,
+    };
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  /** Queue operations made by `build`, all in one transaction. */
+  private act<T extends object>(build: (issue: (fields: OpFields) => Op) => T): T & ActionResult {
+    this.assertWritable();
+    const now = this.deviceClock.now();
+    const opIds: string[] = [];
+    const extra = this.transaction(() => {
+      const issue = (fields: OpFields): Op => {
+        const deviceId = this.getDeviceId();
+        const issued = issueStamp(this.getClock(), now, deviceId);
+        this.setClock(issued.state);
+        const op = {
+          id: this.newId(),
+          deviceId,
+          stamp: issued.stamp,
+          deviceTime: now,
+          protocol: PROTOCOL_VERSION,
+          ...fields,
+        } as Op;
+        this.enqueue(op);
+        opIds.push(op.id);
+        return op;
+      };
+      return build(issue);
+    });
+    return { ...extra, opIds, persisted: this.tail };
+  }
+
+  private invalid(): never {
+    throw new StoreError("invalid");
+  }
+
+  private checkNote(note: string): void {
+    if (note.length > MAX_NOTE_LENGTH) this.invalid();
+  }
+
+  /** Put an existing item on the list. */
+  addItem(itemId: string, options: LineOptions = {}): ActionResult & { addId: string } {
+    this.assertWritable();
+    const note = options.note ?? "";
+    this.checkNote(note);
+    if (resolveItem(this.getView().store, itemId) === undefined) this.invalid();
+    return this.act((issue) => {
+      const addId = this.newId();
+      issue({ type: "add", addId, itemId, note, urgent: options.urgent ?? false });
+      return { addId };
+    });
+  }
+
+  /**
+   * Typed text: if a form of it matches an item here (singular or plural, with or without a leading
+   * quantity), add that item with the parsed note; otherwise propose a new item under a fresh ID.
+   */
+  addText(text: string, options: { urgent?: boolean } = {}): AddTextResult {
+    this.assertWritable();
+    const store = this.getView().store;
+    const parsed = parseEntry(text, (key) => store.getKeyOwner(key) !== undefined);
+    if (parsed === null) return { kind: "empty" };
+    const lengths = validateLengths(parsed.name, parsed.note);
+    if (!lengths.ok) return { kind: "invalid", field: lengths.field, max: lengths.max };
+    const owner = store.getKeyOwner(parsed.key);
+    const shown = owner === undefined ? undefined : store.getItem(owner)?.name;
+    const itemId = owner ?? this.newId();
+    const result = this.act((issue) => {
+      const addId = this.newId();
+      issue({
+        type: "add",
+        addId,
+        itemId,
+        ...(owner === undefined ? { name: parsed.name } : {}),
+        note: parsed.note,
+        urgent: options.urgent ?? false,
+      });
+      return { addId };
+    });
+    return {
+      kind: "added",
+      itemId,
+      name: shown ?? parsed.name,
+      isNew: owner === undefined,
+      note: parsed.note,
+      ...result,
+    };
+  }
+
+  private requireOpen(line: { kind: string }): void {
+    this.assertWritable();
+    if (line.kind !== "open") this.invalid();
+  }
+
+  /** Check off an open line: the adds it shows, dated by the device-local date. */
+  checkLine(line: OpenLine): ActionResult {
+    this.requireOpen(line);
+    return this.act((issue) => {
+      const now = this.deviceClock.now();
+      const date = localDateAt(now, this.deviceClock.utcOffsetMinutes(now));
+      for (const addIds of chunks(line.addIds, MAX_IDS_PER_OP)) {
+        issue({ type: "check", addIds, date });
+      }
+      return {};
+    });
+  }
+
+  /** Un-check a checked line: exactly the checks the line showed. */
+  uncheckLine(line: CheckedLine): ActionResult {
+    this.assertWritable();
+    if (line.kind !== "checked") this.invalid();
+    return this.act((issue) => {
+      for (const targets of chunksByBytes(line.checks)) {
+        issue({ type: "uncheck", targets: targets.map((t) => ({ ...t, checks: [...t.checks] })) });
+      }
+      return {};
+    });
+  }
+
+  /** Set the note and/or urgent flag on the adds an open line shows. */
+  editLine(line: OpenLine, changes: LineOptions): ActionResult {
+    this.requireOpen(line);
+    if (changes.note === undefined && changes.urgent === undefined) this.invalid();
+    if (changes.note !== undefined) this.checkNote(changes.note);
+    return this.act((issue) => {
+      for (const addIds of chunks(line.addIds, MAX_IDS_PER_OP)) {
+        issue({
+          type: "edit",
+          addIds,
+          ...(changes.note === undefined ? {} : { note: changes.note }),
+          ...(changes.urgent === undefined ? {} : { urgent: changes.urgent }),
+        });
+      }
+      return {};
+    });
+  }
+
+  /** Remove an open line: a removal of the adds it shows. */
+  removeLine(line: OpenLine): ActionResult {
+    this.requireOpen(line);
+    return this.act((issue) => {
+      for (const addIds of chunks(line.addIds, MAX_IDS_PER_OP)) issue({ type: "remove", addIds });
+      return {};
+    });
+  }
+
+  /**
+   * "Change the name" on a line is not an operation: remove the adds shown, then add the typed
+   * item with the line's note and urgent flag (a quantity typed with the new name replaces the
+   * note). One transaction, so both land together or neither does.
+   */
+  replaceLineItem(line: OpenLine, text: string): AddTextResult {
+    this.requireOpen(line);
+    this.assertWritable();
+    const store = this.getView().store;
+    const parsed = parseEntry(text, (key) => store.getKeyOwner(key) !== undefined);
+    if (parsed === null) return { kind: "empty" };
+    const note = parsed.note !== "" ? parsed.note : line.note;
+    const lengths = validateLengths(parsed.name, note);
+    if (!lengths.ok) return { kind: "invalid", field: lengths.field, max: lengths.max };
+    const owner = store.getKeyOwner(parsed.key);
+    const shown = owner === undefined ? undefined : store.getItem(owner)?.name;
+    const itemId = owner ?? this.newId();
+    const result = this.act((issue) => {
+      for (const addIds of chunks(line.addIds, MAX_IDS_PER_OP)) issue({ type: "remove", addIds });
+      const addId = this.newId();
+      issue({
+        type: "add",
+        addId,
+        itemId,
+        ...(owner === undefined ? { name: parsed.name } : {}),
+        note,
+        urgent: line.urgent,
+      });
+      return { addId };
+    });
+    return {
+      kind: "added",
+      itemId,
+      name: shown ?? parsed.name,
+      isNew: owner === undefined,
+      note,
+      ...result,
+    };
+  }
+
+  /** Change an item's shown name. A name already taken is answered by the server (a mark). */
+  renameItem(itemId: string, name: string): ActionResult {
+    this.assertWritable();
+    const clean = replaceControlCharacters(name).replace(/\s+/g, " ").trim();
+    if (!validateLengths(clean).ok || matchKey(clean) === "") this.invalid();
+    return this.act((issue) => {
+      issue({ type: "rename", itemId, name: clean });
+      return {};
+    });
+  }
+
+  /** Combine `sourceId` into `targetId`, which survives with its name. */
+  combineItems(sourceId: string, targetId: string): ActionResult {
+    this.assertWritable();
+    if (sourceId === targetId) this.invalid();
+    return this.act((issue) => {
+      issue({ type: "combine", sourceId, targetId });
+      return {};
+    });
+  }
+
+  /** Set or clear "don't suggest". */
+  setDontSuggest(itemId: string, value: boolean): ActionResult {
+    return this.act((issue) => {
+      issue({ type: "dont-suggest", itemId, value });
+      return {};
+    });
+  }
+
+  /** Dismiss a "could not be saved" or "name taken" notice. Not an operation. */
+  dismissMark(opId: string): ActionResult {
+    this.assertWritable();
+    this.removeMark(opId);
+    return { opIds: [], persisted: this.tail };
+  }
+}

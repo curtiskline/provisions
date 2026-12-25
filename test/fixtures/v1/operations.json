@@ -1,0 +1,137 @@
+[
+  {
+    "id": "op-01",
+    "deviceId": "device-a",
+    "stamp": "001798106401000.000000000000.device-a",
+    "deviceTime": 1798106401000,
+    "protocol": 1,
+    "type": "add",
+    "addId": "add-milk",
+    "itemId": "item-milk",
+    "name": "Milk",
+    "note": "2",
+    "urgent": false
+  },
+  {
+    "id": "op-02",
+    "deviceId": "device-a",
+    "stamp": "001798106402000.000000000000.device-a",
+    "deviceTime": 1798106402000,
+    "protocol": 1,
+    "type": "add",
+    "addId": "add-skim",
+    "itemId": "item-skim",
+    "name": "Skim milk",
+    "note": "",
+    "urgent": false
+  },
+  {
+    "id": "op-03",
+    "deviceId": "device-a",
+    "stamp": "001798106403000.000000000000.device-a",
+    "deviceTime": 1798106403000,
+    "protocol": 1,
+    "type": "add",
+    "addId": "add-flour",
+    "itemId": "item-flour",
+    "name": "Flour",
+    "note": "",
+    "urgent": true
+  },
+  {
+    "id": "op-04",
+    "deviceId": "device-a",
+    "stamp": "001798106404000.000000000000.device-a",
+    "deviceTime": 1798106404000,
+    "protocol": 1,
+    "type": "add",
+    "addId": "add-milk-again",
+    "itemId": "item-milk",
+    "note": "",
+    "urgent": false
+  },
+  {
+    "id": "op-05",
+    "deviceId": "device-a",
+    "stamp": "001798106405000.000000000000.device-a",
+    "deviceTime": 1798106405000,
+    "protocol": 1,
+    "type": "edit",
+    "addIds": ["add-flour"],
+    "note": "1 kg",
+    "urgent": false
+  },
+  {
+    "id": "op-06",
+    "deviceId": "device-a",
+    "stamp": "001798106406000.000000000000.device-a",
+    "deviceTime": 1798106406000,
+    "protocol": 1,
+    "type": "check",
+    "addIds": ["add-milk"],
+    "date": "2026-12-24"
+  },
+  {
+    "id": "op-07",
+    "deviceId": "device-a",
+    "stamp": "001798106407000.000000000000.device-a",
+    "deviceTime": 1798106407000,
+    "protocol": 1,
+    "type": "check",
+    "addIds": ["add-milk-again"],
+    "date": "2026-12-23"
+  },
+  {
+    "id": "op-08",
+    "deviceId": "device-a",
+    "stamp": "001798106408000.000000000000.device-a",
+    "deviceTime": 1798106408000,
+    "protocol": 1,
+    "type": "uncheck",
+    "targets": [
+      {
+        "addId": "add-milk-again",
+        "checks": ["op-07"]
+      }
+    ]
+  },
+  {
+    "id": "op-09",
+    "deviceId": "device-a",
+    "stamp": "001798106409000.000000000000.device-a",
+    "deviceTime": 1798106409000,
+    "protocol": 1,
+    "type": "rename",
+    "itemId": "item-flour",
+    "name": "Plain flour"
+  },
+  {
+    "id": "op-10",
+    "deviceId": "device-a",
+    "stamp": "001798106410000.000000000000.device-a",
+    "deviceTime": 1798106410000,
+    "protocol": 1,
+    "type": "dont-suggest",
+    "itemId": "item-flour",
+    "value": true
+  },
+  {
+    "id": "op-11",
+    "deviceId": "device-a",
+    "stamp": "001798106411000.000000000000.device-a",
+    "deviceTime": 1798106411000,
+    "protocol": 1,
+    "type": "combine",
+    "sourceId": "item-skim",
+    "targetId": "item-milk"
+  },
+  {
+    "id": "op-12",
+    "deviceId": "device-a",
+    "stamp": "001798106412000.000000000000.device-a",
+    "deviceTime": 1798106412000,
+    "protocol": 1,
+    "type": "remove",
+    "addIds": ["add-skim"]
+  }
+]

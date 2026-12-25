@@ -1,0 +1,152 @@
+import { useState } from "react";
+import { MAX_NAME_LENGTH, MAX_NOTE_LENGTH } from "../../shared/normalize.ts";
+import type { OpenLine } from "../../shared/views.ts";
+import { useStore } from "../app-context.tsx";
+import { StoreError } from "../data/store.ts";
+import { Button } from "../ui/Button.tsx";
+import { Sheet } from "../ui/Sheet.tsx";
+import { TextField } from "../ui/TextField.tsx";
+
+export interface LineEditSheetProps {
+  /** The line being edited, exactly as the row drew it; null when closed. */
+  line: OpenLine | null;
+  onClose(): void;
+  /** Called after a change was queued, so the list shows it at once. */
+  onApplied(): void;
+}
+
+const NAME_TOO_LONG = `Keep the name to ${MAX_NAME_LENGTH} characters or fewer.`;
+const NOTE_TOO_LONG = `Keep the note to ${MAX_NOTE_LENGTH} characters or fewer.`;
+
+const collapse = (text: string) => text.replace(/\s+/g, " ").trim();
+
+function EditForm({
+  line,
+  onClose,
+  onApplied,
+}: {
+  line: OpenLine;
+  onClose(): void;
+  onApplied(): void;
+}) {
+  const store = useStore();
+  const [name, setName] = useState(line.name);
+  const [note, setNote] = useState(line.note);
+  const [urgent, setUrgent] = useState(line.urgent);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  const done = () => {
+    onApplied();
+    onClose();
+  };
+
+  const save = () => {
+    setNameError(null);
+    setNoteError(null);
+    setFailed(false);
+    const newName = collapse(name);
+    const newNote = collapse(note);
+    if (newName === "") return setNameError("Enter a name.");
+    if (newName.length > MAX_NAME_LENGTH) return setNameError(NAME_TOO_LONG);
+    if (newNote.length > MAX_NOTE_LENGTH) return setNoteError(NOTE_TOO_LONG);
+    const nameChanged = newName.toLowerCase() !== line.name.toLowerCase();
+    const noteChanged = newNote !== line.note;
+    const urgentChanged = urgent !== line.urgent;
+    if (!nameChanged && !noteChanged && !urgentChanged) return onClose();
+    try {
+      if (nameChanged) {
+        // replaceLineItem removes the adds shown and adds the new item, taking the note and urgent
+        // flag from the line it is given. So it is given this line with the typed note and urgent
+        // flag in place: the new add carries them, in the same transaction. (A quantity typed in
+        // the name still replaces the note, by that action's own rule.)
+        const result = store.replaceLineItem({ ...line, note: newNote, urgent }, newName);
+        if (result.kind === "empty") return setNameError("Enter a name.");
+        if (result.kind === "invalid") {
+          return result.field === "name"
+            ? setNameError(NAME_TOO_LONG)
+            : setNoteError(NOTE_TOO_LONG);
+        }
+      } else {
+        store.editLine(line, {
+          ...(noteChanged ? { note: newNote } : {}),
+          ...(urgentChanged ? { urgent } : {}),
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      setFailed(true);
+      return;
+    }
+    done();
+  };
+
+  const remove = () => {
+    setFailed(false);
+    try {
+      store.removeLine(line);
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      setFailed(true);
+      return;
+    }
+    done();
+  };
+
+  return (
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+    >
+      <TextField
+        label="Item name"
+        value={name}
+        error={nameError}
+        autoComplete="off"
+        onChange={(event) => setName(event.target.value)}
+      />
+      <TextField
+        label="Note"
+        value={note}
+        error={noteError}
+        autoComplete="off"
+        placeholder="2 litres, the green one..."
+        onChange={(event) => setNote(event.target.value)}
+      />
+      <label className="flex min-h-12 items-center gap-3 font-medium">
+        <input
+          type="checkbox"
+          checked={urgent}
+          onChange={(event) => setUrgent(event.target.checked)}
+          className="size-6 shrink-0 accent-accent"
+        />
+        Urgent
+      </label>
+      {failed ? (
+        <p role="alert" className="text-danger">
+          Couldn't save that. Try again.
+        </p>
+      ) : null}
+      <Button type="submit" className="mt-2">
+        Save
+      </Button>
+      <hr className="my-3 border-border" />
+      <Button variant="danger" onClick={remove}>
+        Remove from list
+      </Button>
+    </form>
+  );
+}
+
+/** Name, note, urgent and remove for one open line. */
+export function LineEditSheet({ line, onClose, onApplied }: LineEditSheetProps) {
+  return (
+    <Sheet open={line !== null} onClose={onClose} title="Edit item">
+      {line !== null ? <EditForm line={line} onClose={onClose} onApplied={onApplied} /> : null}
+    </Sheet>
+  );
+}

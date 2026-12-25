@@ -1,0 +1,35 @@
+/**
+ * Per-address limits on sign-in codes: at most MAX_CODES_PER_HOUR in any rolling hour and
+ * MAX_CODES_PER_DAY in any rolling 24 hours, counted in D1 (an in-memory counter would not
+ * hold across isolates). Each code allows CODE_ATTEMPTS guesses, so the daily cap bounds the
+ * guessing budget per address.
+ *
+ * One statement both counts and records, so two concurrent requests cannot both take the last
+ * slot. It throws when D1 fails: the caller treats that as "send nothing" (fail closed).
+ * Only codes for allow-listed addresses ever reach this function.
+ */
+
+export const MAX_CODES_PER_HOUR = 5;
+export const MAX_CODES_PER_DAY = 10;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+export async function claimCodeSlot(
+  db: D1Database,
+  email: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const [claim] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO code_request (email, requested_at)
+         SELECT ?1, ?2
+         WHERE (SELECT COUNT(*) FROM code_request WHERE email = ?1 AND requested_at > ?3) < ?4
+           AND (SELECT COUNT(*) FROM code_request WHERE email = ?1 AND requested_at > ?5) < ?6`,
+      )
+      .bind(email, now, now - HOUR_MS, MAX_CODES_PER_HOUR, now - DAY_MS, MAX_CODES_PER_DAY),
+    // Rows older than 24 hours no longer count; drop them so the table stays tiny.
+    db.prepare("DELETE FROM code_request WHERE requested_at <= ?1").bind(now - DAY_MS),
+  ]);
+  return (claim?.meta.changes ?? 0) === 1;
+}

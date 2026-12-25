@@ -1,0 +1,35 @@
+# Personal data: never commit shopping history exports
+Todoist Export*.csv
+*.todoist.csv
+
+.DS_Store
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.provisions.local.json
+
+# Generated
+wrangler.jsonc
+.wrangler/
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+
+# Playwright
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# The e2e run's per-run fake secrets and local state (test/e2e/serve.ts)
+.dev.vars.e2e
+.wrangler/e2e-state/
+
+# Local working notes from review tooling
+.context/

@@ -1,0 +1,1811 @@
+import {
+  chmodSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { type Deps, MAX_RESPONSE_BYTES, main } from "../../scripts/admin.ts";
+import { planImport } from "../../scripts/import/tasks-csv.ts";
+import { formatStamp } from "../../shared/clock.ts";
+import {
+  buildExportFile,
+  type ExportRows,
+  MAX_BATCH_ROWS,
+  parseExportText,
+} from "../../shared/export-format.ts";
+import { matchKey, NORMALIZE_VERSION } from "../../shared/normalize.ts";
+
+const REPO = resolve(import.meta.dirname, "../..");
+const FIXTURE = join(REPO, "test/fixtures/sample-history.csv");
+const SAMPLE = readFileSync(FIXTURE, "utf8");
+// Obviously fake, and random for this run.
+const TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) =>
+  b.toString(16).padStart(2, "0"),
+).join("");
+const URL_OK = "https://list.example.com";
+
+let root: string; // a scratch folder OUTSIDE the repository
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "provisions-cli-"));
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+interface Call {
+  path: string;
+  body: Record<string, unknown>;
+  init: RequestInit;
+}
+type Answer = { status?: number; body?: unknown; raw?: string };
+type Handler = (call: Call, n: number) => Answer | Promise<Answer>;
+
+interface RunOptions {
+  env?: Record<string, string | undefined>;
+  handler?: Handler;
+  fetchThrows?: Error;
+  repoRoot?: string;
+  now?: Date;
+  deps?: Partial<Deps>;
+}
+
+/** Runs the tool with a fake fetch and captured output. HOME and the XDG folders are inside `root`. */
+async function run(argv: string[], options: RunOptions = {}) {
+  const calls: Call[] = [];
+  let out = "";
+  let err = "";
+  const env = {
+    HOME: join(root, "home"),
+    XDG_DATA_HOME: join(root, "data"),
+    XDG_CONFIG_HOME: join(root, "config"),
+    PROVISIONS_URL: URL_OK,
+    PROVISIONS_ADMIN_TOKEN: TOKEN,
+    ...options.env,
+  };
+  const fetchFn = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ): Promise<Response> => {
+    if (options.fetchThrows !== undefined) throw options.fetchThrows;
+    const url = new URL(String(input));
+    const call: Call = {
+      path: url.pathname,
+      body: JSON.parse(String(init?.body ?? "{}")),
+      init: init ?? {},
+    };
+    calls.push(call);
+    const answer = await (options.handler ?? serverFor())(call, calls.length);
+    return new Response(answer.raw ?? JSON.stringify(answer.body ?? {}), {
+      status: answer.status ?? 200,
+    });
+  };
+  const code = await main(argv, env, {
+    fetch: fetchFn as typeof fetch,
+    stdout: (t) => {
+      out += t;
+    },
+    stderr: (t) => {
+      err += t;
+    },
+    now: () => options.now ?? new Date("2026-12-24T10:20:30.123Z"),
+    sleep: async () => {},
+    repoRoot: options.repoRoot ?? REPO,
+    ...options.deps,
+  });
+  return { code, out, err, all: out + err, calls };
+}
+
+const NOW_MS = new Date("2026-12-24T10:20:30.123Z").getTime();
+const stamp = formatStamp(1_700_000_000_000, 0, "device-a");
+const item = (id: string, name: string) => ({
+  id,
+  name,
+  nameStamp: stamp,
+  key: matchKey(name),
+  extraKeys: [],
+  dontSuggest: false,
+  dontSuggestStamp: "",
+});
+const ROWS: ExportRows = {
+  items: [item("i1", "milk"), item("i2", "eggs")],
+  pointers: [{ id: "i3", target: "i1" }],
+  adds: [],
+  purchases: [{ id: "p1", itemId: "i1", date: "2026-01-02" }],
+};
+const TABLES = ["items", "pointers", "adds", "purchases"] as const;
+
+/** A small fake deployment: every table in one page. */
+function serverFor(
+  options: { hasData?: boolean; sequences?: number[]; wipePages?: number } = {},
+): Handler {
+  let exportPage = 0;
+  let wipeCalls = 0;
+  return ({ path, body }) => {
+    switch (path) {
+      case "/api/admin/status":
+        return {
+          body: { state: "ready", epoch: "e1", sequence: 5, hasData: options.hasData ?? false },
+        };
+      case "/api/admin/export": {
+        const cursor = body.cursor as { table: (typeof TABLES)[number] };
+        const index = TABLES.indexOf(cursor.table);
+        const next = TABLES[index + 1];
+        const sequence = options.sequences?.[exportPage] ?? 5;
+        exportPage += 1;
+        return {
+          body: {
+            table: cursor.table,
+            rows: ROWS[cursor.table],
+            next: next === undefined ? null : { table: next, after: "" },
+            state: "ready",
+            epoch: "e1",
+            sequence,
+          },
+        };
+      }
+      case "/api/admin/import/begin": {
+        if (body.wipe === true) {
+          wipeCalls += 1;
+          return {
+            body: { state: "importing", more: wipeCalls < (options.wipePages ?? 1), deleted: 7 },
+          };
+        }
+        return { body: { state: "importing" } };
+      }
+      case "/api/admin/import/batch":
+        return { body: { counts: {} } };
+      case "/api/admin/import/finish":
+        return { body: { epoch: "e2" } };
+      case "/api/admin/check":
+        return { body: { phase: "items", checked: 4, counts: {}, ids: {}, next: null } };
+      default:
+        return { status: 404, body: { error: "not_found" } };
+    }
+  };
+}
+
+function repoLikeFolder(): string {
+  const folder = join(root, "fake-repo");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "package.json"), "{}");
+  return folder;
+}
+
+function copyFixtureOutside(): string {
+  const file = join(root, "history.csv");
+  writeFileSync(file, SAMPLE);
+  return file;
+}
+
+function exportFileIn(dir: string): string {
+  const file = join(dir, "export.json");
+  writeFileSync(
+    file,
+    JSON.stringify(
+      buildExportFile({
+        exportedAt: "2026-12-24T00:00:00.000Z",
+        epoch: "e1",
+        state: "ready",
+        sequenceStart: 5,
+        sequenceEnd: 5,
+        rows: ROWS,
+      }),
+    ),
+  );
+  return file;
+}
+
+const mode = (path: string) => statSync(path).mode & 0o777;
+
+// ---- the token ---------------------------------------------------------------------------------
+
+describe("the admin token", () => {
+  test("--token is rejected in every spelling, and the value is not echoed", async () => {
+    for (const argv of [
+      ["check", "--token", "sekrit-value-1"],
+      ["check", "--token=sekrit-value-2"],
+      ["--token", "sekrit-value-3", "check"],
+      ["check", "-t", "sekrit-value-4"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.all).not.toContain("sekrit-value");
+      expect(result.calls).toEqual([]);
+    }
+  });
+
+  test("it is read from the environment and sent only as a bearer header, never in a body or URL", async () => {
+    const result = await run(["check"]);
+    expect(result.code).toBe(0);
+    const [call] = result.calls;
+    expect(((call?.init.headers ?? {}) as Record<string, string>).authorization).toBe(
+      `Bearer ${TOKEN}`,
+    );
+    expect(JSON.stringify(call?.body)).not.toContain(TOKEN);
+    expect(call?.init.redirect).toBe("error");
+    expect(call?.init.method).toBe("POST");
+  });
+
+  test("it is read from an owner-only file when the variable is unset; a file others can read is refused", async () => {
+    const dir = join(root, "config", "provisions");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "admin-token");
+    writeFileSync(file, `${TOKEN}\n`, { mode: 0o644 });
+    const open = await run(["check"], { env: { PROVISIONS_ADMIN_TOKEN: undefined } });
+    expect(open.code).toBe(1);
+    expect(open.err).toMatch(/chmod 600/);
+    expect(open.all).not.toContain(TOKEN);
+    expect(open.calls).toEqual([]);
+
+    rmSync(file);
+    writeFileSync(file, `${TOKEN}\n`, { mode: 0o600 });
+    const closed = await run(["check"], { env: { PROVISIONS_ADMIN_TOKEN: undefined } });
+    expect(closed.code).toBe(0);
+    expect(((closed.calls[0]?.init.headers ?? {}) as Record<string, string>).authorization).toBe(
+      `Bearer ${TOKEN}`,
+    );
+  });
+
+  test("a missing or short token stops before any request", async () => {
+    const none = await run(["check"], { env: { PROVISIONS_ADMIN_TOKEN: undefined } });
+    expect(none.code).toBe(1);
+    expect(none.calls).toEqual([]);
+    const short = await run(["check"], { env: { PROVISIONS_ADMIN_TOKEN: "short-token" } });
+    expect(short.code).toBe(1);
+    expect(short.all).not.toContain("short-token");
+  });
+
+  test("the token never appears in output, even when the server echoes it or fetch fails with it in the message", async () => {
+    const echoed = await run(["check"], {
+      handler: () => ({ status: 400, body: { error: TOKEN, detail: `Bearer ${TOKEN}` } }),
+    });
+    expect(echoed.code).toBe(1);
+    expect(echoed.all).not.toContain(TOKEN);
+
+    const thrown = await run(["check"], {
+      fetchThrows: new TypeError(`fetch failed: Authorization: Bearer ${TOKEN}`),
+    });
+    expect(thrown.code).toBe(1);
+    expect(thrown.err).toMatch(/could not reach the server/);
+    expect(thrown.all).not.toContain(TOKEN);
+
+    // Even a value the server hands back that happens to be the token is scrubbed from what is printed.
+    const code = await run(["sign-in-code", "someone@example.com"], {
+      handler: () => ({ body: { code: TOKEN, expiresInSeconds: 600 } }),
+    });
+    expect(code.all).not.toContain(TOKEN);
+  });
+
+  test("a 401 and a 404 are explained without quoting the server", async () => {
+    const denied = await run(["check"], {
+      handler: () => ({ status: 401, body: { error: "unauthorized" } }),
+    });
+    expect(denied.err).toMatch(/refused the admin token/);
+    const absent = await run(["check"], {
+      handler: () => ({ status: 404, body: { error: "not_found" } }),
+    });
+    expect(absent.err).toMatch(/404/);
+  });
+});
+
+// ---- the target --------------------------------------------------------------------------------
+
+describe("the target", () => {
+  test("a remote target that is not https is refused before any request", async () => {
+    for (const url of ["http://list.example.com", "ftp://list.example.com", "list.example.com"]) {
+      const result = await run(["check", "--url", url]);
+      expect(result.code, url).toBe(1);
+      expect(result.calls, url).toEqual([]);
+    }
+    expect(
+      (await run(["check"], { env: { PROVISIONS_URL: "http://list.example.com" } })).calls,
+    ).toEqual([]);
+  });
+
+  test("plain http is allowed for localhost and 127.0.0.1 only; credentials, paths and queries are refused", async () => {
+    expect((await run(["check", "--url", "http://localhost:8787"])).code).toBe(0);
+    expect((await run(["check", "--url", "http://127.0.0.1:8787"])).code).toBe(0);
+    expect((await run(["check", "--url", "http://localhost.example.com"])).calls).toEqual([]);
+    for (const url of [
+      "https://user:pass@list.example.com",
+      "https://list.example.com/app",
+      "https://list.example.com/?x=1",
+    ]) {
+      const result = await run(["check", "--url", url]);
+      expect(result.code, url).toBe(1);
+      expect(result.calls, url).toEqual([]);
+    }
+  });
+
+  test("no deployment is an error that says how to set one", async () => {
+    const result = await run(["check"], { env: { PROVISIONS_URL: undefined } });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/--url|PROVISIONS_URL/);
+  });
+});
+
+// ---- dry run -----------------------------------------------------------------------------------
+
+describe("import --dry-run", () => {
+  test("sends no request at all, needs no token, and prints the report and the three replay numbers", async () => {
+    const file = copyFixtureOutside();
+    const result = await run(
+      ["import", file, "--dry-run", "--timezone", "America/Denver", "--warm-up", "10"],
+      {
+        env: { PROVISIONS_ADMIN_TOKEN: undefined, PROVISIONS_URL: undefined },
+        fetchThrows: new Error("the network must not be touched"),
+      },
+    );
+    expect(result.code).toBe(0);
+    expect(result.calls).toEqual([]);
+    expect(result.out).toMatch(/on the first 30 tiles:\s+83\.8%/);
+    expect(result.out).toMatch(/reachable by search:\s+2\.7%/);
+    expect(result.out).toMatch(/new items:\s+13\.5%/);
+    // The merge report shows names (that is its purpose) but only to this terminal.
+    expect(result.out).toContain("avocados  <-  avocados x6, Avocado x4, avocado x3");
+    expect(result.out).toContain("Dry run: nothing was sent");
+    // Nothing was written anywhere.
+    expect(existsSync(join(root, "data"))).toBe(false);
+  });
+
+  test("a file missing a required column is rejected naming the column", async () => {
+    const file = join(root, "bad.csv");
+    writeFileSync(file, SAMPLE.replace("completedDate", "finished"));
+    const result = await run(["import", file, "--dry-run"]);
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("missing required column: completedDate");
+  });
+
+  test("an unknown time zone is an error", async () => {
+    const result = await run([
+      "import",
+      copyFixtureOutside(),
+      "--dry-run",
+      "--timezone",
+      "Nowhere/Land",
+    ]);
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/time zone/);
+  });
+
+  test("--report writes the merge report to a new owner-only file outside the repository", async () => {
+    const report = join(root, "report.txt");
+    const result = await run(["import", copyFixtureOutside(), "--dry-run", "--report", report]);
+    expect(result.code).toBe(0);
+    expect(readFileSync(report, "utf8")).toContain("Combined spellings");
+    expect(mode(report)).toBe(0o600);
+    // And it is never overwritten.
+    const again = await run(["import", copyFixtureOutside(), "--dry-run", "--report", report]);
+    expect(again.code).toBe(1);
+    expect(again.err).toMatch(/overwrite/);
+  });
+});
+
+// ---- path safety -------------------------------------------------------------------------------
+
+describe("paths inside the repository", () => {
+  test("a CSV inside the repository is refused, even the fixture", async () => {
+    const result = await run(["import", FIXTURE, "--dry-run"]);
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/inside the repository/);
+    expect(result.calls).toEqual([]);
+  });
+
+  test("the CSV, --out, --report and the restore file are each refused inside a repository folder", async () => {
+    const repo = repoLikeFolder();
+    const inside = join(repo, "history.csv");
+    writeFileSync(inside, SAMPLE);
+    const csv = await run(["import", inside, "--dry-run"], { repoRoot: repo });
+    expect(csv.code).toBe(1);
+    expect(csv.err).toMatch(/inside the repository/);
+
+    const out = await run(["export", "--out", join(repo, "export.json")], { repoRoot: repo });
+    expect(out.code).toBe(1);
+    expect(out.err).toMatch(/inside the repository/);
+    expect(existsSync(join(repo, "export.json"))).toBe(false);
+
+    const report = await run(
+      ["import", copyFixtureOutside(), "--dry-run", "--report", join(repo, "r.txt")],
+      {
+        repoRoot: repo,
+      },
+    );
+    expect(report.code).toBe(1);
+    expect(existsSync(join(repo, "r.txt"))).toBe(false);
+
+    const restoreFile = exportFileIn(repo);
+    const restore = await run(["restore", restoreFile], { repoRoot: repo });
+    expect(restore.code).toBe(1);
+    expect(restore.calls).toEqual([]);
+  });
+
+  test("a symlink does not get around it, for a file to read or a folder to write", async () => {
+    const repo = repoLikeFolder();
+    const secret = join(repo, "history.csv");
+    writeFileSync(secret, SAMPLE);
+    const outside = join(root, "elsewhere");
+    mkdirSync(outside);
+    const link = join(outside, "link.csv");
+    symlinkSync(secret, link);
+    const read = await run(["import", link, "--dry-run"], { repoRoot: repo });
+    expect(read.code).toBe(1);
+    expect(read.err).toMatch(/inside the repository/);
+
+    const folderLink = join(outside, "folder-link");
+    symlinkSync(repo, folderLink);
+    const write = await run(["export", "--out", join(folderLink, "export.json")], {
+      repoRoot: repo,
+    });
+    expect(write.code).toBe(1);
+    expect(readdirSync(repo).sort()).toEqual(["history.csv", "package.json"]);
+
+    // A link at the output name itself is never followed either: creation fails rather than writing through it.
+    const target = join(root, "victim.txt");
+    writeFileSync(target, "keep");
+    const fileLink = join(outside, "out.json");
+    symlinkSync(target, fileLink);
+    const through = await run(["export", "--out", fileLink], { repoRoot: repo });
+    expect(through.code).toBe(1);
+    expect(readFileSync(target, "utf8")).toBe("keep");
+  });
+
+  test("the default data folder inside the repository is refused", async () => {
+    const repo = repoLikeFolder();
+    const result = await run(["export"], {
+      repoRoot: repo,
+      env: { XDG_DATA_HOME: join(repo, "data") },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/repository/);
+  });
+
+  test("a cloud-synced folder is refused", async () => {
+    const cloud = join(root, "Dropbox");
+    mkdirSync(cloud);
+    const result = await run(["export", "--out", join(cloud, "export.json")]);
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/cloud-synced/);
+  });
+});
+
+// ---- output files ------------------------------------------------------------------------------
+
+describe("files the tool writes", () => {
+  test("an export goes to a 0700 per-user folder as a 0600 file, under a timestamped name, and never overwrites", async () => {
+    const first = await run(["export"]);
+    expect(first.code).toBe(0);
+    const dir = join(root, "data", "provisions");
+    expect(mode(dir)).toBe(0o700);
+    const [name] = readdirSync(dir);
+    expect(name).toBe("provisions-export-20261224T102030Z.json");
+    const file = join(dir, name as string);
+    expect(mode(file)).toBe(0o600);
+    expect(parseExportText(readFileSync(file, "utf8"), NOW_MS).ok).toBe(true);
+    expect(JSON.parse(readFileSync(file, "utf8")).normalizeVersion).toBe(NORMALIZE_VERSION);
+    expect(first.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases to /);
+    expect(first.out).toMatch(/cloud-synced/);
+
+    // The same second again: a new file, the first untouched.
+    const before = readFileSync(file, "utf8");
+    const second = await run(["export"]);
+    expect(second.code).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual([
+      "provisions-export-20261224T102030Z-2.json",
+      "provisions-export-20261224T102030Z.json",
+    ]);
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+
+  test("--out creates a new 0600 file and refuses an existing one", async () => {
+    const target = join(root, "mine.json");
+    expect((await run(["export", "--out", target])).code).toBe(0);
+    expect(mode(target)).toBe(0o600);
+    const content = readFileSync(target, "utf8");
+    const again = await run(["export", "--out", target]);
+    expect(again.code).toBe(1);
+    expect(readFileSync(target, "utf8")).toBe(content);
+  });
+
+  test("a default folder that other users can open is refused", async () => {
+    const dir = join(root, "data", "provisions");
+    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    const result = await run(["export"]);
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/chmod 700/);
+  });
+
+  test("an export during which a push lands is read again and is consistent", async () => {
+    const result = await run(["export"], {
+      handler: serverFor({ sequences: [5, 6, 6, 6, 6, 6, 6, 6] }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/reading again/);
+    const dir = join(root, "data", "provisions");
+    const [name] = readdirSync(dir);
+    const parsed = parseExportText(readFileSync(join(dir, name as string), "utf8"), NOW_MS);
+    expect(parsed.ok && parsed.value.sequenceStart).toBe(6);
+    expect(parsed.ok && parsed.value.sequenceEnd).toBe(6);
+    // A data set that never settles is an error, not a bad file.
+    const never = await run(["export", "--out", join(root, "never.json")], {
+      handler: serverFor({ sequences: Array.from({ length: 100 }, (_, i) => i) }),
+    });
+    expect(never.code).toBe(1);
+    expect(existsSync(join(root, "never.json"))).toBe(false);
+  });
+});
+
+// ---- the real commands -------------------------------------------------------------------------
+
+describe("import (real run)", () => {
+  test("begins, sends small idempotent batches in order, finishes, and prints counts only", async () => {
+    const file = copyFixtureOutside();
+    const result = await run(["import", file, "--timezone", "America/Denver"]);
+    expect(result.code).toBe(0);
+    const paths = result.calls.map((c) => c.path);
+    expect(paths[0]).toBe("/api/admin/import/begin");
+    expect(result.calls[0]?.body).toEqual({});
+    expect(paths.at(-1)).toBe("/api/admin/import/finish");
+    const batches = result.calls.filter((c) => c.path === "/api/admin/import/batch");
+    expect(paths.slice(1, -1).every((p) => p === "/api/admin/import/batch")).toBe(true);
+    const planned = await planImport(SAMPLE, { timeZone: "America/Denver" });
+    if (!planned.ok) throw new Error(planned.error);
+    const sent = (name: string) =>
+      batches.reduce((n, b) => n + ((b.body[name] as unknown[] | undefined)?.length ?? 0), 0);
+    expect(sent("items")).toBe(planned.value.items.length);
+    expect(sent("purchases")).toBe(planned.value.purchases.length);
+    expect(sent("ops")).toBe(planned.value.ops.length);
+    for (const b of batches) {
+      const rows = Object.values(b.body).reduce(
+        (n: number, list) => n + (list as unknown[]).length,
+        0,
+      );
+      expect(rows).toBeLessThanOrEqual(MAX_BATCH_ROWS);
+    }
+    // Counts, not names.
+    expect(result.out).toMatch(/Items: 22; purchase days: \d+; open lines: 4/);
+    expect(result.out).not.toContain("avocado");
+    // Nothing about the household was written to disk.
+    expect(existsSync(join(root, "data"))).toBe(false);
+  });
+
+  test("begin on an object that holds data stops with a message about --wipe and sends no batch", async () => {
+    const result = await run(["import", copyFixtureOutside()], {
+      handler: ({ path }) =>
+        path === "/api/admin/import/begin" ? { status: 409, body: { error: "has_data" } } : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/--wipe/);
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/import/begin"]);
+  });
+
+  test("a run that fails partway stops with an error; the same command run again completes", async () => {
+    const file = copyFixtureOutside();
+    let batchCalls = 0;
+    const server = serverFor();
+    const flaky: Handler = (call) => {
+      if (call.path === "/api/admin/import/batch") {
+        batchCalls += 1;
+        if (batchCalls === 3) return { status: 400, body: { error: "bad_request" } };
+      }
+      return server(call, 0);
+    };
+    const first = await run(["import", file], { handler: flaky });
+    expect(first.code).toBe(1);
+    expect(first.calls.filter((c) => c.path === "/api/admin/import/finish")).toHaveLength(0);
+    const second = await run(["import", file]);
+    expect(second.code).toBe(0);
+    expect(second.calls.at(-1)?.path).toBe("/api/admin/import/finish");
+  });
+
+  test("a server error is retried; the batch is safe to send again", async () => {
+    let seen = 0;
+    const server = serverFor();
+    const result = await run(["import", copyFixtureOutside()], {
+      handler: (call) => {
+        if (call.path === "/api/admin/import/batch" && ++seen === 2)
+          return { status: 503, body: {} };
+        return server(call, 0);
+      },
+    });
+    expect(result.code).toBe(0);
+  });
+
+  test("--wipe exports first when the server holds data, into the data folder, then wipes in repeated calls", async () => {
+    const dir = join(root, "data", "provisions");
+    let exportedBeforeBegin = false;
+    const server = serverFor({ hasData: true, wipePages: 3 });
+    const handler: Handler = (call, n) => {
+      if (
+        call.path === "/api/admin/import/begin" &&
+        call.body.wipe === true &&
+        !exportedBeforeBegin
+      ) {
+        exportedBeforeBegin = existsSync(dir) && readdirSync(dir).length === 1;
+      }
+      return server(call, n);
+    };
+    const result = await run(["import", copyFixtureOutside(), "--wipe"], { handler });
+    expect(result.code).toBe(0);
+    expect(exportedBeforeBegin).toBe(true);
+    const begins = result.calls.filter((c) => c.path === "/api/admin/import/begin");
+    expect(begins.map((c) => c.body)).toEqual([{ wipe: true }, { wipe: true }, { wipe: true }]);
+    expect(result.out).toMatch(/exporting it before the wipe/);
+    const [name] = readdirSync(dir);
+    expect(mode(join(dir, name as string))).toBe(0o600);
+  });
+
+  test("--wipe on an empty object takes no export", async () => {
+    const result = await run(["import", copyFixtureOutside(), "--wipe"]);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(root, "data"))).toBe(false);
+  });
+});
+
+describe("restore", () => {
+  test("an invalid file is rejected before any request, and says where without quoting content", async () => {
+    const file = join(root, "bad.json");
+    writeFileSync(file, JSON.stringify({ format: "provisions-export", version: 99 }));
+    const result = await run(["restore", file]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toMatch(/not valid \(version 99 is newer than this tool reads/);
+    const garbage = join(root, "garbage.json");
+    writeFileSync(garbage, "not json at all");
+    expect((await run(["restore", garbage])).calls).toEqual([]);
+  });
+
+  test("a file written under newer matching rules is refused before any request, naming both numbers", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...written, normalizeVersion: NORMALIZE_VERSION + 1 }));
+    const result = await run(["restore", file]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toContain(
+      `newer matching rules (file ${NORMALIZE_VERSION + 1}, this tool ${NORMALIZE_VERSION})`,
+    );
+  });
+
+  test("a file written under older rules is re-keyed on the way in, and the tool says how many", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    // "Kiwis" was keyed "kiwis" under version 1.
+    written.normalizeVersion = 1;
+    written.rows.items = [{ ...item("i1", "Kiwis"), key: "kiwis" }, item("i2", "eggs")];
+    written.rows.pointers = [];
+    written.rows.purchases = [];
+    writeFileSync(file, JSON.stringify(written));
+    const result = await run(["restore", file], { handler: serverFor({ hasData: false }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("1 items were re-keyed");
+    const sent = result.calls.find((c) => c.path === "/api/admin/import/batch");
+    const items = (sent?.body.items ?? []) as { key: string }[];
+    expect(items.map((row) => row.key)).toEqual([matchKey("Kiwis"), "egg"]);
+  });
+
+  test("a file whose items would collide under the current rules is refused before any request", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    written.normalizeVersion = 1;
+    written.rows.items = [
+      { ...item("i1", "Kiwi"), key: "kiwi" },
+      { ...item("i2", "Kiwis"), key: "kiwis" },
+    ];
+    written.rows.pointers = [];
+    written.rows.purchases = [];
+    writeFileSync(file, JSON.stringify(written));
+    const result = await run(["restore", file]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toMatch(/2 items would share a match key/);
+    expect(result.all).not.toMatch(/kiwi/i);
+  });
+
+  test("a file from before normalizeVersion existed is still restored", async () => {
+    const file = exportFileIn(root);
+    const { normalizeVersion: _dropped, ...older } = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify(older));
+    const result = await run(["restore", file], { handler: serverFor({ hasData: false }) });
+    expect(result.code).toBe(0);
+  });
+
+  test("a valid file is exported-if-data, wiped, sent in order and finished, then checked", async () => {
+    const file = exportFileIn(root);
+    const result = await run(["restore", file], { handler: serverFor({ hasData: true }) });
+    expect(result.code).toBe(0);
+    const paths = result.calls.map((c) => c.path);
+    const firstBegin = paths.indexOf("/api/admin/import/begin");
+    expect(paths.indexOf("/api/admin/export")).toBeGreaterThan(-1);
+    expect(paths.indexOf("/api/admin/export")).toBeLessThan(firstBegin);
+    const batches = result.calls
+      .filter((c) => c.path === "/api/admin/import/batch")
+      .map((c) => Object.keys(c.body)[0]);
+    expect(batches).toEqual(["items", "pointers", "purchases"]);
+    expect(paths.indexOf("/api/admin/import/finish")).toBeGreaterThan(
+      paths.lastIndexOf("/api/admin/import/batch"),
+    );
+    expect(paths.at(-1)).toBe("/api/admin/check");
+    expect(result.out).toMatch(/no violations/);
+  });
+});
+
+describe("the small commands", () => {
+  test("check prints counts and row IDs, and exits 1 when there are violations", async () => {
+    const clean = await run(["check"]);
+    expect(clean.code).toBe(0);
+    expect(clean.out).toMatch(/Checked 4 rows: no violations/);
+    const bad = await run(["check"], {
+      handler: () => ({
+        body: {
+          phase: "items",
+          checked: 9,
+          counts: { "add-points-nowhere": 2 },
+          ids: { "add-points-nowhere": ["a1", "a2"] },
+          next: null,
+        },
+      }),
+    });
+    expect(bad.code).toBe(1);
+    expect(bad.out).toMatch(/add-points-nowhere: 2 \(ids: a1, a2\)/);
+  });
+
+  test("check suggests rekey when keys are out of date, and only then", async () => {
+    const page = (counts: Record<string, number>) => () => ({
+      body: {
+        phase: "items",
+        checked: 3,
+        counts,
+        ids: { "item-key-not-from-name": ["i1"] },
+        next: null,
+      },
+    });
+    const stale = await run(["check"], { handler: page({ "item-key-not-from-name": 1 }) });
+    expect(stale.code).toBe(1);
+    expect(stale.out).toMatch(/item-key-not-from-name: 1 \(ids: i1\)/);
+    expect(stale.out).toMatch(/run the rekey command/);
+    const other = await run(["check"], { handler: page({ "add-points-nowhere": 1 }) });
+    expect(other.out).not.toMatch(/rekey/);
+    expect((await run(["check"])).out).not.toMatch(/rekey/);
+  });
+
+  test("init on a fresh deployment says it is set up and sends only the init call", async () => {
+    const result = await run(["init"], {
+      handler: () => ({ body: { state: "ready", created: true } }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("Set up: the list is ready and empty.\n");
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/init"]);
+    expect(result.calls[0]?.init.method).toBe("POST");
+  });
+
+  test("init on a deployment that is already set up says so and exits 0", async () => {
+    const result = await run(["init"], {
+      handler: () => ({ body: { state: "ready", created: false } }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("Already set up.\n");
+  });
+
+  test("init refused during an import says what state it is in and what to run", async () => {
+    const result = await run(["init"], {
+      handler: () => ({ status: 409, body: { error: "importing" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toMatch(/import is under way/);
+    expect(result.err).toMatch(/import command again/);
+    expect(result.err).toMatch(/import --wipe/);
+  });
+
+  test("init refused on a server that holds rows says to use import --wipe", async () => {
+    const result = await run(["init"], {
+      handler: () => ({ status: 409, body: { error: "has_data" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/not set up but already holds rows/);
+    expect(result.err).toMatch(/import with --wipe/);
+  });
+
+  test("init after an unfinished wipe says to run the wipe again", async () => {
+    const result = await run(["init"], {
+      handler: () => ({ status: 409, body: { error: "wipe_incomplete" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(
+      /earlier wipe did not finish; run the same command again with --wipe/,
+    );
+  });
+
+  test("init takes no arguments and is in the usage text", async () => {
+    const extra = await run(["init", "now"]);
+    expect(extra.code).toBe(2);
+    expect(extra.calls).toEqual([]);
+    expect((await run(["--help"])).out).toMatch(/^ {2}init$/m);
+  });
+
+  test("rekey posts to the rekey route and prints counts only", async () => {
+    const result = await run(["rekey"], {
+      handler: () => ({ body: { checked: 12, changed: 3 } }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("Checked 12 items: 3 re-keyed.\n");
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/rekey"]);
+    expect(result.calls[0]?.init.method).toBe("POST");
+  });
+
+  test("rekey reports a collision with a count and the IDs, and says what to do", async () => {
+    const result = await run(["rekey"], {
+      handler: () => ({
+        status: 409,
+        body: { error: "collision", items: ["i1", "i2", "bad id!"] },
+      }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("3 items would share a match key");
+    expect(result.out).toContain("nothing was changed");
+    expect(result.out).toContain("i1, i2, <invalid id>");
+    expect(result.out).toContain("Combine them in the app, then run rekey again.");
+  });
+
+  test("rekey reports an empty key, a household that is not ready, and a bad answer", async () => {
+    const empty = await run(["rekey"], {
+      handler: () => ({ status: 409, body: { error: "empty_key", items: ["i9"] } }),
+    });
+    expect(empty.code).toBe(1);
+    expect(empty.out).toContain("1 items have a name that gives no match key");
+    const notReady = await run(["rekey"], {
+      handler: () => ({ status: 409, body: { error: "not_ready" } }),
+    });
+    expect(notReady.code).toBe(1);
+    expect(notReady.err).toMatch(/not ready/);
+    const bad = await run(["rekey"], {
+      handler: () => ({ body: { checked: "many", changed: 1 } }),
+    });
+    expect(bad.code).toBe(1);
+    expect(bad.err).toMatch(/unexpected answer to rekey/);
+    const refused = await run(["rekey"], { handler: () => ({ status: 401, body: {} }) });
+    expect(refused.err).toMatch(/refused the admin token/);
+  });
+
+  test("rekey takes no arguments and is in the usage text", async () => {
+    const extra = await run(["rekey", "now"]);
+    expect(extra.code).toBe(2);
+    expect(extra.calls).toEqual([]);
+    expect((await run(["--help"])).out).toMatch(/^ {2}rekey$/m);
+  });
+
+  test("sign-in-code prints only the code and its lifetime; an unlisted address is refused without echoing it", async () => {
+    const ok = await run(["sign-in-code", "someone@example.com"], {
+      handler: () => ({ body: { code: "123456", expiresInSeconds: 600 } }),
+    });
+    expect(ok.code).toBe(0);
+    expect(ok.out).toBe("123456 (valid for 10 minutes)\n");
+    expect(ok.err).toBe("");
+    const refused = await run(["sign-in-code", "stranger@example.com"], {
+      handler: () => ({ status: 403, body: { error: "not_listed" } }),
+    });
+    expect(refused.code).toBe(1);
+    expect(refused.all).not.toContain("stranger");
+    expect(refused.all).not.toMatch(/\d{6}/);
+  });
+
+  test("end-sessions does not echo the address", async () => {
+    const result = await run(["end-sessions", "someone@example.com"], {
+      handler: () => ({ body: { ok: true } }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.all).not.toContain("someone");
+    expect(result.calls[0]?.body).toEqual({ email: "someone@example.com" });
+  });
+
+  test("usage mistakes exit 2 and send nothing", async () => {
+    for (const argv of [
+      [],
+      ["unknown"],
+      ["import"],
+      ["restore"],
+      ["end-sessions", "not-an-address"],
+      ["export", "extra"],
+      ["check", "--nope"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls).toEqual([]);
+    }
+    expect((await run(["--help"])).code).toBe(0);
+  });
+});
+
+// ======================================================================================================
+// More checks on files, paths and refusals
+// ======================================================================================================
+
+const ESC = "\u001b";
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the point of the check
+const CONTROLS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
+
+/** A rich, valid export: items (one with an extra key), a pointer, an add and a purchase. */
+function richRows(): ExportRows {
+  return {
+    items: [
+      { ...item("i-milk", "milk"), extraKeys: ["moo juice"] },
+      item("i-eggs", "eggs"),
+      item("i-oats", "oats"),
+    ],
+    pointers: [{ id: "i-old", target: "i-milk" }],
+    adds: [
+      {
+        id: "a1",
+        itemId: "i-old",
+        note: "2",
+        urgent: false,
+        stamp,
+        deviceTime: 1,
+        checks: [],
+        cancelled: [],
+        removedStamp: null,
+        noteStamp: stamp,
+        urgentStamp: stamp,
+      },
+    ],
+    purchases: [{ id: "p1", itemId: "i-eggs", date: "2026-01-02" }],
+  };
+}
+
+function writeExport(rows: ExportRows, name = "export.json"): string {
+  const file = join(root, name);
+  writeFileSync(
+    file,
+    JSON.stringify(
+      buildExportFile({
+        exportedAt: "2026-12-24T00:00:00.000Z",
+        epoch: "e1",
+        state: "ready",
+        sequenceStart: 5,
+        sequenceEnd: 5,
+        rows,
+      }),
+    ),
+  );
+  return file;
+}
+
+/** A server that remembers what each batch holds, so the order of batches can be checked. */
+function recordingServer(known: Set<string>, problems: string[]): Handler {
+  const base = serverFor({ hasData: false });
+  return (call, n) => {
+    if (call.path === "/api/admin/import/batch") {
+      const b = call.body as Record<string, { id?: string; itemId?: string; target?: string }[]>;
+      for (const row of [...(b.pointers ?? [])]) {
+        if (!known.has(row.target as string)) problems.push(`pointer ${row.id} before its target`);
+      }
+      for (const row of [...(b.purchases ?? []), ...(b.adds ?? []), ...(b.ops ?? [])]) {
+        if (!known.has(row.itemId as string)) problems.push(`row ${row.id} before its item`);
+      }
+      for (const row of [...(b.items ?? []), ...(b.pointers ?? [])]) known.add(row.id as string);
+    }
+    return base(call, n);
+  };
+}
+
+describe("M1: the whole file is validated before anything is sent", () => {
+  const cases: Record<string, (rows: ExportRows) => void> = {
+    "two items owning one key": (r) => {
+      r.items.push(item("i-dup", "milk"));
+    },
+    "a key owned through an extra key": (r) => {
+      (r.items[1] as { extraKeys: string[] }).extraKeys = ["milk"];
+    },
+    "a pointer cycle": (r) => {
+      r.pointers = [
+        { id: "pa", target: "pb" },
+        { id: "pb", target: "pa" },
+      ];
+    },
+    "a dangling pointer": (r) => {
+      r.pointers.push({ id: "pz", target: "nowhere" });
+    },
+    "a pointer to itself": (r) => {
+      r.pointers.push({ id: "pz", target: "pz" });
+    },
+    "a control character in an ID": (r) => {
+      (r.items[0] as { id: string }).id = `i-milk${ESC}[2J`;
+    },
+    "a year-9000 stamp": (r) => {
+      (r.items[2] as { nameStamp: string }).nameStamp = formatStamp(
+        Date.UTC(9000, 0, 1),
+        0,
+        "device-a",
+      );
+    },
+    "a purchase dated 9999-99-99": (r) => {
+      (r.purchases[0] as { date: string }).date = "9999-99-99";
+    },
+    "an add naming a missing item": (r) => {
+      (r.adds[0] as { itemId: string }).itemId = "nothing";
+    },
+    "a purchase naming a missing item": (r) => {
+      (r.purchases[0] as { itemId: string }).itemId = "nothing";
+    },
+    "a note with an escape sequence": (r) => {
+      (r.adds[0] as { note: string }).note = `${ESC}]52;c;ZXZpbA==\u0007`;
+    },
+  };
+
+  for (const [name, mutate] of Object.entries(cases)) {
+    test(`${name}: restore is rejected and NO request is sent`, async () => {
+      const rows = richRows();
+      mutate(rows);
+      const result = await run(["restore", writeExport(rows)]);
+      expect(result.code).toBe(1);
+      expect(result.calls).toEqual([]);
+      expect(result.err).toMatch(/not valid \(rows\./);
+      expect(result.all).not.toMatch(CONTROLS);
+    });
+  }
+
+  test("the reviewer's file with all of it at once", async () => {
+    const rows = richRows();
+    for (const mutate of Object.values(cases)) mutate(rows);
+    const result = await run(["restore", writeExport(rows)]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+  });
+
+  test("a row too large for one request is rejected before any request, naming its table and ID", async () => {
+    const rows = richRows();
+    (rows.adds[0] as { checks: unknown[] }).checks = Array.from({ length: 4000 }, (_, c) => ({
+      id: `check-with-a-long-id-${c}`.padEnd(60, "x"),
+      stamp,
+      deviceTime: 1,
+      date: "2026-01-02",
+    }));
+    const result = await run(["restore", writeExport(rows)]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toContain("a row in adds (id a1) is too large for one request");
+  });
+
+  test("batches are sent items, pointers, purchases, adds, and each names only what an earlier batch has", async () => {
+    const known = new Set<string>();
+    const problems: string[] = [];
+    const rows = richRows();
+    const result = await run(["restore", writeExport(rows)], {
+      handler: recordingServer(known, problems),
+    });
+    expect(result.code).toBe(0);
+    const order = result.calls
+      .filter((c) => c.path === "/api/admin/import/batch")
+      .map((c) => Object.keys(c.body)[0]);
+    expect(order).toEqual(["items", "pointers", "purchases", "adds"]);
+    expect(problems).toEqual([]);
+  });
+
+  test("a CSV import is held to the same pre-flight: a completed date in year 9000 sends nothing", async () => {
+    const csv = `${SAMPLE.trimEnd()}\nTk9999,future milk,6Xsec,,true,,4,,,Groceries,,2025-01-02T17:30:00.654321Z,,9000-01-04T17:30:00.123456Z\n`;
+    const file = join(root, "future.csv");
+    writeFileSync(file, csv);
+    const real = await run(["import", file, "--timezone", "UTC"]);
+    expect(real.code).toBe(1);
+    expect(real.calls).toEqual([]);
+    expect(real.err).toMatch(/refused by the server/);
+    expect(real.err).toMatch(/plan\.purchases\[\d+\]\.date/);
+    // A dry run says so too, but still sends nothing.
+    const dry = await run(["import", file, "--dry-run", "--timezone", "UTC"]);
+    expect(dry.code).toBe(1);
+    expect(dry.calls).toEqual([]);
+    expect(dry.out).toMatch(/WARNING: the server would refuse this import/);
+  });
+
+  test("the sample CSV passes the pre-flight and its batches arrive in a safe order", async () => {
+    const known = new Set<string>();
+    const problems: string[] = [];
+    const result = await run(["import", copyFixtureOutside(), "--timezone", "America/Denver"], {
+      handler: recordingServer(known, problems),
+    });
+    expect(result.code).toBe(0);
+    expect(problems).toEqual([]);
+    const kinds = result.calls
+      .filter((c) => c.path === "/api/admin/import/batch")
+      .map((c) => Object.keys(c.body)[0] as string);
+    const rank = ["items", "pointers", "purchases", "adds", "ops"];
+    expect(kinds.map((k) => rank.indexOf(k))).toEqual(
+      [...kinds.map((k) => rank.indexOf(k))].sort((a, b) => a - b),
+    );
+  });
+
+  test("a safety export that would not restore stops the wipe before it starts", async () => {
+    const calls: string[] = [];
+    const base = serverFor({ hasData: true });
+    const result = await run(["restore", writeExport(richRows())], {
+      handler: async (call, n) => {
+        calls.push(call.path);
+        const answer = (await base(call, n)) as Answer;
+        if (call.path === "/api/admin/export") {
+          const body = answer.body as { table: string; rows: unknown[] };
+          // A pointer to nothing: the export would not pass restore validation.
+          if (body.table === "pointers") body.rows = [{ id: "ptr", target: "nowhere" }];
+        }
+        return answer;
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/not restorable/);
+    expect(calls).not.toContain("/api/admin/import/begin");
+    expect(calls).not.toContain("/api/admin/import/batch");
+  });
+});
+
+describe("M2: nothing hostile reaches the terminal", () => {
+  test("a hostile sign-in code is refused, not printed", async () => {
+    for (const code of [`${ESC}]52;c;ZXZpbA==\u0007`, "12", "123456789012", "12 34", "١٢٣٤"]) {
+      const result = await run(["sign-in-code", "someone@example.com"], {
+        handler: () => ({ body: { code, expiresInSeconds: 600 } }),
+      });
+      expect(result.code, code).toBe(1);
+      expect(result.all).not.toMatch(CONTROLS);
+      expect(result.out).toBe("");
+    }
+    const lifetimes = [-1, 1.5, Number.MAX_SAFE_INTEGER + 2, "600", null];
+    for (const expiresInSeconds of lifetimes) {
+      const result = await run(["sign-in-code", "someone@example.com"], {
+        handler: () => ({ body: { code: "123456", expiresInSeconds } }),
+      });
+      expect(result.code, String(expiresInSeconds)).toBe(1);
+      expect(result.out).toBe("");
+    }
+    const good = await run(["sign-in-code", "someone@example.com"], {
+      handler: () => ({ body: { code: "123456", expiresInSeconds: 600 } }),
+    });
+    expect(good.out).toBe("123456 (valid for 10 minutes)\n");
+  });
+
+  test("check: counts must be safe whole numbers, kinds a short lowercase word, IDs in the app's alphabet", async () => {
+    const page = (counts: unknown, ids: unknown = {}) => ({
+      body: { phase: "items", checked: 3, counts, ids, next: null },
+    });
+    for (const bad of [
+      page({ "add-points-nowhere": -1 }),
+      page({ "add-points-nowhere": 1.5 }),
+      page({ "add-points-nowhere": "9" }),
+      page({ "add-points-nowhere": Number.MAX_SAFE_INTEGER + 2 }),
+      page({ [`${ESC}[2Jx`]: 1 }),
+      page({ UPPER: 1 }),
+      page({ [`${"x".repeat(41)}`]: 1 }),
+      page({ "add-points-nowhere": 1 }, { [`${ESC}x`]: ["a"] }),
+      { body: { phase: "items", checked: -3, counts: {}, ids: {}, next: null } },
+      { body: { phase: "nonsense", checked: 3, counts: {}, ids: {}, next: null } },
+    ]) {
+      const result = await run(["check"], { handler: () => bad });
+      expect(result.code).toBe(1);
+      expect(result.all).not.toMatch(CONTROLS);
+      expect(result.err).toMatch(/unexpected answer to a check page/);
+    }
+    const shown = await run(["check"], {
+      handler: () =>
+        page(
+          { "add-points-nowhere": 2 },
+          { "add-points-nowhere": ["a-good_id-1", `${ESC}]52;c;Zm9v\u0007`, "has space"] },
+        ),
+    });
+    expect(shown.code).toBe(1);
+    expect(shown.out).toContain(
+      "add-points-nowhere: 2 (ids: a-good_id-1, <invalid id>, <invalid id>)",
+    );
+    expect(shown.all).not.toMatch(CONTROLS);
+  });
+
+  test("a hostile export page (state, epoch, sequence, table, rows) is refused", async () => {
+    const real = serverFor();
+    const mutate = (change: (body: Record<string, unknown>) => void): Handler => {
+      return async (call, n) => {
+        const answer = (await real(call, n)) as Answer;
+        if (call.path === "/api/admin/export") change(answer.body as Record<string, unknown>);
+        return answer;
+      };
+    };
+    for (const change of [
+      (b: Record<string, unknown>) => {
+        b.state = `${ESC}[31mready`;
+      },
+      (b: Record<string, unknown>) => {
+        b.epoch = 5;
+      },
+      (b: Record<string, unknown>) => {
+        b.epoch = "e".repeat(129);
+      },
+      (b: Record<string, unknown>) => {
+        b.sequence = -4;
+      },
+      (b: Record<string, unknown>) => {
+        b.table = "pointers";
+      },
+      (b: Record<string, unknown>) => {
+        b.rows = Array.from({ length: 201 }, () => ({}));
+      },
+      (b: Record<string, unknown>) => {
+        b.next = { table: `${ESC}x`, after: "" };
+      },
+    ]) {
+      const result = await run(["export", "--out", join(root, `hostile-${Math.random()}.json`)], {
+        handler: mutate(change),
+      });
+      expect(result.code).toBe(1);
+      expect(result.all).not.toMatch(CONTROLS);
+    }
+  });
+
+  test("a hostile error code from the server is not printed", async () => {
+    const result = await run(["check"], {
+      handler: () => ({ status: 409, body: { error: `${ESC}]52;c;Zm9v\u0007` } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toBe("the server answered 409\n");
+  });
+
+  test("whatever reaches stdout or stderr loses control characters, in the one output path", async () => {
+    // An unexpected error's message, and a file name the tool echoes back.
+    const result = await run(["export", "--out", join(root, `named${ESC}[2Jx.json`)], {
+      deps: {
+        now: () => {
+          throw new Error(`boom ${ESC}]52;c;Zm9v\u0007 and\rforged line\u009b`);
+        },
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.all).not.toMatch(CONTROLS);
+    expect(result.err).toContain("boom ?]52;c;Zm9v? and?forged line?");
+    // Newlines the tool itself writes survive.
+    expect(result.err.endsWith("\n")).toBe(true);
+    const named = await run(["export", "--out", join(root, `named${ESC}[2Jx.json`)]);
+    expect(named.code).toBe(0);
+    expect(named.out).toContain("named?[2Jx.json");
+    expect(named.all).not.toMatch(CONTROLS);
+  });
+
+  test("a hostile CSV: names with escape sequences, bidi and zero-width characters never reach the terminal or the report file", async () => {
+    const row = (id: string, name: string, done = "true") =>
+      `${id},"${name}",6Xsec,,${done},,4,,,Groceries,,2025-01-02T17:30:00.654321Z,,2025-01-04T17:30:00.123456Z`;
+    const header = SAMPLE.split("\n")[0] as string;
+    const csv = [
+      header,
+      row("T1", "milk"),
+      row("T2", `evil${ESC}]52;c;ZXZpbA==\u0007clip`),
+      row("T3", `rev\u202eersed name`),
+      row("T4", `zero\u200bwidth and\u2066isolate\u2069s`),
+      row("T5", `bells\u0007and\u009bcsi`),
+      row("T6", "two avocados\u2028forged line"),
+      row("T7", "avocado"),
+      row("T8", "Avocado"),
+    ].join("\n");
+    const file = join(root, "hostile.csv");
+    writeFileSync(file, `${csv}\n`);
+    const report = join(root, "hostile-report.txt");
+    const result = await run([
+      "import",
+      file,
+      "--dry-run",
+      "--timezone",
+      "UTC",
+      "--report",
+      report,
+    ]);
+    expect(result.all).not.toMatch(CONTROLS);
+    expect(result.all).not.toContain("\u2028");
+    const saved = readFileSync(report, "utf8");
+    expect(saved).not.toMatch(CONTROLS);
+    // Names with controls are skipped as unusable; the skip list shows them made harmless.
+    expect(saved).toContain("no usable name");
+    expect(saved).toContain("evil?]52;c;ZXZpbA==?clip");
+    // Real runs print counts only, and still nothing hostile.
+    const real = await run(["import", file, "--timezone", "UTC"]);
+    expect(real.code).toBe(0);
+    expect(real.all).not.toMatch(CONTROLS);
+  });
+
+  test("a hostile server cannot make the tool print the token either", async () => {
+    const result = await run(["check"], {
+      handler: ({ init }) => ({
+        status: 500,
+        body: { error: "x", echo: (init.headers as Record<string, string>).authorization },
+      }),
+    });
+    expect(result.all).not.toContain(TOKEN);
+  });
+});
+
+describe("L1: the repository guard", () => {
+  // Case-sensitivity of the volume the temporary folder is on.
+  const probe = mkdtempSync(join(tmpdir(), "provisions-case-"));
+  writeFileSync(join(probe, "Probe"), "x");
+  const caseInsensitive = existsSync(join(probe, "pROBE"));
+  rmSync(probe, { recursive: true, force: true });
+
+  test.skipIf(!caseInsensitive)(
+    "a wrong-case spelling of a path inside the repository is still inside (case-insensitive volume)",
+    async () => {
+      const repo = join(root, "Fake-Repo");
+      mkdirSync(repo);
+      writeFileSync(join(repo, "package.json"), "{}");
+      writeFileSync(join(repo, "History.csv"), SAMPLE);
+      // The repository root is given in one case and the file in another.
+      const read = await run(["import", join(root, "fake-repo", "history.CSV"), "--dry-run"], {
+        repoRoot: join(root, "FAKE-REPO"),
+      });
+      expect(read.code).toBe(1);
+      expect(read.err).toMatch(/inside the repository/);
+      const write = await run(["export", "--out", join(root, "FAKE-repo", "out.json")], {
+        repoRoot: repo,
+      });
+      expect(write.code).toBe(1);
+      expect(write.err).toMatch(/inside the repository/);
+      expect(existsSync(join(repo, "out.json"))).toBe(false);
+      const restore = await run(["restore", join(root, "fake-REPO", "history.csv")], {
+        repoRoot: repo,
+      });
+      expect(restore.code).toBe(1);
+      expect(restore.calls).toEqual([]);
+    },
+  );
+
+  test("a folder inside the repository whose name starts with two dots is inside; a real sibling is not", async () => {
+    const repo = repoLikeFolder();
+    mkdirSync(join(repo, "..data"));
+    writeFileSync(join(repo, "..data", "history.csv"), SAMPLE);
+    const inside = await run(["import", join(repo, "..data", "history.csv"), "--dry-run"], {
+      repoRoot: repo,
+    });
+    expect(inside.code).toBe(1);
+    expect(inside.err).toMatch(/inside the repository/);
+    const out = await run(["export", "--out", join(repo, "..data", "export.json")], {
+      repoRoot: repo,
+    });
+    expect(out.code).toBe(1);
+    expect(existsSync(join(repo, "..data", "export.json"))).toBe(false);
+
+    const sibling = join(root, "..sibling");
+    mkdirSync(sibling);
+    writeFileSync(join(sibling, "history.csv"), SAMPLE);
+    const outside = await run(["import", join(sibling, "history.csv"), "--dry-run"], {
+      repoRoot: repo,
+    });
+    expect(outside.code).toBe(0);
+  });
+
+  test("isInside: the folder itself and everything under it, nothing beside or above", async () => {
+    const { isInside } = await import("../../scripts/admin.ts");
+    expect(isInside("/a/b", "/a/b")).toBe(true);
+    expect(isInside("/a/b", "/a/b/c")).toBe(true);
+    expect(isInside("/a/b", "/a/b/..c/d")).toBe(true);
+    expect(isInside("/a/b", "/a/b/..")).toBe(false);
+    expect(isInside("/a/b", "/a")).toBe(false);
+    expect(isInside("/a/b", "/a/bc")).toBe(false);
+    expect(isInside("/a/b", "/elsewhere")).toBe(false);
+  });
+});
+
+describe("L3: the tool does not loop forever on a hostile server", () => {
+  const advancing = (n: number) => ({ table: "items", after: `after-${n}` });
+
+  test("an export cursor that does not advance stops the export", async () => {
+    let pages = 0;
+    const result = await run(["export", "--out", join(root, "stuck.json")], {
+      handler: () => {
+        pages += 1;
+        return {
+          body: {
+            table: "items",
+            rows: [],
+            next: { table: "items", after: "same" },
+            state: "ready",
+            epoch: "e1",
+            sequence: 5,
+          },
+        };
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/did not advance/);
+    expect(pages).toBeLessThanOrEqual(3);
+    expect(existsSync(join(root, "stuck.json"))).toBe(false);
+  });
+
+  test("an export cursor that goes back to an earlier table, or repeats one, stops it", async () => {
+    let n = 0;
+    const result = await run(["export", "--out", join(root, "loop.json")], {
+      handler: () => {
+        n += 1;
+        const table = n === 1 ? "items" : "pointers";
+        const next = n === 1 ? { table: "pointers", after: "" } : { table: "items", after: "" };
+        return { body: { table, rows: [], next, state: "ready", epoch: "e1", sequence: 5 } };
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/did not advance/);
+  });
+
+  test("a server that pages forever is stopped by the row cap or the page cap", async () => {
+    let pages = 0;
+    const rows = Array.from({ length: 200 }, () => ({}));
+    const result = await run(["export", "--out", join(root, "forever.json")], {
+      handler: () => {
+        pages += 1;
+        return {
+          body: {
+            table: "items",
+            rows,
+            next: advancing(pages),
+            state: "ready",
+            epoch: "e1",
+            sequence: 5,
+          },
+        };
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/too many rows/);
+    // 500,000 rows at 200 a page.
+    expect(pages).toBe(2501);
+  });
+
+  test("a server that pages forever with empty pages is stopped by the page cap", async () => {
+    let pages = 0;
+    const result = await run(["export", "--out", join(root, "empty-forever.json")], {
+      handler: () => {
+        pages += 1;
+        return {
+          body: {
+            table: "items",
+            rows: [],
+            next: advancing(pages),
+            state: "ready",
+            epoch: "e1",
+            sequence: 5,
+          },
+        };
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/too many pages/);
+    expect(pages).toBe(10_000);
+  });
+
+  test("a check cursor that does not advance, or never ends, stops the check", async () => {
+    const stuck = await run(["check"], {
+      handler: () => ({
+        body: {
+          phase: "items",
+          checked: 1,
+          counts: {},
+          ids: {},
+          next: { phase: "items", after: "x" },
+        },
+      }),
+    });
+    expect(stuck.code).toBe(1);
+    expect(stuck.err).toMatch(/did not advance/);
+    let pages = 0;
+    const endless = await run(["check"], {
+      handler: () => {
+        pages += 1;
+        return {
+          body: {
+            phase: "items",
+            checked: 1,
+            counts: {},
+            ids: {},
+            next: { phase: "items", after: `after-${pages}` },
+          },
+        };
+      },
+    });
+    expect(endless.code).toBe(1);
+    expect(endless.err).toMatch(/too many pages/);
+  });
+
+  test("a wipe that says 'more' while deleting nothing stops, and one that never ends is capped", async () => {
+    const idle = await run(["restore", exportFileIn(root)], {
+      handler: (call, n) =>
+        call.path === "/api/admin/import/begin"
+          ? { body: { state: "importing", more: true, deleted: 0 } }
+          : serverFor()(call, n),
+    });
+    expect(idle.code).toBe(1);
+    expect(idle.err).toMatch(/deleted none/);
+    expect(idle.calls.filter((c) => c.path === "/api/admin/import/begin")).toHaveLength(1);
+
+    let calls = 0;
+    const endless = await run(["restore", exportFileIn(root)], {
+      handler: (call, n) => {
+        if (call.path !== "/api/admin/import/begin") return serverFor()(call, n);
+        calls += 1;
+        return { body: { state: "importing", more: true, deleted: 1 } };
+      },
+    });
+    expect(endless.code).toBe(1);
+    expect(endless.err).toMatch(/did not finish/);
+    expect(calls).toBe(10_000);
+
+    const nonsense = await run(["restore", exportFileIn(root)], {
+      handler: (call, n) =>
+        call.path === "/api/admin/import/begin"
+          ? { body: { state: "importing", more: true, deleted: -5 } }
+          : serverFor()(call, n),
+    });
+    expect(nonsense.code).toBe(1);
+    expect(nonsense.err).toMatch(/unexpected answer to a wipe call/);
+  });
+
+  test("an answer larger than the response cap is refused without being read whole", async () => {
+    const huge = "x".repeat(MAX_RESPONSE_BYTES + 10);
+    const result = await run(["check"], { handler: () => ({ raw: huge }) });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/larger than this tool will read/);
+    // And a normal 200-row page is far below the cap.
+    const page = JSON.stringify({
+      rows: Array.from({ length: 200 }, (_, n) => ({
+        ...item(`i${n}`, "milk"),
+        pad: "x".repeat(400),
+      })),
+    });
+    expect(page.length * 100).toBeLessThan(MAX_RESPONSE_BYTES * 2);
+    expect(page.length).toBeLessThan(MAX_RESPONSE_BYTES / 50);
+  });
+});
+
+describe("the token file and the token", () => {
+  const configDir = () => join(root, "config", "provisions");
+  const withFile = (content: string, fileMode = 0o600, dirMode = 0o700) => {
+    mkdirSync(configDir(), { recursive: true });
+    chmodSync(configDir(), dirMode);
+    const file = join(configDir(), "admin-token");
+    writeFileSync(file, content, { mode: fileMode });
+    chmodSync(file, fileMode);
+    return file;
+  };
+  const viaFile = () => run(["check"], { env: { PROVISIONS_ADMIN_TOKEN: undefined } });
+
+  test("a file readable by the group (0640), or writable by it (0620), is refused; 0600 and 0400 are fine", async () => {
+    for (const bad of [0o640, 0o620, 0o604, 0o660]) {
+      rmSync(configDir(), { recursive: true, force: true });
+      withFile(`${TOKEN}\n`, bad);
+      const result = await viaFile();
+      expect(result.code, bad.toString(8)).toBe(1);
+      expect(result.err).toMatch(/chmod 600/);
+      expect(result.calls).toEqual([]);
+    }
+    for (const good of [0o600, 0o400]) {
+      rmSync(configDir(), { recursive: true, force: true });
+      withFile(`${TOKEN}\n`, good);
+      expect((await viaFile()).code, good.toString(8)).toBe(0);
+    }
+  });
+
+  test("a file owned by someone else is refused", async () => {
+    withFile(`${TOKEN}\n`);
+    const uid = process.getuid?.() ?? 0;
+    const spy = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+    try {
+      const result = await viaFile();
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/belongs to another user/);
+      expect(result.calls).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("a folder that group or others can write to is refused", async () => {
+    for (const dirMode of [0o775, 0o757, 0o777]) {
+      rmSync(configDir(), { recursive: true, force: true });
+      withFile(`${TOKEN}\n`, 0o600, dirMode);
+      const result = await viaFile();
+      expect(result.code, dirMode.toString(8)).toBe(1);
+      expect(result.err).toMatch(/folder holding the admin token file is writable/);
+      expect(result.calls).toEqual([]);
+    }
+    rmSync(configDir(), { recursive: true, force: true });
+    withFile(`${TOKEN}\n`, 0o600, 0o755);
+    expect((await viaFile()).code).toBe(0);
+  });
+
+  test("a single trailing line break is trimmed; whitespace anywhere else is refused with a clear message", async () => {
+    for (const ok of [`${TOKEN}\n`, `${TOKEN}\r\n`, TOKEN]) {
+      rmSync(configDir(), { recursive: true, force: true });
+      withFile(ok);
+      const result = await viaFile();
+      expect(result.code, JSON.stringify(ok)).toBe(0);
+      expect(((result.calls[0]?.init.headers ?? {}) as Record<string, string>).authorization).toBe(
+        `Bearer ${TOKEN}`,
+      );
+    }
+    for (const bad of [
+      `${TOKEN.slice(0, 20)}\n${TOKEN.slice(20)}\n`,
+      `${TOKEN.slice(0, 20)} ${TOKEN.slice(20)}\n`,
+      `${TOKEN.slice(0, 20)}\t${TOKEN.slice(20)}`,
+      ` ${TOKEN}\n`,
+      `${TOKEN} \n`,
+      `${TOKEN}\n\n`,
+      `${TOKEN}\nsecond line\n`,
+    ]) {
+      rmSync(configDir(), { recursive: true, force: true });
+      withFile(bad);
+      const result = await viaFile();
+      expect(result.code, JSON.stringify(bad)).toBe(1);
+      expect(result.err).toMatch(/contains a space or line break/);
+      expect(result.all).not.toContain(TOKEN.slice(0, 20));
+      expect(result.calls).toEqual([]);
+    }
+    const env = await run(["check"], {
+      env: { PROVISIONS_ADMIN_TOKEN: `${TOKEN.slice(0, 20)} ${TOKEN.slice(20)}` },
+    });
+    expect(env.code).toBe(1);
+    expect(env.calls).toEqual([]);
+  });
+
+  test("the help text recommends the token file and warns that addresses reach the shell history", async () => {
+    const result = await run(["--help"]);
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/token FILE/);
+    expect(result.out).toMatch(/recommended/);
+    expect(result.out).toMatch(/shell history/);
+    const example = readFileSync(join(REPO, ".dev.vars.example"), "utf8");
+    expect(example).toMatch(/token FILE/);
+    expect(example).toMatch(/shell history/);
+  });
+});
+
+describe("the target: only real local hosts get plain http", () => {
+  test("a hostname that merely starts with 127.0.0.1 or localhost is not local", async () => {
+    for (const url of [
+      "http://127.0.0.1.evil.example",
+      "http://localhost.evil.example",
+      "http://127.0.0.1@evil.example",
+      "http://evil.example/127.0.0.1",
+      "http://[::1]",
+      "http://127.0.0.2",
+      "http://0.0.0.0",
+    ]) {
+      const result = await run(["check"], { env: { PROVISIONS_URL: url } });
+      expect(result.code, url).toBe(1);
+      expect(result.calls, url).toEqual([]);
+    }
+    expect((await run(["check"], { env: { PROVISIONS_URL: "http://127.0.0.1:8787" } })).code).toBe(
+      0,
+    );
+  });
+});
+
+describe("files the tool writes are complete and on disk before a wipe", () => {
+  test("a large export is written whole, and the write is forced to disk before the first wipe call", async () => {
+    const events: string[] = [];
+    const rows = Array.from({ length: 200 }, (_, n) => ({
+      id: `p${String(n).padStart(4, "0")}`,
+      itemId: "i1",
+      date: "2026-01-02",
+    }));
+    const pages = 40;
+    let page = 0;
+    const base = serverFor({ hasData: true });
+    const result = await run(["restore", exportFileIn(root)], {
+      deps: {
+        writeFd: (fd, text) => {
+          events.push(`write:${text.length}`);
+          writeFileSync(fd, text);
+          fsyncSync(fd);
+          events.push("synced");
+        },
+      },
+      handler: (call, n) => {
+        if (call.path === "/api/admin/import/begin") events.push("begin");
+        if (call.path === "/api/admin/export") {
+          const cursor = call.body.cursor as { table: string };
+          if (cursor.table === "purchases") {
+            page += 1;
+            return {
+              body: {
+                table: "purchases",
+                rows: rows.map((r) => ({ ...r, id: `${r.id}-${page}` })),
+                next: page < pages ? { table: "purchases", after: `p${page}` } : null,
+                state: "ready",
+                epoch: "e1",
+                sequence: 5,
+              },
+            };
+          }
+        }
+        return base(call, n);
+      },
+    });
+    expect(result.code).toBe(0);
+    const firstBegin = events.indexOf("begin");
+    expect(events.indexOf("synced")).toBeGreaterThan(-1);
+    expect(events.indexOf("synced")).toBeLessThan(firstBegin);
+    const dir = join(root, "data", "provisions");
+    const [name] = readdirSync(dir);
+    const text = readFileSync(join(dir, name as string), "utf8");
+    expect(text.endsWith("}\n")).toBe(true);
+    const parsed = parseExportText(text, NOW_MS);
+    expect(parsed.ok && parsed.value.rows.purchases.length).toBe(pages * 200);
+    expect(statSync(join(dir, name as string)).size).toBe(Buffer.byteLength(text));
+  });
+
+  test("a failed write removes the partial file and stops the wipe from starting", async () => {
+    const calls: string[] = [];
+    const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+      deps: {
+        writeFd: (fd) => {
+          writeFileSync(fd, "partial");
+          throw new Error("disk full");
+        },
+      },
+      handler: (call, n) => {
+        calls.push(call.path);
+        return serverFor({ hasData: true })(call, n);
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/could not write the output file completely/);
+    expect(calls).not.toContain("/api/admin/import/begin");
+    expect(readdirSync(join(root, "data", "provisions"))).toEqual([]);
+  });
+});
+
+describe("an interrupted wipe", () => {
+  test("a plain import refused with wipe_incomplete says to run the same command again with --wipe", async () => {
+    const result = await run(["import", copyFixtureOutside()], {
+      handler: ({ path }) =>
+        path === "/api/admin/import/begin"
+          ? { status: 409, body: { error: "wipe_incomplete" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(
+      /earlier wipe did not finish; run the same command again with --wipe/,
+    );
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/import/begin"]);
+  });
+
+  test("batch and finish refusals with wipe_incomplete give the same message", async () => {
+    const server = serverFor();
+    for (const path of ["/api/admin/import/batch", "/api/admin/import/finish"]) {
+      const result = await run(["import", copyFixtureOutside()], {
+        handler: (call, n) =>
+          call.path === path
+            ? { status: 409, body: { error: "wipe_incomplete" } }
+            : server(call, n),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/run the same command again with --wipe/);
+    }
+  });
+
+  test("with --wipe the continuing run takes no second safety export while the server says the wipe is unfinished", async () => {
+    const base = serverFor({ hasData: true, wipePages: 2 });
+    const calls: string[] = [];
+    const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+      handler: async (call, n) => {
+        calls.push(call.path);
+        const answer = (await base(call, n)) as Answer;
+        if (call.path === "/api/admin/status") {
+          (answer.body as Record<string, unknown>).wiping = true;
+        }
+        return answer;
+      },
+    });
+    expect(result.code).toBe(0);
+    expect(calls).not.toContain("/api/admin/export");
+    expect(result.out).toMatch(/earlier wipe did not finish/);
+    expect(existsSync(join(root, "data"))).toBe(false);
+  });
+});

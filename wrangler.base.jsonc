@@ -1,0 +1,47 @@
+{
+  // Committed base. scripts/config-to-wrangler.ts merges .provisions.local.json into this and
+  // writes the gitignored wrangler.jsonc. Never edit wrangler.jsonc by hand.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "provisions",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // The Worker answers /api/* first; everything else is a static asset or the app shell.
+    "run_worker_first": ["/api/*"]
+  },
+  // The D1 database. With no real id this is a local-only database (tests and `npm run dev`).
+  // .provisions.local.json supplies the real id for a deploy (scripts/config-to-wrangler.ts).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "provisions",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // The household's data: one SQLite-backed Durable Object, reached only by its fixed name. Never
+  // edit a released migration tag; add a new one.
+  "durable_objects": {
+    "bindings": [{ "name": "HOUSEHOLD", "class_name": "Household" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Household"] }],
+  "vars": {
+    "APP_NAME": "Provisions"
+  },
+  // Names only. A deploy fails when one is missing (current Wrangler "secrets.required").
+  "secrets": {
+    "required": [
+      "BETTER_AUTH_SECRET",
+      "ALLOWED_EMAILS",
+      "PLUNK_API_KEY",
+      "EMAIL_FROM",
+      "ADMIN_TOKEN"
+    ]
+  }
+}

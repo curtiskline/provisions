@@ -1,0 +1,51 @@
+{
+  "name": "provisions",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "config": "node scripts/config-to-wrangler.ts",
+    "admin": "node scripts/admin.ts",
+    "setup": "node scripts/setup.ts",
+    "deploy": "npm run build && node scripts/check-deploy-target.ts && wrangler d1 migrations apply DB --remote --config wrangler.jsonc && wrangler deploy",
+    "dev": "npm run config && vite",
+    "build": "npm run config && vite build",
+    "typecheck": "npm run config && tsc -b",
+    "lint": "biome check .",
+    "test": "npm run config && vitest run",
+    "test:e2e": "playwright test",
+    "check:data": "node scripts/check-no-personal-data.ts",
+    "check": "npm run lint && npm run typecheck && npm test && npm run build && npm run check:data",
+    "prepare": "node scripts/install-hooks.ts"
+  },
+  "dependencies": {
+    "better-auth": "1.7.32",
+    "hono": "^4.13.28",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@cloudflare/vite-plugin": "^1.72.4",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@playwright/test": "^1.66.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "fake-indexeddb": "^6.2.9",
+    "happy-dom": "^21.0.4",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.6",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

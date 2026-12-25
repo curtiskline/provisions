@@ -1,0 +1,390 @@
+// The household Durable Object: the one authority for the shared list. One named object per
+// deployment (HOUSEHOLD_NAME), SQLite-backed. It holds no data in memory between calls: every call
+// reads what it needs from SQL, so an eviction or restart loses nothing and nothing can go stale.
+//
+// Its RPC surface is reachable only through the Durable Object stub from Worker code:
+//   sync(request, now, bodyBytes)  serve one sync round (called by worker/sync.ts)
+//   adminStatus, adminInit, adminImportBegin, adminImportBatch, adminImportFinish, adminExportPage,
+//   adminCheckPage, adminRekey     the admin routes (worker/admin.ts); they return a result
+//                                  object instead of throwing, so a refusal or a stored row that
+//                                  cannot be read is not an uncaught error
+//
+// Logging: at most one line per sync, with counts, operation types, the cursor and truncated IDs.
+// Never names, notes, addresses, codes or operations; errors are logged by name only.
+
+import { DurableObject } from "cloudflare:workers";
+import { parseImportBatch } from "../shared/export-format.ts";
+import type { SyncRequest, SyncResponse } from "../shared/protocol.ts";
+import { applySync, type ObjectState } from "../shared/server-apply.ts";
+import type { Env } from "./env.ts";
+import {
+  AdminSql,
+  applyImportBatch,
+  type BatchResult,
+  type CheckCursor,
+  type CheckPage,
+  checkPage,
+  type ExportCursor,
+  type ExportPage,
+  exportPage,
+  type RekeyOutcome,
+  rekeyAll,
+  WIPE_ROWS_PER_CALL,
+} from "./household-admin.ts";
+import { prepareSchema, SCHEMA_VERSION } from "./household-schema.ts";
+import { HouseholdStore, StoredRowError } from "./household-store.ts";
+
+export interface AdminStatus {
+  state: ObjectState;
+  epoch: string;
+  sequence: number;
+  hasData: boolean;
+  /** A wipe was started and not finished: only begin-with-wipe is accepted. */
+  wiping: boolean;
+}
+
+export type ImportBeginResult =
+  | { ok: true; state: "importing"; more?: boolean; deleted?: number }
+  | { ok: false; error: "has_data" | "wipe_incomplete" | "unavailable" | "internal" };
+
+/** The fixed name of the one household object. */
+export const HOUSEHOLD_NAME = "household";
+
+const OP_TYPES = new Set([
+  "add",
+  "edit",
+  "check",
+  "uncheck",
+  "remove",
+  "rename",
+  "combine",
+  "dont-suggest",
+]);
+
+const shorten = (value: unknown): string => (typeof value === "string" ? value.slice(0, 8) : "");
+
+/**
+ * The one log line for a sync. Built only from fixed words, counts, the cursor and 8-character
+ * prefixes of IDs. An operation's `type` is client-supplied, so unknown values collapse to "other".
+ */
+export function syncLogLine(request: SyncRequest, response: SyncResponse): Record<string, unknown> {
+  const types: Record<string, number> = {};
+  for (const op of request.operations) {
+    const type = (op as { type?: unknown } | null)?.type;
+    const name = typeof type === "string" && OP_TYPES.has(type) ? type : "other";
+    types[name] = (types[name] ?? 0) + 1;
+  }
+  const line: Record<string, unknown> = {
+    event: "sync",
+    kind: response.kind,
+    device: shorten(request.deviceId),
+    ops: request.operations.length,
+    types,
+    cursorIn: request.cursor,
+  };
+  if (response.kind === "ok") {
+    const outcomes: Record<string, number> = {};
+    for (const outcome of response.outcomes) {
+      outcomes[outcome.status] = (outcomes[outcome.status] ?? 0) + 1;
+    }
+    line.outcomes = outcomes;
+    line.rows = response.rows.length;
+    line.cursorOut = response.cursor;
+    line.more = response.more;
+    const lastOp = response.outcomes.at(-1);
+    if (lastOp !== undefined) line.lastOp = shorten(lastOp.opId);
+  } else if (response.kind === "server-problem") {
+    line.reason = response.reason;
+  }
+  return line;
+}
+
+export class Household extends DurableObject<Env> {
+  /** Exposed so the admin methods and the tests use the same store. */
+  readonly store: HouseholdStore;
+  private readonly admin: AdminSql;
+  private readonly compatible: boolean;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const transaction = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
+    this.compatible = prepareSchema(ctx.storage.sql, transaction);
+    this.store = new HouseholdStore(ctx.storage.sql, transaction);
+    this.admin = new AdminSql(ctx.storage.sql);
+  }
+
+  /** True when the stored data is a layout this code understands. Reads `meta` only. */
+  private usable(): boolean {
+    return this.compatible && this.store.schemaVersion() <= SCHEMA_VERSION;
+  }
+
+  /**
+   * Serve one sync request. Protocol-level answers (including "server problem") are returned, not
+   * thrown; a thrown error is an infrastructure failure and the Worker answers 500.
+   */
+  sync(request: SyncRequest, now: number, bodyBytes: number): SyncResponse {
+    let response: SyncResponse;
+    try {
+      response = this.usable()
+        ? applySync(this.store, request, { now, bodyBytes })
+        : { kind: "server-problem", reason: "unavailable" };
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "sync.error",
+          error: error instanceof Error ? error.name : "unknown",
+          ops: request.operations.length,
+        }),
+      );
+      throw error;
+    }
+    // An idle poll (nothing pushed, nothing pulled) is the common case; logging it would bury the
+    // lines that matter and use up the log quota.
+    const idle =
+      response.kind === "ok" && request.operations.length === 0 && response.rows.length === 0;
+    if (!idle) console.log(JSON.stringify(syncLogLine(request, response)));
+    return response;
+  }
+
+  // ---- Admin routes ---------------------------------------------------------------------
+
+  /**
+   * Runs an admin call. An error (a stored row that cannot be read, a store failure) is not thrown
+   * across the object boundary, where the runtime would log it as uncaught with whatever its message
+   * says: it is answered as `failed` and logged as one line that names the action and, for a stored
+   * row, the kind of row. Never the row, never an error message.
+   */
+  private attempt<T, F>(action: string, fn: () => T, failed: F): T | F {
+    try {
+      return fn();
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "admin.error",
+          action,
+          what: error instanceof StoredRowError ? error.what : "other",
+        }),
+      );
+      return failed;
+    }
+  }
+
+  /** State, epoch, the row sequence, whether any row is held and whether a wipe is unfinished. Read-only. */
+  adminStatus(): AdminStatus | { error: "unavailable" | "internal" } {
+    if (!this.usable()) return { error: "unavailable" };
+    return this.attempt<AdminStatus | { error: "unavailable" | "internal" }, { error: "internal" }>(
+      "status",
+      () => ({
+        state: this.store.getState(),
+        epoch: this.store.getEpoch(),
+        sequence: this.admin.sequence(),
+        hasData: this.admin.hasData(),
+        wiping: this.store.isWiping(),
+      }),
+      { error: "internal" },
+    );
+  }
+
+  /**
+   * Make a fresh deployment ready with an empty list, in one transaction so it cannot stop between
+   * a begin and a finish. Only an admin does this: a sync never makes an empty object ready, because
+   * a deployment pointed at a new, empty object by mistake would tell every phone its history
+   * changed. An object that is already ready is left exactly as it is (the setup script runs this
+   * every time). Refused while importing, while a wipe is unfinished, and when rows are present.
+   */
+  adminInit():
+    | { ok: true; created: boolean; epoch: string }
+    | {
+        ok: false;
+        error: "importing" | "has_data" | "wipe_incomplete" | "unavailable" | "internal";
+      } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<ReturnType<Household["adminInit"]>, { ok: false; error: "internal" }>(
+      "init",
+      () =>
+        this.store.transaction((): ReturnType<Household["adminInit"]> => {
+          if (this.store.isWiping()) return { ok: false, error: "wipe_incomplete" };
+          const state = this.store.getState();
+          if (state === "ready") return { ok: true, created: false, epoch: this.store.getEpoch() };
+          if (state === "importing") return { ok: false, error: "importing" };
+          if (this.admin.hasData()) return { ok: false, error: "has_data" };
+          const epoch = crypto.randomUUID();
+          this.store.setStateAndEpoch("ready", epoch);
+          return { ok: true, created: true, epoch };
+        }),
+      { ok: false, error: "internal" },
+    );
+  }
+
+  /**
+   * Begin an import.
+   *
+   * Without `wipe`: an empty object, or a ready one that holds no rows at all, becomes
+   * "importing"; one already importing stays so (a run that stopped partway is repeated); any
+   * object that holds rows is refused as "has_data"; while a wipe is unfinished it is refused as
+   * "wipe_incomplete".
+   *
+   * With `wipe` (the ONLY way household rows are ever deleted): a ready object becomes "importing"
+   * under a NEW epoch (so every phone is told its rows belong to another history and gets "server
+   * problem" until finish), then up to WIPE_ROWS_PER_CALL rows are deleted per call. `wiping` is set
+   * in the same transaction as the first deletion and cleared in the transaction of the call that
+   * leaves nothing behind; `more: true` means call again. The sequence counter is never touched.
+   */
+  adminImportBegin(wipe: boolean): ImportBeginResult {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<ImportBeginResult, ImportBeginResult>(
+      "import-begin",
+      () =>
+        this.store.transaction((): ImportBeginResult => {
+          const state = this.store.getState();
+          if (!wipe) {
+            if (this.store.isWiping()) return { ok: false, error: "wipe_incomplete" };
+            // A list that was set up (init) and has never held a row may take a plain import: it
+            // keeps its epoch now, and finish gives it a new one, so a phone that already synced
+            // the empty list drops that copy, keeps its queue and pulls the imported rows.
+            if (state === "importing") return { ok: true, state: "importing" };
+            if (this.admin.hasData()) return { ok: false, error: "has_data" };
+            this.store.setStateAndEpoch("importing", this.store.getEpoch());
+            return { ok: true, state: "importing" };
+          }
+          if (state === "ready") this.store.setStateAndEpoch("importing", crypto.randomUUID());
+          else if (state === "empty") {
+            this.store.setStateAndEpoch("importing", this.store.getEpoch());
+          }
+          const { deleted, more } = this.admin.wipeSome(WIPE_ROWS_PER_CALL);
+          if (deleted > 0) this.store.setWiping(true);
+          if (!more) this.store.setWiping(false);
+          return { ok: true, state: "importing", more, deleted };
+        }),
+      { ok: false, error: "internal" },
+    );
+  }
+
+  /**
+   * Apply one import batch (the raw JSON body). Refused unless the object is "importing" and no wipe
+   * is unfinished. The batch is validated here, next to the write, so no caller can skip it; `now`
+   * (ms) is the Worker's clock, passed in as sync passes it, and decides how far ahead a stamp may
+   * be and what "tomorrow" is for a purchase date. See applyImportBatch.
+   */
+  adminImportBatch(
+    body: unknown,
+    now: number,
+  ):
+    | BatchResult
+    | { ok: false; error: "not_importing" | "wipe_incomplete" | "unavailable" | "internal" } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<
+      ReturnType<Household["adminImportBatch"]>,
+      { ok: false; error: "internal" }
+    >(
+      "import-batch",
+      () => {
+        if (this.store.getState() !== "importing") return { ok: false, error: "not_importing" };
+        if (this.store.isWiping()) return { ok: false, error: "wipe_incomplete" };
+        const parsed = parseImportBatch(body, { now, stamps: "clamp" });
+        if (!parsed.ok) return { ok: false, error: "invalid_batch" };
+        return applyImportBatch(this.store, this.admin, parsed.value);
+      },
+      { ok: false, error: "internal" },
+    );
+  }
+
+  /**
+   * Finish an import: "importing" becomes "ready" under a NEW epoch, which tells every phone its
+   * rows and cursor belong to a different history. The sequence counter is not touched. Refused
+   * unless "importing", and while a wipe is unfinished.
+   */
+  adminImportFinish():
+    | { ok: true; epoch: string }
+    | { ok: false; error: "not_importing" | "wipe_incomplete" | "unavailable" | "internal" } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<
+      ReturnType<Household["adminImportFinish"]>,
+      { ok: false; error: "internal" }
+    >(
+      "import-finish",
+      () =>
+        this.store.transaction(() => {
+          if (this.store.getState() !== "importing") {
+            return { ok: false as const, error: "not_importing" as const };
+          }
+          if (this.store.isWiping()) {
+            return { ok: false as const, error: "wipe_incomplete" as const };
+          }
+          const epoch = crypto.randomUUID();
+          this.store.setStateAndEpoch("ready", epoch);
+          return { ok: true as const, epoch };
+        }),
+      { ok: false, error: "internal" },
+    );
+  }
+
+  /** One bounded page of one table, with the state, epoch and sequence at the time of the page. */
+  adminExportPage(
+    cursor: ExportCursor,
+  ):
+    | (ExportPage & { state: ObjectState; epoch: string; sequence: number })
+    | { error: "unavailable" | "internal" } {
+    if (!this.usable()) return { error: "unavailable" };
+    return this.attempt<ReturnType<Household["adminExportPage"]>, { error: "internal" }>(
+      "export",
+      () => {
+        const page = exportPage(this.admin, cursor);
+        return {
+          ...page,
+          state: this.store.getState(),
+          epoch: this.store.getEpoch(),
+          sequence: this.admin.sequence(),
+        };
+      },
+      { error: "internal" },
+    );
+  }
+
+  /** One bounded, read-only page of the data check. */
+  adminCheckPage(cursor: CheckCursor): CheckPage | { error: "unavailable" | "internal" } {
+    if (!this.usable()) return { error: "unavailable" };
+    return this.attempt<CheckPage | { error: "unavailable" | "internal" }, { error: "internal" }>(
+      "check",
+      () => checkPage(this.store, this.admin, cursor),
+      { error: "internal" },
+    );
+  }
+
+  /**
+   * Re-key every item under the current matching rules (see rekeyAll). Refused unless "ready" and
+   * no wipe is unfinished. One transaction: a clash, an empty key or a thrown error leaves every
+   * table as it was. Safe to run again: the second run changes nothing. Logs counts or the kind of
+   * refusal, never a name or a key.
+   */
+  adminRekey():
+    | RekeyOutcome
+    | {
+        ok: false;
+        error: "not_ready" | "wipe_incomplete" | "unavailable" | "internal";
+        items?: undefined;
+      } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<ReturnType<Household["adminRekey"]>, { ok: false; error: "internal" }>(
+      "rekey",
+      () => {
+        const result = this.store.transaction(() => {
+          if (this.store.getState() !== "ready")
+            return { ok: false as const, error: "not_ready" as const };
+          if (this.store.isWiping())
+            return { ok: false as const, error: "wipe_incomplete" as const };
+          return rekeyAll(this.store, this.admin);
+        });
+        console.log(
+          JSON.stringify(
+            result.ok
+              ? { event: "admin.rekey", checked: result.checked, changed: result.changed }
+              : { event: "admin.rekey", error: result.error },
+          ),
+        );
+        return result;
+      },
+      { ok: false, error: "internal" },
+    );
+  }
+}

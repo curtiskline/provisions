@@ -1,0 +1,16 @@
+# Copy to .dev.vars for local `npm run dev`. Never commit .dev.vars.
+# A deployed Worker gets these as secrets from `npm run setup`; this file is only for local use.
+# At least 32 random characters. There is no default: without it sign-in answers "not_configured".
+BETTER_AUTH_SECRET=
+# Comma-separated addresses allowed to sign in. Empty admits nobody.
+ALLOWED_EMAILS=
+PLUNK_API_KEY=
+# The "from" address Plunk sends sign-in codes from. Required.
+EMAIL_FROM=
+# At least 32 random characters (for example `openssl rand -hex 32`). Shorter or unset: every
+# /api/admin/ route answers 404. Keep the admin tool's copy in the token FILE,
+# ~/.config/provisions/admin-token (mode 0600, in a folder only you can write), on one line. That is
+# the recommended way: an environment variable (PROVISIONS_ADMIN_TOKEN) is visible to every process
+# you start and tends to end up in shell profiles. Never put it on a command line. Note that the
+# addresses you pass to `sign-in-code` and `end-sessions` DO appear in your shell history.
+ADMIN_TOKEN=

@@ -1,0 +1,867 @@
+import { describe, expect, it } from "vitest";
+import { buildRequest, buildView, mergeResponse } from "../../shared/client-merge.ts";
+import { formatStamp, INITIAL_CLOCK } from "../../shared/clock.ts";
+import type { AddRow, ItemRow } from "../../shared/model.ts";
+import { matchKey } from "../../shared/normalize.ts";
+import type { Op } from "../../shared/ops.ts";
+import { OverlayStore } from "../../shared/overlay-store.ts";
+import { PROTOCOL_VERSION, type SyncOk, type SyncResponse } from "../../shared/protocol.ts";
+import { applySync } from "../../shared/server-apply.ts";
+import { describeClientStateContract } from "./client-state-contract.ts";
+import { MemoryClientState } from "./memory-client-state.ts";
+import { MemoryServerStore } from "./memory-server-store.ts";
+import { op } from "./op-helpers.ts";
+import { describeStoreContract } from "./store-contract.ts";
+
+const A = "device-a";
+const B = "device-b";
+const NOW = 1_800_000_000_000;
+const at = (seconds: number) => NOW + seconds * 1000;
+
+describeStoreContract("MemoryClientState", () => new MemoryClientState());
+describeClientStateContract("MemoryClientState", () => new MemoryClientState());
+describeStoreContract(
+  "OverlayStore over an empty base",
+  () => new OverlayStore(new MemoryClientState()),
+);
+
+/** A server and a phone's state, with a way to run one round between them. */
+function rig() {
+  const server = new MemoryServerStore();
+  const state = new MemoryClientState();
+  state.setEpoch(server.getEpoch());
+  const round = (options: { pageSize?: number; maxOperations?: number } = {}) => {
+    const request = buildRequest(state, { deviceId: A, ...options });
+    const response = applySync(server, JSON.parse(JSON.stringify(request)), { now: NOW });
+    return { request, response, result: mergeResponse(state, response) };
+  };
+  const serve = (ops: Op[]) => {
+    const response = applySync(
+      server,
+      { protocol: PROTOCOL_VERSION, epoch: "epoch-1", deviceId: B, operations: ops, cursor: 0 },
+      { now: NOW },
+    );
+    if (response.kind !== "ok") throw new Error(response.kind);
+  };
+  return { server, state, round, serve };
+}
+
+function itemRow(id: string, name: string): ItemRow {
+  return {
+    id,
+    name,
+    nameStamp: "",
+    key: matchKey(name),
+    extraKeys: [],
+    dontSuggest: false,
+    dontSuggestStamp: "",
+  };
+}
+
+function ok(response: SyncResponse): SyncOk {
+  if (response.kind !== "ok") throw new Error(`expected ok, got ${response.kind}`);
+  return response;
+}
+
+describe("building a request", () => {
+  it("carries the protocol, epoch, device, cursor and the queue in order", () => {
+    const state = new MemoryClientState();
+    state.setEpoch("e1");
+    state.setCursor(7);
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    state.enqueue(op.check(A, at(2), ["a1"]));
+    const request = buildRequest(state, { deviceId: A, pageSize: 25 });
+    expect(request).toMatchObject({
+      protocol: PROTOCOL_VERSION,
+      epoch: "e1",
+      deviceId: A,
+      cursor: 7,
+      pageSize: 25,
+    });
+    expect(request.operations.map((o) => o.type)).toEqual(["add", "check"]);
+    expect("pageSize" in buildRequest(state, { deviceId: A })).toBe(false);
+  });
+
+  it("a queue longer than the limit goes in several requests, in order, none skipped", () => {
+    const { state, round } = rig();
+    const ids: string[] = [];
+    for (let i = 0; i < 250; i++) {
+      const next = op.add(A, at(i), `a${i}`, "item-milk");
+      ids.push(next.id);
+      state.enqueue(next);
+    }
+    const sent: string[][] = [];
+    for (let i = 0; i < 6 && state.getQueue().length > 0; i++) {
+      const { request } = round();
+      sent.push(request.operations.map((o) => o.id));
+    }
+    expect(sent.map((batch) => batch.length)).toEqual([100, 100, 50]);
+    expect(sent.flat()).toEqual(ids);
+  });
+
+  it("a smaller operations limit (after a refusal) gives smaller batches, and 0 pulls without pushing", () => {
+    const state = new MemoryClientState();
+    for (let i = 0; i < 5; i++) state.enqueue(op.add(A, at(i), `a${i}`, "item-milk"));
+    expect(buildRequest(state, { deviceId: A, maxOperations: 2 }).operations).toHaveLength(2);
+    expect(buildRequest(state, { deviceId: A, maxOperations: 0 }).operations).toHaveLength(0);
+  });
+
+  it("stops at the body size limit, but always sends the first operation", () => {
+    const state = new MemoryClientState();
+    for (let i = 0; i < 5; i++) state.enqueue(op.add(A, at(i), `a${i}`, "item-milk"));
+    const one = JSON.stringify(state.getQueue()[0]).length + 1;
+    const request = buildRequest(state, { deviceId: A, maxBodyBytes: 1024 + one * 3 });
+    expect(request.operations).toHaveLength(3);
+    expect(buildRequest(state, { deviceId: A, maxBodyBytes: 10 }).operations).toHaveLength(1);
+  });
+});
+
+describe("merging a response", () => {
+  it("stores rows, the cursor, the answered operations' removal and the marks together", () => {
+    const { state, round } = rig();
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const { result } = round();
+    expect(result).toMatchObject({ kind: "ok", more: false, answered: 1 });
+    expect(state.getQueue()).toEqual([]);
+    expect(state.getAdd("a1")).toBeDefined();
+    expect(state.getItem("item-milk")).toBeDefined();
+    expect(state.getCursor()).toBeGreaterThan(0);
+    expect(state.getStatus()).toBe("ok");
+  });
+
+  it("an operation queued after the request was built stays in the queue", () => {
+    const { state, server } = rig();
+    state.setEpoch(server.getEpoch());
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const request = buildRequest(state, { deviceId: A });
+    const response = applySync(server, request, { now: NOW });
+    state.enqueue(op.check(A, at(2), ["a1"]));
+    mergeResponse(state, response);
+    expect(state.getQueue().map((o) => o.type)).toEqual(["check"]);
+  });
+
+  it("applies a response only if its base cursor and epoch are the stored ones", () => {
+    const { state, server, serve } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([op.addTyped(B, at(1), "a1", "item-milk", "Milk")]);
+    const first = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const second = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    expect(mergeResponse(state, second)).toMatchObject({ kind: "ok" });
+    const cursor = state.getCursor();
+    const rowsBefore = JSON.stringify(state.snapshot());
+    expect(mergeResponse(state, first)).toEqual({ kind: "stale" });
+    expect(state.getCursor()).toBe(cursor);
+    expect(JSON.stringify(state.snapshot())).toBe(rowsBefore);
+    expect(mergeResponse(state, { ...second, epoch: "other" })).toEqual({ kind: "stale" });
+  });
+
+  it("a stale response leaves the queue, marks and clock untouched", () => {
+    const { state, server } = rig();
+    state.setEpoch(server.getEpoch());
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    state.setCursor(99);
+    expect(mergeResponse(state, response)).toEqual({ kind: "stale" });
+    expect(state.getQueue()).toHaveLength(1);
+    expect(state.getMarks()).toEqual([]);
+    expect(state.getClock()).toEqual(INITIAL_CLOCK);
+  });
+
+  it("hearing the same response twice changes nothing the second time", () => {
+    const { state, server } = rig();
+    state.setEpoch(server.getEpoch());
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    mergeResponse(state, response);
+    const after = JSON.stringify(state.snapshot());
+    mergeResponse(state, response);
+    expect(JSON.stringify(state.snapshot())).toBe(after);
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("is marked initialised only when a pull reports no more rows", () => {
+    const { state, server, serve } = rig();
+    state.setEpoch(server.getEpoch());
+    const ops = [op.addTyped(B, at(1), "a0", "item-milk", "Milk")];
+    for (let i = 1; i < 49; i++) ops.push(op.add(B, at(1 + i), `a${i}`, "item-milk"));
+    serve(ops); // 49 adds + 1 item = 50 rows
+    const seen = new Set<string>();
+    const flags: boolean[] = [];
+    let pages = 0;
+    for (;;) {
+      const request = buildRequest(state, { deviceId: A, pageSize: 10 });
+      const response = ok(applySync(server, request, { now: NOW }));
+      for (const row of response.rows) seen.add(`${row.table}:${(row.row as { id: string }).id}`);
+      mergeResponse(state, response);
+      pages += 1;
+      flags.push(state.isInitialised());
+      if (!response.more) break;
+    }
+    expect(pages).toBe(5);
+    expect(flags).toEqual([false, false, false, false, true]);
+    expect(seen.size).toBe(50);
+    expect(state.listAdds()).toHaveLength(49);
+  });
+
+  it("an empty server is initialised after its first answer", () => {
+    const { state, server, round } = rig();
+    state.setEpoch(server.getEpoch());
+    round();
+    expect(state.isInitialised()).toBe(true);
+  });
+
+  it("a pointer row replaces the item row the phone holds for that ID", () => {
+    const { state, server, serve, round } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([
+      op.addTyped(B, at(1), "a1", "item-x", "Oat milk"),
+      op.addTyped(B, at(2), "a2", "item-y", "Milk"),
+    ]);
+    round();
+    expect(state.getItem("item-x")).toBeDefined();
+    expect(state.getKeyOwner("oat milk")).toBe("item-x");
+    serve([op.combine(B, at(3), "item-x", "item-y")]);
+    round();
+    expect(state.getItem("item-x")).toBeUndefined();
+    expect(state.getPointer("item-x")).toEqual({ id: "item-x", target: "item-y" });
+    expect(state.getKeyOwner("oat milk")).toBe("item-y");
+    expect(state.listItems().map((i) => i.id)).toEqual(["item-y"]);
+  });
+
+  it("pulled rows arriving a page apart tolerate a transient double claim on a key", () => {
+    const { state, server, serve } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([
+      op.addTyped(B, at(1), "a1", "item-x", "Oat milk"),
+      op.addTyped(B, at(2), "a2", "item-y", "Milk"),
+    ]);
+    const first = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    mergeResponse(state, first);
+    serve([op.combine(B, at(3), "item-x", "item-y")]);
+    // Page one carries the survivor (it now owns "oat milk" too); item-x is still held here.
+    const page1 = ok(
+      applySync(server, buildRequest(state, { deviceId: A, pageSize: 1 }), { now: NOW }),
+    );
+    expect(page1.rows[0]).toMatchObject({ table: "item", row: { id: "item-y" } });
+    mergeResponse(state, page1);
+    expect(state.getKeyOwner("oat milk")).toBe("item-y");
+    const page2 = ok(
+      applySync(server, buildRequest(state, { deviceId: A, pageSize: 1 }), { now: NOW }),
+    );
+    mergeResponse(state, page2);
+    expect(state.getItem("item-x")).toBeUndefined();
+    expect(state.getKeyOwner("oat milk")).toBe("item-y");
+    expect(state.getKeyOwner("milk")).toBe("item-y");
+  });
+
+  it("folds the server's stamp, and stamps on pulled rows, into the clock", () => {
+    const { state, server, serve } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([op.addTyped(B, at(30), "a1", "item-milk", "Milk")]);
+    const { clock } = (() => {
+      const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: at(10) }));
+      mergeResponse(state, response);
+      return { clock: state.getClock() };
+    })();
+    // The row's stamp (30 s) is ahead of the server's own clock (10 s) and wins.
+    expect(clock.ms).toBe(at(30));
+    expect(formatStamp(clock.ms, clock.counter, A) > formatStamp(at(10), 0, A)).toBe(true);
+  });
+
+  it("an operation the server could not apply moves from the queue to a mark naming it", () => {
+    const { state, server, serve, round } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([
+      op.addTyped(B, at(1), "a1", "item-milk", "Milk"),
+      op.addTyped(B, at(1), "a2", "item-oat", "Oat milk"),
+    ]);
+    round();
+    const rename = op.rename(A, at(5), "item-milk", "Oat milk");
+    const bad = op.edit(A, at(6), ["a1"], { note: "n".repeat(501) });
+    const good = op.edit(A, at(7), ["a1"], { note: "fine" });
+    for (const next of [rename, bad, good]) state.enqueue(next);
+    const { result } = round();
+    expect(result).toMatchObject({ kind: "ok", answered: 3 });
+    expect(state.getQueue()).toEqual([]);
+    const marks = state.getMarks();
+    expect(marks).toHaveLength(2);
+    expect(marks.find((m) => m.opId === rename.id)).toMatchObject({
+      outcome: "not-applied",
+      ownerItemId: "item-oat",
+      op: { type: "rename", itemId: "item-milk" },
+    });
+    expect(marks.find((m) => m.opId === bad.id)).toMatchObject({
+      outcome: "quarantined",
+      code: "invalid",
+    });
+    expect(result).toMatchObject({ marks: expect.arrayContaining([expect.anything()]) });
+  });
+
+  it("an 'already applied' answer for a collided rename still marks it, with the original owner", () => {
+    const { state, server, serve, round } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([
+      op.addTyped(B, at(1), "a1", "item-milk", "Milk"),
+      op.addTyped(B, at(1), "a2", "item-oat", "Oat milk"),
+    ]);
+    round();
+    const rename = op.rename(A, at(5), "item-milk", "Oat milk");
+    state.enqueue(rename);
+    // The first answer is lost: the server applied it, the phone never heard.
+    applySync(server, buildRequest(state, { deviceId: A }), { now: NOW });
+    const { response } = round();
+    expect(ok(response).outcomes[0]).toMatchObject({ status: "already-applied" });
+    expect(state.getMarks()[0]).toMatchObject({ outcome: "not-applied", ownerItemId: "item-oat" });
+    expect(state.getQueue()).toEqual([]);
+  });
+});
+
+describe("a queued tile tap whose item the phone does not hold", () => {
+  it("is left out of the view without a crash, stays queued, and counts once the item arrives", () => {
+    const { state, server, serve } = rig();
+    // The phone's own first sync has not pulled the item yet.
+    serve([op.addTyped(B, at(1), "b1", "item-milk", "Milk")]);
+    const tap = op.add(A, at(2), "a1", "item-milk");
+    state.enqueue(tap);
+
+    const before = buildView(state);
+    expect(before.skipped.map((s) => s.opId)).toEqual([tap.id]);
+    expect(before.input().adds).toEqual([]);
+    expect(state.getQueue()).toHaveLength(1);
+
+    // The server has the item, so the tap applies there and the pull brings it all.
+    const request = buildRequest(state, { deviceId: A });
+    expect(mergeResponse(state, applySync(server, request, { now: NOW }))).toMatchObject({
+      kind: "ok",
+      answered: 1,
+    });
+    expect(state.getMarks()).toEqual([]);
+    expect(buildView(state).skipped).toEqual([]);
+    expect(
+      buildView(state)
+        .input()
+        .adds.map((a) => a.id)
+        .sort(),
+    ).toEqual(["a1", "b1"]);
+  });
+
+  it("survives an epoch change: the rows go, the queue stays, and the server rules on the tap", () => {
+    const { state, server } = rig();
+    state.putItem(itemRow("item-milk", "Milk"));
+    const tap = op.add(A, at(2), "a1", "item-milk");
+    state.enqueue(tap);
+    expect(buildView(state).skipped).toEqual([]);
+
+    server.wipe("epoch-2");
+    expect(
+      mergeResponse(state, applySync(server, buildRequest(state, { deviceId: A }), { now: NOW })),
+    ).toEqual({ kind: "epoch-changed" });
+    expect(state.getQueue()).toEqual([tap]);
+    expect(buildView(state).skipped.map((s) => s.opId)).toEqual([tap.id]);
+    expect(buildView(state).input().adds).toEqual([]);
+
+    // The server refuses the tap and the phone shows a mark instead of dropping it silently.
+    const result = mergeResponse(
+      state,
+      applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }),
+    );
+    expect(result).toMatchObject({ kind: "ok", answered: 1 });
+    expect(state.getMarks()).toMatchObject([
+      { opId: tap.id, outcome: "quarantined", code: "invalid" },
+    ]);
+    expect(state.getQueue()).toEqual([]);
+  });
+});
+
+describe("control characters in typed text", () => {
+  it("a queued operation replays locally to the same stored value the server produces", () => {
+    const { state, server } = rig();
+    const ops = [
+      op.addTyped(A, at(1), "a1", "item-milk", "Whole\u0085milk", { note: "2\u001flitres" }),
+      op.edit(A, at(2), ["a1"], { note: "3\u0085litres" }),
+      op.rename(A, at(3), "item-milk", "Whole\u001f\u001fmilk 2"),
+    ];
+    for (const next of ops) state.enqueue(next);
+
+    const local = buildView(state);
+    expect(local.skipped).toEqual([]);
+    const localAdd = local.store.getAdd("a1");
+    const localItem = local.store.getItem("item-milk");
+
+    const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    expect(response.outcomes.map((o) => o.status)).toEqual(["applied", "applied", "applied"]);
+    expect(server.getAdd("a1")).toEqual(localAdd);
+    expect(server.getItem("item-milk")).toEqual(localItem);
+    expect(localAdd?.note).toBe("3 litres");
+    expect(localItem?.name).toBe("Whole milk 2");
+  });
+});
+
+describe("a response from a newer server", () => {
+  /** A real answer to a queued add, so the test knows what a normal response does. */
+  function realResponse() {
+    const { state, server } = rig();
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    return { state, response };
+  }
+
+  function expectUntouched(state: MemoryClientState): void {
+    expect(state.getCursor()).toBe(0);
+    expect(state.getQueue()).toHaveLength(1);
+    expect(state.getAdd("a1")).toBeUndefined();
+    expect(state.getItem("item-milk")).toBeUndefined();
+    expect(state.getMarks()).toEqual([]);
+    expect(state.getClock()).toEqual(INITIAL_CLOCK);
+    expect(state.isInitialised()).toBe(false);
+  }
+
+  it("a row of a table this version does not know changes nothing and asks for an update", () => {
+    const { state, response } = realResponse();
+    const unknown = { table: "recipe", row: { id: "r1" } } as unknown as SyncOk["rows"][number];
+    const result = mergeResponse(state, { ...response, rows: [...response.rows, unknown] });
+    expect(result).toEqual({ kind: "update-required" });
+    expect(state.getStatus()).toBe("update-required");
+    expectUntouched(state);
+  });
+
+  it("an outcome with a status this version does not know changes nothing and asks for an update", () => {
+    const { state, response } = realResponse();
+    const unknown = { opId: "x", status: "deferred" } as unknown as SyncOk["outcomes"][number];
+    const result = mergeResponse(state, { ...response, outcomes: [unknown, ...response.outcomes] });
+    expect(result).toEqual({ kind: "update-required" });
+    expect(state.getStatus()).toBe("update-required");
+    expectUntouched(state);
+  });
+
+  it("a normal response is applied as before", () => {
+    const { state, response } = realResponse();
+    expect(mergeResponse(state, response)).toMatchObject({ kind: "ok", answered: 1 });
+    expect(state.getQueue()).toEqual([]);
+    expect(state.getAdd("a1")).toBeDefined();
+    expect(state.getStatus()).toBe("ok");
+  });
+});
+
+describe("the other responses", () => {
+  it("an epoch change drops server rows and the cursor, keeps the queue and marks, and adopts the epoch", () => {
+    const { state, server, serve, round } = rig();
+    state.setEpoch(server.getEpoch());
+    serve([op.addTyped(B, at(1), "a1", "item-milk", "Milk")]);
+    round();
+    state.putMark({
+      opId: "m",
+      op: op.remove(A, at(1), ["a1"]),
+      outcome: "quarantined",
+      code: "invalid",
+    });
+    state.enqueue(op.check(A, at(2), ["a1"]));
+    expect(state.isInitialised()).toBe(true);
+    server.wipe("epoch-2");
+    const { result } = round();
+    expect(result).toEqual({ kind: "epoch-changed" });
+    expect(state.getEpoch()).toBe("epoch-2");
+    expect(state.getCursor()).toBe(0);
+    expect(state.isInitialised()).toBe(false);
+    expect(state.listAdds()).toEqual([]);
+    expect(state.listItems()).toEqual([]);
+    expect(state.getKeyOwner("milk")).toBeUndefined();
+    expect(state.getQueue().map((o) => o.type)).toEqual(["check"]);
+    expect(state.getMarks()).toHaveLength(1);
+  });
+
+  it("a repeated epoch-changed answer, after the epoch was adopted, is ignored", () => {
+    const state = new MemoryClientState();
+    state.setEpoch("epoch-2");
+    state.setCursor(5);
+    expect(mergeResponse(state, { kind: "epoch-changed", epoch: "epoch-2" })).toEqual({
+      kind: "stale",
+    });
+    expect(state.getCursor()).toBe(5);
+  });
+
+  it("update required and server problem change only the status", () => {
+    const { state, server, round } = rig();
+    state.setEpoch(server.getEpoch());
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    server.state = "importing";
+    expect(round().result).toEqual({ kind: "server-problem" });
+    expect(state.getStatus()).toBe("server-problem");
+    expect(state.getQueue()).toHaveLength(1);
+    expect(state.getCursor()).toBe(0);
+
+    const result = mergeResponse(state, { kind: "update-required", minProtocol: 9 });
+    expect(result).toEqual({ kind: "update-required" });
+    expect(state.getStatus()).toBe("update-required");
+    expect(state.getQueue()).toHaveLength(1);
+
+    server.state = "ready";
+    expect(round().result).toMatchObject({ kind: "ok" });
+    expect(state.getStatus()).toBe("ok");
+  });
+
+  it("a refusal for size or count reports the limit and changes nothing", () => {
+    const state = new MemoryClientState();
+    state.enqueue(op.add(A, at(1), "a1", "item-milk"));
+    expect(mergeResponse(state, { kind: "too-many-operations", maxOperations: 20 })).toEqual({
+      kind: "too-many-operations",
+      maxOperations: 20,
+    });
+    expect(mergeResponse(state, { kind: "too-large", maxBodyBytes: 1000 })).toEqual({
+      kind: "too-large",
+      maxBodyBytes: 1000,
+    });
+    expect(state.getQueue()).toHaveLength(1);
+  });
+
+  it("a merge that fails halfway leaves the state as it was", () => {
+    const { state, server } = rig();
+    state.setEpoch(server.getEpoch());
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const original = state.removeFromQueue.bind(state);
+    state.removeFromQueue = () => {
+      throw new Error("storage failed");
+    };
+    expect(() => mergeResponse(state, response)).toThrow("storage failed");
+    expect(state.getAdd("a1")).toBeUndefined();
+    expect(state.getCursor()).toBe(0);
+    expect(state.getQueue()).toHaveLength(1);
+    state.removeFromQueue = original;
+    mergeResponse(state, response);
+    expect(state.getQueue()).toEqual([]);
+  });
+});
+
+describe("the view: server rows with the queue replayed on top", () => {
+  function loaded() {
+    const r = rig();
+    r.state.setEpoch(r.server.getEpoch());
+    r.serve([
+      op.addTyped(B, at(1), "a1", "item-milk", "Milk"),
+      op.addTyped(B, at(2), "a2", "item-eggs", "Eggs"),
+    ]);
+    r.round();
+    return r;
+  }
+
+  it("shows a queued add at once and leaves the server rows alone", () => {
+    const { state } = loaded();
+    const before = JSON.stringify(state.snapshot());
+    state.enqueue(op.addTyped(A, at(5), "a3", "item-rice", "Rice"));
+    state.enqueue(op.edit(A, at(6), ["a1"], { note: "2" }));
+    state.enqueue(op.combine(A, at(7), "item-eggs", "item-milk"));
+    const view = buildView(state);
+    const input = view.input();
+    expect(input.items.map((i) => i.id).sort()).toEqual(["item-milk", "item-rice"]);
+    expect(input.adds.map((a) => a.id).sort()).toEqual(["a1", "a2", "a3"]);
+    expect((input.adds.find((a) => a.id === "a1") as AddRow).note).toBe("2");
+    expect(input.pointers).toEqual([{ id: "item-eggs", target: "item-milk" }]);
+    expect(view.store.getKeyOwner(matchKey("Eggs"))).toBe("item-milk");
+    expect(view.store.getKeyOwner("rice")).toBe("item-rice");
+    expect(JSON.stringify(state.snapshot())).toBe(before);
+    expect(state.getItem("item-eggs")).toBeDefined();
+    expect(state.getKeyOwner(matchKey("Eggs"))).toBe("item-eggs");
+  });
+
+  it("carries imported purchases", () => {
+    const { state } = loaded();
+    state.putPurchase({ id: "p1", itemId: "item-milk", date: "2026-11-01" });
+    expect(buildView(state).input().importedPurchases).toEqual([
+      { id: "p1", itemId: "item-milk", date: "2026-11-01" },
+    ]);
+  });
+
+  it("a queued operation that throws in replay is skipped, and the rest of the view renders", () => {
+    const { state } = loaded();
+    const bad = op.edit(A, at(5), ["a1"], { note: "n".repeat(501) });
+    state.enqueue(op.addTyped(A, at(4), "a3", "item-rice", "Rice"));
+    state.enqueue(bad);
+    state.enqueue(op.edit(A, at(6), ["a2"], { note: "still shown" }));
+    const view = buildView(state);
+    expect(view.skipped).toEqual([{ opId: bad.id, message: expect.any(String) }]);
+    const input = view.input();
+    expect((input.adds.find((a) => a.id === "a3") as AddRow).itemId).toBe("item-rice");
+    expect((input.adds.find((a) => a.id === "a2") as AddRow).note).toBe("still shown");
+    expect((input.adds.find((a) => a.id === "a1") as AddRow).note).toBe("");
+  });
+
+  it("undoes a half-finished operation that throws a non-validation error", () => {
+    const { state } = loaded();
+    const rigged = op.addTyped(A, at(5), "a3", "item-rice", "Rice");
+    // Reads fine during validation, throws when the reducer builds the add row,
+    // which is after it has already created the item.
+    let reads = 0;
+    Object.defineProperty(rigged, "deviceTime", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        if (reads === 3) throw new TypeError("boom");
+        return NOW;
+      },
+    });
+    state.getQueue = () => [rigged];
+    const view = buildView(state);
+    expect(view.skipped).toHaveLength(1);
+    expect(
+      view
+        .input()
+        .adds.map((a) => a.id)
+        .sort(),
+    ).toEqual(["a1", "a2"]);
+    expect(
+      view
+        .input()
+        .items.map((i) => i.id)
+        .sort(),
+    ).toEqual(["item-eggs", "item-milk"]);
+    expect(view.store.getKeyOwner(matchKey("Rice"))).toBeUndefined();
+  });
+
+  it("a rename that would collide shows the old name, as the server will answer", () => {
+    const { state } = loaded();
+    state.enqueue(op.rename(A, at(5), "item-milk", "Eggs"));
+    const view = buildView(state);
+    expect((view.input().items.find((i) => i.id === "item-milk") as ItemRow).name).toBe("Milk");
+  });
+});
+
+describe("replay over rows that already hold the operation's effect (applied but not yet acknowledged)", () => {
+  // The protocol never builds this state: a response carries its answers and its
+  // rows together. These tests show the replay would still be safe, per operation type.
+  function ready(setup: Op[]) {
+    const r = rig();
+    r.state.setEpoch(r.server.getEpoch());
+    r.serve([
+      op.addTyped(B, at(1), "a1", "item-milk", "Milk"),
+      op.addTyped(B, at(2), "a2", "item-oat", "Oat milk"),
+      op.add(B, at(3), "a3", "item-milk"),
+      ...setup,
+    ]);
+    r.round();
+    return r;
+  }
+
+  function rowsAndView(state: MemoryClientState, replayed: Op) {
+    const rows = JSON.stringify({
+      adds: state.listAdds(),
+      items: state.listItems(),
+      pointers: state.listPointers(),
+    });
+    state.enqueue(replayed);
+    const input = buildView(state).input();
+    const view = JSON.stringify({
+      adds: [...input.adds].sort((a, b) => (a.id < b.id ? -1 : 1)),
+      items: [...input.items].sort((a, b) => (a.id < b.id ? -1 : 1)),
+      pointers: [...input.pointers].sort((a, b) => (a.id < b.id ? -1 : 1)),
+    });
+    return { rows, view };
+  }
+
+  const check = op.check(B, at(10), ["a1"]);
+  const cases: [string, Op[], Op][] = [
+    ["add of an existing item", [], op.add(A, at(5), "a9", "item-milk")],
+    ["add of typed text", [], op.addTyped(A, at(5), "a9", "item-rice", "Rice")],
+    [
+      "add of typed text that lost to an existing name",
+      [],
+      op.addTyped(A, at(5), "a9", "item-dup", "milk"),
+    ],
+    ["edit", [], op.edit(A, at(5), ["a1", "a3"], { note: "2", urgent: true })],
+    ["check", [], op.check(A, at(5), ["a1", "a3"])],
+    ["uncheck", [check], op.uncheck(A, at(11), [{ addId: "a1", checks: [check.id] }])],
+    ["remove", [], op.remove(A, at(5), ["a1"])],
+    ["rename", [], op.rename(A, at(5), "item-milk", "Whole milk")],
+    ["combine", [], op.combine(A, at(5), "item-oat", "item-milk")],
+    ["dont-suggest", [], op.dontSuggest(A, at(5), "item-milk", true)],
+  ];
+
+  for (const [name, setup, queued] of cases) {
+    it(`${name}: replaying it over rows that already include it changes nothing`, () => {
+      const r = ready(setup);
+      r.serve([queued]);
+      r.round();
+      const { rows, view } = rowsAndView(r.state, queued);
+      expect(view).toBe(rows);
+    });
+  }
+
+  it("the two known exceptions are exactly the cases the server's log dedupe exists for", () => {
+    // A rename of an item that has been combined away, replayed, renames the survivor.
+    const r = ready([]);
+    const rename = op.rename(A, at(5), "item-oat", "Oat drink");
+    r.serve([rename, op.combine(A, at(6), "item-oat", "item-milk")]);
+    r.round();
+    const { rows, view } = rowsAndView(r.state, rename);
+    expect(view).not.toBe(rows);
+    // ... which the server never does, because its log already holds the operation ID.
+    const server = r.server;
+    const before = JSON.stringify(server.snapshot());
+    r.serve([rename]);
+    expect(JSON.stringify(server.snapshot())).toBe(before);
+  });
+
+  it("a clamped stamp changes only stamps in the replayed view, never a value", () => {
+    const r = ready([]);
+    const edit = op.edit(B, NOW + 3_600_000, ["a1"], { note: "fast clock" });
+    r.serve([edit]);
+    r.round();
+    r.state.enqueue(edit);
+    const view = buildView(r.state).input();
+    const replayed = view.adds.find((a) => a.id === "a1") as AddRow;
+    const stored = r.state.getAdd("a1") as AddRow;
+    expect(replayed.note).toBe(stored.note);
+    expect({ ...replayed, noteStamp: "" }).toEqual({ ...stored, noteStamp: "" });
+    expect(replayed.noteStamp).not.toBe(stored.noteStamp);
+  });
+});
+
+describe("the overlay store", () => {
+  function base() {
+    const state = new MemoryClientState();
+    state.putItem({
+      id: "x",
+      name: "Oat milk",
+      nameStamp: "s",
+      key: "oat milk",
+      extraKeys: ["oat drink"],
+      dontSuggest: false,
+      dontSuggestStamp: "",
+    });
+    state.putItem({
+      id: "y",
+      name: "Milk",
+      nameStamp: "s",
+      key: "milk",
+      extraKeys: [],
+      dontSuggest: false,
+      dontSuggestStamp: "",
+    });
+    state.putPointer({ id: "p", target: "x" });
+    return state;
+  }
+
+  it("reads through to the base and keeps writes to itself", () => {
+    const state = base();
+    const overlay = new OverlayStore(state);
+    expect(overlay.getItem("x")?.name).toBe("Oat milk");
+    overlay.putItem({
+      ...(overlay.getItem("x") as ItemRow),
+      name: "Oat",
+      key: "oat",
+      extraKeys: [],
+    });
+    expect(overlay.getItem("x")?.name).toBe("Oat");
+    expect(state.getItem("x")?.name).toBe("Oat milk");
+    expect(overlay.getKeyOwner("oat")).toBe("x");
+    expect(overlay.getKeyOwner("oat milk")).toBeUndefined();
+    expect(overlay.getKeyOwner("oat drink")).toBeUndefined();
+    expect(state.getKeyOwner("oat milk")).toBe("x");
+  });
+
+  it("a removed item hides the base's row and releases its keys; a pointer put for the ID replaces it in the lists", () => {
+    const state = base();
+    const overlay = new OverlayStore(state);
+    overlay.removeItem("x");
+    overlay.putPointer({ id: "x", target: "y" });
+    expect(overlay.getItem("x")).toBeUndefined();
+    expect(overlay.getKeyOwner("oat drink")).toBeUndefined();
+    expect(overlay.listItems().map((i) => i.id)).toEqual(["y"]);
+    expect(
+      overlay
+        .listPointers()
+        .map((p) => `${p.id}>${p.target}`)
+        .sort(),
+    ).toEqual(["p>x", "x>y"]);
+    expect(overlay.pointersTo("x")).toEqual(["p"]);
+    expect(overlay.pointersTo("y")).toEqual(["x"]);
+    overlay.putPointer({ id: "p", target: "y" });
+    expect(overlay.pointersTo("x")).toEqual([]);
+    expect([...overlay.pointersTo("y")].sort()).toEqual(["p", "x"]);
+    expect(state.pointersTo("x")).toEqual(["p"]);
+  });
+
+  it("a put by another item of a key the base item holds takes it, and the base item's removal does not take it back", () => {
+    const state = base();
+    const overlay = new OverlayStore(state);
+    overlay.putItem({
+      id: "z",
+      name: "Drink",
+      nameStamp: "s",
+      key: "drink",
+      extraKeys: ["oat drink"],
+      dontSuggest: false,
+      dontSuggestStamp: "",
+    });
+    expect(overlay.getKeyOwner("oat drink")).toBe("z");
+    overlay.removeItem("x");
+    expect(overlay.getKeyOwner("oat drink")).toBe("z");
+    expect(overlay.getKeyOwner("oat milk")).toBeUndefined();
+  });
+
+  it("restore undoes everything written since save", () => {
+    const state = base();
+    const overlay = new OverlayStore(state);
+    overlay.removeItem("y");
+    const saved = overlay.save();
+    overlay.removeItem("x");
+    overlay.putPointer({ id: "q", target: "y" });
+    overlay.restore(saved);
+    expect(overlay.getItem("x")).toBeDefined();
+    expect(overlay.getItem("y")).toBeUndefined();
+    expect(overlay.getPointer("q")).toBeUndefined();
+  });
+});
+
+describe("an item row that arrives by sync under a different key", () => {
+  const row = (id: string, key: string): ItemRow => ({ ...itemRow(id, key), key });
+
+  /** The server changes these rows, in this order, and the phone pulls them in one page. */
+  function pull(
+    before: ItemRow[],
+    after: ItemRow[],
+  ): { state: MemoryClientState; overlay: OverlayStore } {
+    const { server, state, round } = rig();
+    for (const item of before) {
+      server.putItem(item);
+      server.recordRowChange("item", item.id, server.nextSequence());
+    }
+    round();
+    for (const item of after) {
+      server.putItem(item);
+      server.recordRowChange("item", item.id, server.nextSequence());
+    }
+    expect(round().result).toMatchObject({ kind: "ok", more: false });
+    return { state, overlay: new OverlayStore(state) };
+  }
+
+  it("is found under the new key and no longer under the old one, in the base and in the overlay", () => {
+    const { state, overlay } = pull([row("i1", "kiwis")], [row("i1", "kiwy")]);
+    for (const store of [state, overlay]) {
+      expect(store.getKeyOwner("kiwis")).toBeUndefined();
+      expect(store.getKeyOwner("kiwy")).toBe("i1");
+    }
+    // The overlay also holds up when the replay itself re-puts the row under the old key.
+    overlay.putItem(row("i1", "kiwis"));
+    expect(overlay.getKeyOwner("kiwy")).toBeUndefined();
+    expect(overlay.getKeyOwner("kiwis")).toBe("i1");
+    expect(state.getKeyOwner("kiwy")).toBe("i1");
+  });
+
+  for (const order of [
+    ["a", "b"],
+    ["b", "a"],
+  ] as const) {
+    it(`two items that swap keys in one page, rows in the order ${order.join(" then ")}, own each other's key`, () => {
+      const swapped = { a: row("a", "y"), b: row("b", "x") };
+      const { state, overlay } = pull(
+        [row("a", "x"), row("b", "y")],
+        order.map((id) => swapped[id]),
+      );
+      for (const store of [state, overlay]) {
+        expect(store.getKeyOwner("x")).toBe("b");
+        expect(store.getKeyOwner("y")).toBe("a");
+      }
+    });
+  }
+});

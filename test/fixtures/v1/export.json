@@ -1,0 +1,112 @@
+{
+  "format": "provisions-export",
+  "version": 1,
+  "exportedAt": "2026-12-24T10:05:00.000Z",
+  "epoch": "epoch-1",
+  "state": "ready",
+  "sequenceStart": 12,
+  "sequenceEnd": 12,
+  "rows": {
+    "items": [
+      {
+        "id": "item-flour",
+        "name": "Plain flour",
+        "nameStamp": "001798106409000.000000000000.device-a",
+        "key": "plain flour",
+        "extraKeys": [],
+        "dontSuggest": true,
+        "dontSuggestStamp": "001798106410000.000000000000.device-a"
+      },
+      {
+        "id": "item-milk",
+        "name": "Milk",
+        "nameStamp": "001798106401000.000000000000.device-a",
+        "key": "milk",
+        "extraKeys": ["skim milk"],
+        "dontSuggest": false,
+        "dontSuggestStamp": ""
+      }
+    ],
+    "pointers": [
+      {
+        "id": "item-skim",
+        "target": "item-milk"
+      }
+    ],
+    "adds": [
+      {
+        "id": "add-flour",
+        "itemId": "item-flour",
+        "note": "1 kg",
+        "urgent": false,
+        "stamp": "001798106403000.000000000000.device-a",
+        "deviceTime": 1798106403000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106405000.000000000000.device-a",
+        "urgentStamp": "001798106405000.000000000000.device-a"
+      },
+      {
+        "id": "add-milk",
+        "itemId": "item-milk",
+        "note": "2",
+        "urgent": false,
+        "stamp": "001798106401000.000000000000.device-a",
+        "deviceTime": 1798106401000,
+        "checks": [
+          {
+            "id": "op-06",
+            "stamp": "001798106406000.000000000000.device-a",
+            "deviceTime": 1798106406000,
+            "date": "2026-12-24"
+          }
+        ],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106401000.000000000000.device-a",
+        "urgentStamp": "001798106401000.000000000000.device-a"
+      },
+      {
+        "id": "add-milk-again",
+        "itemId": "item-milk",
+        "note": "",
+        "urgent": false,
+        "stamp": "001798106404000.000000000000.device-a",
+        "deviceTime": 1798106404000,
+        "checks": [
+          {
+            "id": "op-07",
+            "stamp": "001798106407000.000000000000.device-a",
+            "deviceTime": 1798106407000,
+            "date": "2026-12-23"
+          }
+        ],
+        "cancelled": ["op-07"],
+        "removedStamp": null,
+        "noteStamp": "001798106404000.000000000000.device-a",
+        "urgentStamp": "001798106404000.000000000000.device-a"
+      },
+      {
+        "id": "add-skim",
+        "itemId": "item-skim",
+        "note": "",
+        "urgent": false,
+        "stamp": "001798106402000.000000000000.device-a",
+        "deviceTime": 1798106402000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": "001798106412000.000000000000.device-a",
+        "noteStamp": "001798106402000.000000000000.device-a",
+        "urgentStamp": "001798106402000.000000000000.device-a"
+      }
+    ],
+    "purchases": [
+      {
+        "id": "p_flour_1",
+        "itemId": "item-flour",
+        "date": "2026-12-01"
+      }
+    ]
+  }
+}
