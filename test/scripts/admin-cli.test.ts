@@ -1146,6 +1146,141 @@ describe("M1: the whole file is validated before anything is sent", () => {
   });
 });
 
+describe("connector-key", () => {
+  const KEY = `pvc_${"abcdefghij".repeat(4)}_-A`;
+  const create = (body: Record<string, unknown> = { key: KEY, replaced: false }, status = 200) =>
+    run(["connector-key", "create", "someone@example.com"], { handler: () => ({ status, body }) });
+
+  test("create prints the key once with the connector URL and the setup steps, and does not echo the address", async () => {
+    const result = await create();
+    expect(result.code).toBe(0);
+    expect(result.calls).toHaveLength(1);
+    expect(result.calls[0]?.path).toBe("/api/admin/connector-key/create");
+    expect(result.calls[0]?.body).toEqual({ email: "someone@example.com" });
+    expect(result.err).toBe("");
+    expect(result.out.split(KEY)).toHaveLength(2); // exactly once
+    expect(result.out).toContain(`Connector URL: ${URL_OK}/api/mcp`);
+    expect(result.out).toMatch(/Settings, then Connectors/);
+    expect(result.out).toMatch(/sign-in method "API key"/);
+    expect(result.out).toMatch(/Authorization header/);
+    expect(result.out).toMatch(/X-API-Key/);
+    expect(result.out).not.toMatch(/Bearer\s+\S/);
+    expect(result.out).not.toContain("someone");
+    expect(result.out).not.toContain(TOKEN);
+    expect(result.out).not.toMatch(/replaced/i);
+  });
+
+  test("create says when it replaced an earlier key", async () => {
+    const result = await create({ key: KEY, replaced: true });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/replaced the key/);
+  });
+
+  test("create is not retried: a server error is one call and no key is printed", async () => {
+    const result = await create({}, 500);
+    expect(result.code).toBe(1);
+    expect(result.calls).toHaveLength(1);
+    expect(result.out).toBe("");
+  });
+
+  test("an address that is not allowed is refused without echoing it", async () => {
+    const result = await run(["connector-key", "create", "stranger@example.com"], {
+      handler: () => ({ status: 403, body: { error: "not_listed" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.all).not.toContain("stranger");
+    expect(result.all).not.toMatch(/pvc_/);
+  });
+
+  test("a key that is not shaped like a key is refused, never printed", async () => {
+    for (const key of [
+      `${ESC}]52;c;ZXZpbA==\u0007`,
+      "pvc_short",
+      `pvc_${"a".repeat(44)}`,
+      KEY.replace("pvc_", "xyz_"),
+      5,
+    ]) {
+      const result = await create({ key, replaced: false });
+      expect(result.code, String(key)).toBe(1);
+      expect(result.out).toBe("");
+      expect(result.all).not.toMatch(CONTROLS);
+    }
+    expect((await create({ key: KEY, replaced: "no" })).code).toBe(1);
+  });
+
+  test("list prints each address with its dates; hostile values are refused", async () => {
+    const day = Date.UTC(2026, 11, 20);
+    const result = await run(["connector-key", "list"], {
+      handler: () => ({
+        body: {
+          keys: [
+            { email: "a@example.com", createdAt: day, lastUsedAt: null },
+            { email: "b@example.com", createdAt: day, lastUsedAt: day + 86_400_000 },
+          ],
+        },
+      }),
+    });
+    expect(result.out).toBe(
+      "a@example.com  created 2026-12-20  last used never\nb@example.com  created 2026-12-20  last used 2026-12-21\n",
+    );
+    const empty = await run(["connector-key", "list"], { handler: () => ({ body: { keys: [] } }) });
+    expect(empty.out).toBe("No connector keys.\n");
+    for (const keys of [
+      "x",
+      [{ email: 5, createdAt: day, lastUsedAt: null }],
+      [{ email: "a@example.com", createdAt: "yesterday", lastUsedAt: null }],
+      [{ email: "a@example.com", createdAt: day, lastUsedAt: -1 }],
+    ]) {
+      const bad = await run(["connector-key", "list"], { handler: () => ({ body: { keys } }) });
+      expect(bad.code).toBe(1);
+    }
+    const hostile = await run(["connector-key", "list"], {
+      handler: () => ({
+        body: { keys: [{ email: `a${ESC}[2J@example.com`, createdAt: day, lastUsedAt: null }] },
+      }),
+    });
+    expect(hostile.all).not.toMatch(CONTROLS);
+  });
+
+  test("revoke says whether there was a key and does not echo the address", async () => {
+    const yes = await run(["connector-key", "revoke", "someone@example.com"], {
+      handler: () => ({ body: { revoked: true } }),
+    });
+    expect(yes.out).toBe("Key revoked.\n");
+    expect(yes.calls[0]?.path).toBe("/api/admin/connector-key/revoke");
+    expect(yes.calls[0]?.body).toEqual({ email: "someone@example.com" });
+    const no = await run(["connector-key", "revoke", "someone@example.com"], {
+      handler: () => ({ body: { revoked: false } }),
+    });
+    expect(no.out).toBe("That address had no key.\n");
+    expect(`${yes.all}${no.all}`).not.toContain("someone");
+    const odd = await run(["connector-key", "revoke", "someone@example.com"], {
+      handler: () => ({ body: { revoked: "yes" } }),
+    });
+    expect(odd.code).toBe(1);
+  });
+
+  test("usage mistakes exit 2 and send nothing; the commands are in the usage text", async () => {
+    for (const argv of [
+      ["connector-key"],
+      ["connector-key", "frob"],
+      ["connector-key", "create"],
+      ["connector-key", "create", "not-an-address"],
+      ["connector-key", "create", "a@example.com", "b@example.com"],
+      ["connector-key", "list", "extra"],
+      ["connector-key", "revoke"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls).toEqual([]);
+    }
+    const usage = (await run(["--help"])).out;
+    expect(usage).toMatch(/^ {2}connector-key create <address>$/m);
+    expect(usage).toMatch(/^ {2}connector-key list$/m);
+    expect(usage).toMatch(/^ {2}connector-key revoke <address>$/m);
+  });
+});
+
 describe("M2: nothing hostile reaches the terminal", () => {
   test("a hostile sign-in code is refused, not printed", async () => {
     for (const code of [`${ESC}]52;c;ZXZpbA==\u0007`, "12", "123456789012", "12 34", "١٢٣٤"]) {

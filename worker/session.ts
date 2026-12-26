@@ -1,4 +1,5 @@
 import type { Context, MiddlewareHandler } from "hono";
+import { MCP_PATH } from "../shared/connector-key.ts";
 import { isAllowed } from "./allowlist.ts";
 import { type Auth, createAuth, MIN_SECRET_LENGTH } from "./auth.ts";
 import { claimCodeSlot } from "./code-limit.ts";
@@ -50,14 +51,15 @@ export function authFor(c: Context<AppEnv>): Auth {
  */
 export const rawPathname = (url: string): string => new URL(url).pathname;
 
-/** Paths under /api/ that need no session. Anything else under /api/ does. Takes a raw path. */
+/** Paths under /api/ that need no session (the connector checks its own key). Anything else under /api/ does. Takes a raw path. */
 function isPublic(path: string): boolean {
   return (
     path === "/api/health" ||
     path === "/api/auth" ||
     path.startsWith("/api/auth/") ||
     path === "/api/admin" ||
-    path.startsWith("/api/admin/")
+    path.startsWith("/api/admin/") ||
+    path === MCP_PATH
   );
 }
 
@@ -67,11 +69,17 @@ const SAFE_METHODS = new Set(["GET", "HEAD"]);
  * Guards every state-changing /api/ request (the sign-in routes included): the Origin must be
  * this app's own and a body must be JSON. A cross-site form or fetch cannot satisfy both. No
  * CORS headers are sent anywhere, so a cross-origin page cannot read responses either.
- * The admin prefix is exempt: it takes a bearer token, never a cookie.
+ * The admin prefix and the connector's path (MCP_PATH) are exempt: they take a bearer token or API
+ * key, never a cookie.
  */
 export const csrfGuard: MiddlewareHandler<AppEnv> = async (c, next) => {
   const path = rawPathname(c.req.url);
-  if (SAFE_METHODS.has(c.req.method) || path === "/api/admin" || path.startsWith("/api/admin/")) {
+  if (
+    SAFE_METHODS.has(c.req.method) ||
+    path === "/api/admin" ||
+    path.startsWith("/api/admin/") ||
+    path === MCP_PATH
+  ) {
     return next();
   }
   if (c.req.header("origin") !== new URL(c.req.url).origin) {

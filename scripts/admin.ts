@@ -7,6 +7,9 @@
 //   node scripts/admin.ts rekey
 //   node scripts/admin.ts end-sessions <address>
 //   node scripts/admin.ts sign-in-code <address>
+//   node scripts/admin.ts connector-key create <address>
+//   node scripts/admin.ts connector-key list
+//   node scripts/admin.ts connector-key revoke <address>
 //
 // Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
 // (https only; plain http for localhost and 127.0.0.1) with the admin token from the owner-only
@@ -48,6 +51,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import { CONNECTOR_KEY_PATTERN, MCP_PATH } from "../shared/connector-key.ts";
 import {
   buildExportFile,
   CHECK_PAGE_ROWS,
@@ -112,6 +116,9 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   rekey
   end-sessions <address>
   sign-in-code <address>
+  connector-key create <address>
+  connector-key list
+  connector-key revoke <address>
 
 Common: --url <deployment URL> (or PROVISIONS_URL).
 
@@ -120,8 +127,9 @@ only you can write, one line). That is the recommended way. PROVISIONS_ADMIN_TOK
 an environment variable is visible to every process you start. The token is never accepted on the
 command line.
 
-The address you give sign-in-code and end-sessions is part of the command line, so it appears in
-your shell history.
+The address you give sign-in-code, end-sessions and connector-key is part of the command line, so
+it appears in your shell history. connector-key create prints the new key once: it is a password
+for adding to and reading your list, so keep it out of shared places.
 `;
 
 const CLOUD_REMINDER =
@@ -427,6 +435,11 @@ class Client {
     this.base = base;
     this.token = token;
     this.deps = deps;
+  }
+
+  /** The deployment's origin, such as https://list.example.com. */
+  get origin(): string {
+    return this.base.origin;
   }
 
   /** POSTs JSON. Network failures and 5xx answers are retried (the calls are all safe to repeat). */
@@ -983,6 +996,85 @@ async function cmdSignInCode(ctx: Context, args: string[]): Promise<number> {
   return 0;
 }
 
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A date for printing from a server-supplied millisecond count; null when it is not one. */
+function shownDate(ms: unknown): string | null {
+  if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  const day = date.toISOString().slice(0, 10);
+  return DAY.test(day) ? day : null;
+}
+
+async function cmdConnectorKey(ctx: Context, args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  if (sub === "create") {
+    const email = addressArg(rest);
+    // Not retried: a lost answer would leave a key nobody saw (running it again replaces it).
+    const reply = await ctx.client().post("/api/admin/connector-key/create", { email }, 0);
+    if (reply.status === 403) {
+      ctx.say("That address is not on the allow-list; no key was made.");
+      return 1;
+    }
+    if (reply.status !== 200) throw new ToolError(failure(reply));
+    const { key, replaced } = reply.body;
+    if (
+      typeof key !== "string" ||
+      !CONNECTOR_KEY_PATTERN.test(key) ||
+      typeof replaced !== "boolean"
+    ) {
+      throw new ToolError("unexpected answer to a connector key request");
+    }
+    const url = `${ctx.client().origin}${MCP_PATH}`;
+    ctx.say(
+      "Connector key (shown once; it adds to and reads your list, so treat it like a password):",
+      key,
+      "",
+      `Connector URL: ${url}`,
+      "",
+      "In Claude, open Settings, then Connectors, and add a custom connector:",
+      "  1. Paste the connector URL.",
+      '  2. Choose the sign-in method "API key" and paste the key above.',
+      "  3. If Claude asks how to send it, choose the Authorization header.",
+      "",
+      "The key may be sent bare or with the usual prefix, and as an X-API-Key header too.",
+      "The exact words on Claude's screens may differ.",
+    );
+    if (replaced)
+      ctx.say("", "This replaced the key that address had before; the old key no longer works.");
+    return 0;
+  }
+  if (sub === "list") {
+    if (rest.length > 0) throw new UsageError("connector-key list takes no arguments");
+    const { keys } = await ctx.client().call("/api/admin/connector-key/list", {});
+    if (!Array.isArray(keys)) throw new ToolError("unexpected answer to a connector key list");
+    if (keys.length === 0) {
+      ctx.say("No connector keys.");
+      return 0;
+    }
+    for (const entry of keys as unknown[]) {
+      const row = (typeof entry === "object" && entry !== null ? entry : {}) as Json;
+      const created = shownDate(row.createdAt);
+      const used = row.lastUsedAt === null ? "never" : shownDate(row.lastUsedAt);
+      if (typeof row.email !== "string" || created === null || used === null) {
+        throw new ToolError("unexpected answer to a connector key list");
+      }
+      ctx.say(`${row.email}  created ${created}  last used ${used}`);
+    }
+    return 0;
+  }
+  if (sub === "revoke") {
+    const email = addressArg(rest);
+    const { revoked } = await ctx.client().call("/api/admin/connector-key/revoke", { email });
+    if (typeof revoked !== "boolean")
+      throw new ToolError("unexpected answer to a connector key revoke");
+    ctx.say(revoked ? "Key revoked." : "That address had no key.");
+    return 0;
+  }
+  throw new UsageError("connector-key takes create <address>, list or revoke <address>");
+}
+
 // ---- main --------------------------------------------------------------------------------------
 
 class UsageError extends Error {}
@@ -1091,6 +1183,8 @@ export async function main(
         return await cmdEndSessions(ctx, args);
       case "sign-in-code":
         return await cmdSignInCode(ctx, args);
+      case "connector-key":
+        return await cmdConnectorKey(ctx, args);
       default:
         throw new UsageError("unknown command");
     }
