@@ -26,6 +26,8 @@ the addresses you list.
 - Installs to the home screen on iPhone and Android. It is a web app, not a store app.
 - Sign-in is a six-digit code sent by email to an address on your list. There are no passwords.
 - Imports a Todoist export, so the grid starts out knowing what you buy.
+- Optionally, lets Claude add items to the list and read it, through a key you make and can revoke.
+  See [Connecting Claude](docs/claude-connector.md).
 
 ## What you need before you start
 
@@ -111,6 +113,7 @@ If the sign-in email does not arrive, see
 - [Self-hosting](docs/self-hosting.md): the setup in detail, doing it by hand, the email domain,
   people, secrets, backups, costs and limits.
 - [Importing from Todoist](docs/import.md)
+- [Connecting Claude](docs/claude-connector.md): let Claude add items to the list.
 - [Upgrading](docs/upgrading.md)
 - [Contributing](CONTRIBUTING.md), including how to run the tests
 - [Reporting a security problem](SECURITY.md)

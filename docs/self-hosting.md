@@ -19,7 +19,7 @@ Several commands below use the admin tool, `scripts/admin.ts`. It needs two thin
 
 `npm run admin -- <command>` is the same as `node scripts/admin.ts <command>`. This guide writes
 the second form. The tool's commands are `init`, `import`, `export`, `restore`, `check`, `rekey`,
-`end-sessions` and `sign-in-code`.
+`end-sessions`, `sign-in-code` and `connector-key` (see [Connecting Claude](claude-connector.md)).
 
 ## What you are deploying
 
@@ -27,8 +27,8 @@ the second form. The tool's commands are `init`, `import`, `export`, `restore`, 
   its API.
 - One SQLite-backed Durable Object (Cloudflare's way of keeping one piece of data in one place)
   that holds the list. There is one list per deployment.
-- One D1 database (Cloudflare's SQL database), used only for sign-in (users, sessions, and a count
-  of sign-in codes).
+- One D1 database (Cloudflare's SQL database), used for sign-in (users, sessions, and a count
+  of sign-in codes) and for Claude connector keys (scrambled copies, see below).
 - Email through Plunk, for the sign-in codes.
 
 Nothing else runs. The Worker's only request to anywhere else is to Plunk, to send a sign-in code.
@@ -260,6 +260,8 @@ Removing an address:
 - ends all of that person's sessions at once on the server, as soon as any of their phones next
   makes a request (not when the session would have expired). Each of their phones then shows "Sign
   in to sync", and signing in is refused;
+- stops that person's Claude connector key working, but does not delete it: it works again if the
+  address is put back. Run `node scripts/admin.ts connector-key revoke <address>` as well;
 - does not delete anything that person added to the list, which belongs to the household;
 - does not clear the phone's copy. The app keeps the list and any waiting changes on that phone
   until someone signs out in the app or removes it. Only signing out deletes the local copy. If that
@@ -299,6 +301,22 @@ openssl rand -hex 32 | npx wrangler secret put BETTER_AUTH_SECRET
 
 `npm run setup -- --set-secrets` sets the other four again from your answers and the token file. It
 leaves the sign-in secret alone, because changing it signs everyone out.
+
+## Connector keys
+
+Besides the five secrets, a deployment can hold API keys for the Claude connector. They are not
+Worker secrets: each is made with the admin tool and kept in the D1 database as a scrambled copy
+(a SHA-256 hash), one per allow-listed address.
+
+```sh
+node scripts/admin.ts connector-key create <address>
+node scripts/admin.ts connector-key list
+node scripts/admin.ts connector-key revoke <address>
+```
+
+A key lets its holder add to the list and read it, and nothing else. Treat it like a password: the
+key is shown once, when it is made. Making another for the same address replaces it. See
+[Connecting Claude](claude-connector.md) for how to use one and what Claude can see.
 
 ## The admin token
 
@@ -399,6 +417,8 @@ anything:
 - The phones send requests to sync while the app is open, and nothing while it is closed. A request
   with nothing to send or receive is not logged.
 - Each sign-in sends one email. Phones stay signed in for 180 days.
+- Each Claude connector call reads the household's rows from the Durable Object, like a sync. One
+  call adds at most 50 items, and the connector stops adding at 500 open lines.
 - The whole list lives in one Durable Object, which Cloudflare bills by requests and duration.
   After a day of use, check the object's usage in the Cloudflare dashboard.
 
@@ -423,7 +443,8 @@ each phone if you want them gone.
 ## Logs
 
 Wrangler logs are on (`observability`). The Worker writes one line per sync that carried something,
-and one per admin action. A sync line holds fixed words, counts, the sync position, and the first 8
+one per admin action, and one `connector.call` line per Claude connector tool call (the tool and
+counts). A sync line holds fixed words, counts, the sync position, and the first 8
 characters of the phone's and operation's IDs.
 
 The logs never contain item names, notes, email addresses, sign-in codes, sessions, the secrets or

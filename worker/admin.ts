@@ -26,17 +26,21 @@
 //                                                         | 409 collision { items } | 409 empty_key { items }
 //   /api/admin/sessions/end   { email }                -> { ok: true }
 //   /api/admin/sign-in-code   { email }                -> { code, expiresInSeconds } | 403 not_listed
+//   /api/admin/connector-key/create  { email }         -> { key, email, replaced } | 403 not_listed
+//   /api/admin/connector-key/list    {}                -> { keys: [{ email, createdAt, lastUsedAt }] }
+//   /api/admin/connector-key/revoke  { email }         -> { revoked }
 //
 // A call the household object could not complete (a stored row it cannot read) answers 500
 // { error: "internal" }; the object logs one line naming the action and the kind of row.
 //
 // Logging: one line per call, { event: "admin", action } plus numeric counts. Never an address, a
-// code, a name, a note or the token.
+// code, a name, a note, a connector key or the token. The key is returned by create and nowhere else.
 
 import type { Context } from "hono";
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
-import { normalizeEmail } from "./allowlist.ts";
+import { isAllowed, normalizeEmail } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
+import { createKey, listKeys, revokeKey } from "./connector-keys.ts";
 import { HOUSEHOLD_NAME } from "./household.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
 import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
@@ -250,6 +254,33 @@ route("/sign-in-code", "sign-in-code", async (c, body) => {
   log("sign-in-code");
   if (code === null) return c.json({ error: "not_listed" }, 403);
   return c.json({ code, expiresInSeconds: CODE_SECONDS });
+});
+
+route("/connector-key/create", "connector-key-create", async (c, body) => {
+  const email = addressOf(body);
+  if (email === null) return badRequest(c);
+  // The same refusal as sign-in-code: a key is only made for an address that could sign in.
+  if (!isAllowed(c.env.ALLOWED_EMAILS, email)) {
+    log("connector-key-create", { created: 0 });
+    return c.json({ error: "not_listed" }, 403);
+  }
+  const { key, replaced } = await createKey(c.env.DB, email);
+  log("connector-key-create", { created: 1, replaced: replaced ? 1 : 0 });
+  return c.json({ key, email, replaced });
+});
+
+route("/connector-key/list", "connector-key-list", async (c) => {
+  const keys = await listKeys(c.env.DB);
+  log("connector-key-list", { keys: keys.length });
+  return c.json({ keys });
+});
+
+route("/connector-key/revoke", "connector-key-revoke", async (c, body) => {
+  const email = addressOf(body);
+  if (email === null) return badRequest(c);
+  const revoked = await revokeKey(c.env.DB, email);
+  log("connector-key-revoke", { revoked: revoked ? 1 : 0 });
+  return c.json({ revoked });
 });
 
 // ---- the one handler ---------------------------------------------------------------------------

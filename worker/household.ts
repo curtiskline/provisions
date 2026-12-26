@@ -8,14 +8,19 @@
 //   adminCheckPage, adminRekey     the admin routes (worker/admin.ts); they return a result
 //                                  object instead of throwing, so a refusal or a stored row that
 //                                  cannot be read is not an uncaught error
+//   connectorAdd, connectorList, connectorFind
+//                                  the Claude connector (worker/connector.ts); same convention:
+//                                  a result object, "not_ready" unless the object is ready
 //
 // Logging: at most one line per sync, with counts, operation types, the cursor and truncated IDs.
 // Never names, notes, addresses, codes or operations; errors are logged by name only.
 
 import { DurableObject } from "cloudflare:workers";
 import { parseImportBatch } from "../shared/export-format.ts";
+import { MAX_FIND_QUERIES, MAX_ITEMS_PER_ADD } from "../shared/limits.ts";
 import type { SyncRequest, SyncResponse } from "../shared/protocol.ts";
-import { applySync, type ObjectState } from "../shared/server-apply.ts";
+import { applySync, notReady, type ObjectState } from "../shared/server-apply.ts";
+import { isValidId } from "../shared/value-rules.ts";
 import type { Env } from "./env.ts";
 import {
   AdminSql,
@@ -31,6 +36,16 @@ import {
   rekeyAll,
   WIPE_ROWS_PER_CALL,
 } from "./household-admin.ts";
+import {
+  type AddResult,
+  addItems,
+  type ConnectorFailure,
+  type FoundForQuery,
+  findItems,
+  type ListedLine,
+  listOpenLines,
+  type RequestedItem,
+} from "./household-connector.ts";
 import { prepareSchema, SCHEMA_VERSION } from "./household-schema.ts";
 import { HouseholdStore, StoredRowError } from "./household-store.ts";
 
@@ -386,5 +401,80 @@ export class Household extends DurableObject<Env> {
       },
       { ok: false, error: "internal" },
     );
+  }
+
+  // ---- Claude connector -----------------------------------------------------------------
+
+  /**
+   * Runs a connector call. Answers `not_ready` unless the object is ready (the same states a sync
+   * refuses), `unavailable` for a stored layout this code cannot read, and `internal` when the call
+   * threw. The error is logged by name only: never an item, a note, an address or a key.
+   */
+  // (Not built on attempt(): that logs an admin event naming an action and a row kind, and this one
+  // must also answer not_ready; the two would need more parameters than they save.)
+  private serveConnector<T>(tool: string, fn: () => T): T | ConnectorFailure {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    try {
+      if (notReady(this.store.getState()) !== null) return { ok: false, error: "not_ready" };
+      return fn();
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "connector.error",
+          tool,
+          error: error instanceof Error ? error.name : "unknown",
+        }),
+      );
+      return { ok: false, error: "internal" };
+    }
+  }
+
+  /**
+   * Put items on the list for the connector, through the same apply path a phone's sync uses. At
+   * most MAX_ITEMS_PER_ADD entries; `deviceId` names the connector's key (see worker/connector.ts).
+   * Entries that cannot be added are reported one by one, the rest go on.
+   */
+  connectorAdd(
+    items: RequestedItem[],
+    now: number,
+    deviceId: string,
+  ): { ok: true; results: AddResult[] } | ConnectorFailure {
+    if (!Array.isArray(items) || items.length > MAX_ITEMS_PER_ADD || !isValidId(deviceId)) {
+      return { ok: false, error: "internal" };
+    }
+    return this.serveConnector("add_items", () => ({
+      ok: true as const,
+      results: addItems(this.store, this.admin, items, now, deviceId),
+    }));
+  }
+
+  /** The lines still to buy, in the order the list shows them. */
+  connectorList(now: number): { ok: true; items: ListedLine[] } | ConnectorFailure {
+    return this.serveConnector("get_list", () => ({
+      ok: true as const,
+      items: listOpenLines(this.admin, now),
+    }));
+  }
+
+  /**
+   * Known item names that match each query, each with whether it is on the list now. The rows are
+   * read once for all the queries.
+   */
+  connectorFind(
+    queries: string[],
+    limit: number,
+    now: number,
+  ): { ok: true; results: FoundForQuery[] } | ConnectorFailure {
+    if (
+      !Array.isArray(queries) ||
+      queries.length > MAX_FIND_QUERIES ||
+      !queries.every((query) => typeof query === "string")
+    ) {
+      return { ok: false, error: "internal" };
+    }
+    return this.serveConnector("find_items", () => ({
+      ok: true as const,
+      results: findItems(this.admin, now, queries, limit),
+    }));
   }
 }

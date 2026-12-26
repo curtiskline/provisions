@@ -1,5 +1,7 @@
 import { Hono } from "hono";
+import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
+import { handleConnector } from "./connector.ts";
 import {
   type AppEnv,
   authConfigured,
@@ -35,7 +37,7 @@ app.use("/api/*", async (c, next) => {
   c.header("Cache-Control", "no-store");
 });
 
-// State-changing requests need this app's own Origin and a JSON body (not for /api/admin/).
+// State-changing requests need this app's own Origin and a JSON body (not for /api/admin/ or /api/mcp).
 app.use("/api/*", csrfGuard);
 
 // The only Better Auth routes this app exposes. The key is built from the RAW path, so only the
@@ -90,6 +92,10 @@ app.get("/api/health", (c) => c.json({ ok: true }));
 app.all("/api/admin", handleAdmin);
 app.all("/api/admin/*", handleAdmin);
 
+// The Claude connector. Exempt from csrfGuard and requireSession like the admin routes: it takes an
+// API key in the Authorization header, never a cookie, and handleConnector checks it first.
+app.all(MCP_PATH, handleConnector);
+
 // Everything below needs a session.
 app.use("/api/*", requireSession);
 
@@ -105,7 +111,7 @@ app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
  * carrying the URL, the query string or anything else the client chose.
  */
 export function routeLabel(rawPath: string): string {
-  const match = /^\/api\/(sync|session|auth|admin|health)(?:\/|$)/.exec(rawPath);
+  const match = /^\/api\/(sync|session|auth|admin|mcp|health)(?:\/|$)/.exec(rawPath);
   return match?.[1] ?? "other";
 }
 

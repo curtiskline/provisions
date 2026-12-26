@@ -81,3 +81,27 @@ export function pageSizeFor(hint: number | undefined): number {
   if (hint === undefined || !Number.isInteger(hint) || hint < 1) return DEFAULT_PAGE_SIZE;
   return Math.min(hint, MAX_PAGE_SIZE);
 }
+
+// ---- the Claude connector (worker/connector*.ts, worker/household-connector.ts) ----------------
+
+/** The most items one add_items call takes. More is refused before anything is applied. */
+export const MAX_ITEMS_PER_ADD = 50;
+/** The most names one find_items call takes. */
+export const MAX_FIND_QUERIES = 25;
+/** The most matches find_items returns for one name, and how many it returns when not told. */
+export const MAX_FIND_PER_QUERY = 10;
+export const DEFAULT_FIND_PER_QUERY = 5;
+/** A hard ceiling on one name and one note in a call's input (a longer one makes the call an error). */
+export const MAX_CONNECTOR_NAME_INPUT = 500;
+export const MAX_CONNECTOR_NOTE_INPUT = 1000;
+/**
+ * A raw name longer than this is refused before any matching runs: the match-key rules are
+ * quadratic on some long strings, and the app never reaches them with long text.
+ */
+export const MAX_RAW_NAME_LENGTH = 200;
+/** The connector can add but not remove, so it stops adding when this many lines are open. */
+export const MAX_OPEN_LINES_FOR_CONNECTOR = 500;
+/** How much of a requested name is echoed back in a result. */
+export const REQUESTED_SHOWN = 200;
+/** A key's `last_used_at` is written at most this often (ms), to avoid a D1 write on every call. */
+export const LAST_USED_INTERVAL_MS = 60 * 60 * 1000;

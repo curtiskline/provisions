@@ -97,3 +97,9 @@ Keep this simple: redeploy the old code, and restore the export if the data chan
    tell the household. See [backups](self-hosting.md#backups).
 
 D1 migrations only add. They are not undone by a rollback, and the old code works with them.
+
+## Connector keys
+
+The Claude connector (see [Connecting Claude](claude-connector.md)) adds one D1 migration, a table
+for its keys. `npm run deploy` applies it with the others, so there is nothing else to do. A
+deployment that never makes a key never uses the table.

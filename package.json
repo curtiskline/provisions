@@ -23,16 +23,19 @@
     "prepare": "node scripts/install-hooks.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
     "better-auth": "1.7.32",
     "hono": "^4.13.28",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@cloudflare/vite-plugin": "^1.72.4",
     "@cloudflare/vitest-plugin": "^1.13.2",
     "@cloudflare/workers-types": "^5.20261217.1",
+    "@modelcontextprotocol/client": "2.6.0",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^24.19.5",

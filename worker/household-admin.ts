@@ -172,17 +172,42 @@ export class AdminSql {
     return { rows: rows as ExportRows[ExportTable], more: found.length > limit };
   }
 
-  /** Every item, read a page at a time (the same pages the export uses). */
-  allItems(): ItemRow[] {
-    const items: ItemRow[] = [];
+  /** Every row of a table, read a page at a time (the same pages the export uses). */
+  private everyRow<R extends { id: string }>(
+    table: "items" | "pointers" | "adds",
+    pick: (rows: ExportRows[ExportTable]) => R[],
+  ): R[] {
+    const all: R[] = [];
     let after = "";
     for (;;) {
-      const { rows, more } = this.page("items", after, EXPORT_PAGE_ROWS);
-      items.push(...(rows as ItemRow[]));
-      const last = items[items.length - 1];
-      if (!more || last === undefined) return items;
+      const { rows, more } = this.page(table, after, EXPORT_PAGE_ROWS);
+      all.push(...pick(rows));
+      const last = all[all.length - 1];
+      if (!more || last === undefined) return all;
       after = last.id;
     }
+  }
+
+  /** Every item. */
+  allItems(): ItemRow[] {
+    return this.everyRow("items", (rows) => rows as ItemRow[]);
+  }
+
+  /** Every pointer. */
+  allPointers(): PointerRow[] {
+    return this.everyRow("pointers", (rows) => rows as PointerRow[]);
+  }
+
+  /** Every add. */
+  allAdds(): AddRow[] {
+    return this.everyRow("adds", (rows) => rows as AddRow[]);
+  }
+
+  /** Every imported purchase as (item, date), in one statement that reads only those two columns. */
+  purchaseDays(): { itemId: string; date: string }[] {
+    return this.all<{ item_id: string; date: string }>("SELECT item_id, date FROM purchases").map(
+      (r) => ({ itemId: r.item_id, date: r.date }),
+    );
   }
 
   /** Index entries after `after`, by key. */

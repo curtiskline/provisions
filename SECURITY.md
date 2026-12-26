@@ -12,7 +12,8 @@ real problem fixed as time allows.
 
 ## What is in scope
 
-- The Worker and its API: sign-in, sessions, the allow-list, the sync routes and the admin routes.
+- The Worker and its API: sign-in, sessions, the allow-list, the sync routes, the admin routes and
+  the connector route and its keys.
 - The admin tool and the setup script, for example a way to make them print or store a secret, or
   write household data inside the repository.
 - The app, for example a way to read or change another household's list, to get past sign-in, or to
@@ -33,6 +34,12 @@ real problem fixed as time allows.
 
 ## Looking after your own deployment
 
-Keep the five secrets and the admin token out of the repository, shell history and screenshots. The
-guide has [a checklist for a leaked token](docs/self-hosting.md#if-the-admin-token-leaks). Deploy the latest version when a fix is published; see
+Keep the five secrets and the admin token out of the repository, shell history and screenshots.
+The guide has [a checklist for a leaked token](docs/self-hosting.md#if-the-admin-token-leaks).
+
+A Claude connector key (see [docs/claude-connector.md](docs/claude-connector.md)) lets its holder
+add to your list and read it. Treat it like a password: never paste it in an issue, and revoke it
+with `node scripts/admin.ts connector-key revoke <address>` if it leaks or when a person leaves.
+
+Deploy the latest version when a fix is published; see
 [docs/upgrading.md](docs/upgrading.md).

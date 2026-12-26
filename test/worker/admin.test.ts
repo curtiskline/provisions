@@ -53,6 +53,9 @@ const ADMIN_PATHS = [
   "/rekey",
   "/sessions/end",
   "/sign-in-code",
+  "/connector-key/create",
+  "/connector-key/list",
+  "/connector-key/revoke",
 ];
 const NOW = Date.now();
 

@@ -46,6 +46,44 @@ export async function endSessions(email: string): Promise<void> {
   await adminPost("sessions/end", { email });
 }
 
+/** Makes a connector key for an allow-listed address, from the admin route. */
+export async function createConnectorKey(email: string): Promise<string> {
+  return (await adminPost<{ key: string }>("connector-key/create", { email })).key;
+}
+
+/** Deletes an address's connector key. */
+export async function revokeConnectorKey(email: string): Promise<void> {
+  await adminPost("connector-key/revoke", { email });
+}
+
+/** Calls one tool of the connector over HTTP, as Claude's servers do: a JSON-RPC call with the key. */
+export async function callConnectorTool(
+  key: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ isError?: boolean; structuredContent?: Record<string, unknown> }> {
+  const res = await fetch(`${BASE}/api/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  if (!res.ok) throw new Error(`the connector answered ${res.status}`);
+  const body = (await res.json()) as {
+    result?: { isError?: boolean; structuredContent?: Record<string, unknown> };
+  };
+  if (body.result === undefined) throw new Error("the connector answered with no result");
+  return body.result;
+}
+
 // ---- item names ---------------------------------------------------------------------------------
 
 /**
