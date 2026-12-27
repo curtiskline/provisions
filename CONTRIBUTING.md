@@ -56,7 +56,8 @@ pull request.
 - `test/worker`: the Worker, in the Workers runtime with real D1 migrations. Outbound calls are
   blocked; a test that sends email replaces `fetch` itself.
 - `test/e2e`: Playwright, against the built app, with fake secrets that exist only for the run.
-- `test/fixtures`: small made-up inputs. A CSV is only allowed here.
+- `test/fixtures`: small made-up inputs. A CSV is only allowed here, and as the import template in
+  `docs`.
 
 Each behaviour gets a test that fails without it. Keep tests fast: no real sleeps and no network.
 
@@ -65,7 +66,8 @@ Each behaviour gets a test that fails without it. Keep tests fast: no real sleep
 `scripts/check-no-personal-data.ts` runs from the pre-commit hook on staged files and from
 `npm run check:data` on all tracked files. It fails on:
 
-- a CSV outside `test/fixtures/`, a file over 500 KB (the lockfile is allowed), and `.env*`,
+- a CSV outside `test/fixtures/` (the one exception is the made-up `docs/import-template.csv`, an
+  exact path), a file over 500 KB (the lockfile is allowed), and `.env*`,
   `.dev.vars*` and `.provisions.local.json` files;
 - in text files: an email address, unless its domain is `example.com` or a subdomain of it,
   `users.noreply.github.com`, or ends in `.example`, `.invalid`, `.test` or `.localhost`, or the

@@ -27,6 +27,9 @@ const ENV_FILE = /^\.env(\..+)?$/;
 const DEV_VARS = /^\.dev\.vars(\..+)?$/;
 const ENV_ALLOWED = new Set([".env.example", ".dev.vars.example"]);
 
+/** The one CSV allowed outside test/fixtures/: the made-up import template (an exact path). */
+export const CSV_ALLOWED: readonly string[] = ["docs/import-template.csv"];
+
 export type Violation = { path: string; reason: string };
 
 export function checkFiles(
@@ -40,7 +43,11 @@ export function checkFiles(
     const normalized = path.replaceAll("\\", "/");
     const name = normalized.split("/").pop() ?? normalized;
     const lower = normalized.toLowerCase();
-    if (lower.endsWith(".csv") && !normalized.startsWith("test/fixtures/")) {
+    if (
+      lower.endsWith(".csv") &&
+      !normalized.startsWith("test/fixtures/") &&
+      !CSV_ALLOWED.includes(path)
+    ) {
       violations.push({ path, reason: "CSV file outside test/fixtures/" });
     }
     const isEnv =

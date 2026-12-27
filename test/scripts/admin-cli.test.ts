@@ -358,6 +358,100 @@ describe("import --dry-run", () => {
     expect(existsSync(join(root, "data"))).toBe(false);
   });
 
+  test("a simple file is read by its header, says so, notes that --timezone does nothing, and sends nothing", async () => {
+    const file = join(root, "simple.csv");
+    writeFileSync(
+      file,
+      "item,note,bought\nmilk,,2026-01-05\nmilk,,2026-01-12\nAvocado,,2026-01-12\navocados,2 ripe,\n",
+    );
+    const result = await run(["import", file, "--dry-run", "--timezone", "America/Denver"], {
+      env: { PROVISIONS_ADMIN_TOKEN: undefined, PROVISIONS_URL: undefined },
+      fetchThrows: new Error("the network must not be touched"),
+    });
+    expect(result.code).toBe(0);
+    expect(result.calls).toEqual([]);
+    expect(result.out).toContain("Layout: simple");
+    expect(result.out).toContain("--timezone has no effect on a simple file");
+    expect(result.out).toContain("Rows read: 4 (bought 3, still to buy 1)");
+    expect(result.out).toContain("Items: 2; purchase days: 3; open lines: 1");
+    expect(result.out).toMatch(/new items:/);
+    expect(result.out).toContain("Dry run: nothing was sent");
+    expect(result.out).not.toContain("flag");
+  });
+
+  test("without --timezone a simple file prints no time zone line", async () => {
+    const file = join(root, "simple.csv");
+    writeFileSync(file, "item\nmilk\n");
+    const result = await run(["import", file, "--dry-run"]);
+    expect(result.code).toBe(0);
+    expect(result.out).not.toContain("--timezone");
+  });
+
+  test("a simple file prints which columns were used, in a dry run and a real run", async () => {
+    const file = join(root, "simple.csv");
+    writeFileSync(file, "item,note,date\nmilk,,2026-01-05\n");
+    const dry = await run(["import", file, "--dry-run"]);
+    expect(dry.out).toContain("Columns used: item, note. Ignored: date.");
+    expect(dry.out).toContain('No "bought" column: every row is a line still to buy.');
+    const real = await run(["import", file]);
+    expect(real.out).toContain("Columns used: item, note. Ignored: date.");
+  });
+
+  test("a file where every row is skipped stops with a failure after the counts and sends nothing", async () => {
+    const file = join(root, "nothing.csv");
+    writeFileSync(file, "item,bought\n!!!,\nmilk,nonsense\n");
+    const dry = await run(["import", file, "--dry-run"]);
+    expect(dry.code).toBe(1);
+    expect(dry.out).toContain("Skipped dates (1)");
+    expect(dry.out.indexOf("Skipped dates")).toBeLessThan(
+      dry.out.indexOf("nothing in this file can be imported"),
+    );
+    expect(dry.calls).toEqual([]);
+    const real = await run(["import", file]);
+    expect(real.code).toBe(1);
+    expect(real.out).toContain("Rows read: 2");
+    expect(real.err).toContain("nothing in this file can be imported");
+    expect(real.calls).toEqual([]);
+  });
+
+  test("a header-only simple file is not treated as nothing to import", async () => {
+    const file = join(root, "empty.csv");
+    writeFileSync(file, "item,note,bought\n");
+    expect((await run(["import", file, "--dry-run"])).code).toBe(0);
+  });
+
+  test("a semicolon-separated or non-UTF-8 file is refused with a plain message", async () => {
+    const semi = join(root, "semi.csv");
+    writeFileSync(semi, "item;note;bought\nmilk;;\n");
+    expect((await run(["import", semi, "--dry-run"])).err).toContain("semicolon-separated");
+    const utf16 = join(root, "utf16.csv");
+    writeFileSync(utf16, Buffer.from("\ufeffitem\nmilk\n", "utf16le"));
+    expect((await run(["import", utf16, "--dry-run"])).err).toContain("not UTF-8");
+  });
+
+  test("a real run prints counts and header names only: no item, note or bad date value", async () => {
+    const file = join(root, "private.csv");
+    writeFileSync(
+      file,
+      "item,note,bought\nzorblax tonic,quizzical jar,\nplinth wafers,,2026-01-05\nsnorkel jam,,notadateQX7\n",
+    );
+    const result = await run(["import", file]);
+    expect(result.code).toBe(0);
+    for (const secret of ["zorblax", "quizzical", "plinth", "notadateQX7", "snorkel"]) {
+      expect(result.all).not.toContain(secret);
+    }
+    expect(result.out).toContain("unreadable date 1");
+  });
+
+  test("a file that is neither layout is rejected naming both", async () => {
+    const file = join(root, "other.csv");
+    writeFileSync(file, "name,when\nmilk,2026-01-01\n");
+    const result = await run(["import", file, "--dry-run"]);
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("item, note, bought");
+    expect(result.err).toContain("taskName");
+  });
+
   test("a file missing a required column is rejected naming the column", async () => {
     const file = join(root, "bad.csv");
     writeFileSync(file, SAMPLE.replace("completedDate", "finished"));
@@ -547,6 +641,19 @@ describe("files the tool writes", () => {
 // ---- the real commands -------------------------------------------------------------------------
 
 describe("import (real run)", () => {
+  test("a simple file is sent as batches with its items, purchases and open lines", async () => {
+    const file = join(root, "simple.csv");
+    writeFileSync(file, "item,note,bought\nmilk,,2026-01-05\neggs,a dozen,\n");
+    const result = await run(["import", file]);
+    expect(result.code).toBe(0);
+    const batches = result.calls.filter((c) => c.path === "/api/admin/import/batch");
+    const sent = (name: string) =>
+      batches.reduce((n, b) => n + ((b.body[name] as unknown[] | undefined)?.length ?? 0), 0);
+    expect([sent("items"), sent("purchases"), sent("ops")]).toEqual([2, 1, 1]);
+    expect(result.out).toContain("Layout: simple");
+    expect(result.out).not.toContain("milk");
+  });
+
   test("begins, sends small idempotent batches in order, finishes, and prints counts only", async () => {
     const file = copyFixtureOutside();
     const result = await run(["import", file, "--timezone", "America/Denver"]);

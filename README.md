@@ -25,7 +25,8 @@ the addresses you list.
   the result before it is added.
 - Installs to the home screen on iPhone and Android. It is a web app, not a store app.
 - Sign-in is a six-digit code sent by email to an address on your list. There are no passwords.
-- Imports a Todoist export, so the grid starts out knowing what you buy.
+- Imports a simple CSV you can make from any list, or a Todoist export, so the grid starts out
+  knowing what you buy.
 - Optionally, lets Claude add items to the list and read it, through a key you make and can revoke.
   See [Connecting Claude](docs/claude-connector.md).
 
@@ -112,7 +113,7 @@ If the sign-in email does not arrive, see
 
 - [Self-hosting](docs/self-hosting.md): the setup in detail, doing it by hand, the email domain,
   people, secrets, backups, costs and limits.
-- [Importing from Todoist](docs/import.md)
+- [Importing your history](docs/import.md): a simple CSV (with a template) or a Todoist export
 - [Connecting Claude](docs/claude-connector.md): let Claude add items to the list.
 - [Upgrading](docs/upgrading.md)
 - [Contributing](CONTRIBUTING.md), including how to run the tests
@@ -127,7 +128,8 @@ If the sign-in email does not arrive, see
 - Show who added an item.
 - Track recipes, meal plans, pantry stock, prices or barcodes.
 - Use email services other than Plunk, or sign in with a password or a social account.
-- Import anything except the Todoist CSV, or keep syncing with Todoist afterwards.
+- Import from other apps directly (arrange your list into the simple CSV instead), or keep syncing
+  with another list app afterwards.
 - Ship native iOS or Android apps.
 
 ## Support

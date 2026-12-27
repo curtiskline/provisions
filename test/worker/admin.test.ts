@@ -1,6 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import TEMPLATE from "../../docs/import-template.csv?raw";
 import { formatStamp } from "../../shared/clock.ts";
 import { MAX_BATCH_ROWS } from "../../shared/export-format.ts";
 import type { AddRow, ItemRow, PointerRow } from "../../shared/model.ts";
@@ -928,6 +929,36 @@ describe("the full local round trip", () => {
     ]);
     const hummus = gridView(input, time).find((e) => e.item.name === "hummus");
     expect(hummus?.selected).toBe(true);
+  });
+
+  test("a simple-layout file (the template) imports through the routes, passes the check and shows the right views", async () => {
+    const plan = await planSample(TEMPLATE);
+    expect(plan.report.layout).toBe("simple");
+    const epoch = await sendImport({ items: plan.items, purchases: plan.purchases, ops: plan.ops });
+    expect(await runCheck()).toEqual({});
+
+    const pulled = await pullEverything(await signIn(plunk));
+    expect(pulled.epoch).toBe(epoch);
+    const input: ViewInput = { adds: [], items: [], pointers: [], importedPurchases: [] };
+    for (const wire of pulled.rows) {
+      if (wire.table === "add") input.adds.push(wire.row);
+      else if (wire.table === "item") input.items.push(wire.row);
+      else if (wire.table === "pointer") input.pointers.push(wire.row as PointerRow);
+      else input.importedPurchases.push({ itemId: wire.row.itemId, date: wire.row.date });
+    }
+    expect(input.items).toHaveLength(plan.items.length);
+    expect(input.importedPurchases).toHaveLength(plan.purchases.length);
+
+    const time = { nowMs: Date.UTC(2026, 5, 1, 19), utcOffsetMinutes: -420 };
+    const list = listView(input, time);
+    expect(list.map((line) => [line.name, line.note])).toEqual([
+      ["rice", "1 kg bag"],
+      ["olive oil", ""],
+      ["lemons", "2, ripe"],
+      ["avocados", "3"],
+    ]);
+    const grid = gridView(input, time).map((entry) => entry.item.name);
+    expect(grid).toEqual(expect.arrayContaining(["milk", "avocados"]));
   });
 
   test("the batch size keeps one batch to a few hundred statements", async () => {

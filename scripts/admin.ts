@@ -727,12 +727,15 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
     throw new UsageError("--warm-up must be a whole number");
 
   const text = readFileSync(readablePath(csv, ctx.deps), "utf8");
-  const planned = await planImport(
-    text,
-    opts.timezone === undefined ? {} : { timeZone: opts.timezone },
-  );
+  const planned = await planImport(text, {
+    ...(opts.timezone === undefined ? {} : { timeZone: opts.timezone }),
+    now: ctx.deps.now().getTime(),
+  });
   if (!planned.ok) throw new ToolError(planned.error);
   const plan = planned.value;
+  if (plan.report.layout === "simple" && opts.timezone !== undefined) {
+    ctx.say("--timezone has no effect on a simple file: its dates are used as written.");
+  }
   const merge = formatMergeReport(plan.report);
   const trips = formatReplay(replay(plan, { warmUpTrips: warmUp }));
 
@@ -751,6 +754,8 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
   );
   const split = checked.ok ? splitIntoBatches(checked.value) : checked;
   const problem = split.ok ? null : split.error;
+  // Rows were read but none became an item: everything was skipped. (A header-only file is left alone.)
+  const nothing = plan.report.rowsRead > 0 && plan.items.length === 0;
 
   if (opts.report !== undefined) {
     const path = writeNewFile(
@@ -768,8 +773,9 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
     if (problem !== null) {
       ctx.say("", `WARNING: the server would refuse this import (${problem}).`);
     }
+    if (nothing) ctx.say("", "nothing in this file can be imported");
     ctx.say("", "Dry run: nothing was sent.");
-    return problem === null ? 0 : 1;
+    return problem === null && !nothing ? 0 : 1;
   }
   if (!split.ok) {
     throw new ToolError(
@@ -778,6 +784,7 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
   }
 
   for (const line of formatCounts(plan.report)) ctx.say(line);
+  if (nothing) throw new ToolError("nothing in this file can be imported");
   if (opts.wipe) await exportBeforeWipe(ctx);
   await begin(ctx, opts.wipe === true);
   await sendBatches(ctx, split.value);
