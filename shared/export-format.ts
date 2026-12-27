@@ -129,7 +129,8 @@ export interface CheckContext {
 
 const MAX_KEY = 400;
 const MAX_LIST = 5000;
-const EARLIEST_PURCHASE = "2000-01-01";
+/** The earliest purchase date the server accepts. */
+export const EARLIEST_PURCHASE = "2000-01-01";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

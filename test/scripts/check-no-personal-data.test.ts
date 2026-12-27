@@ -15,6 +15,17 @@ describe("personal-data guard", () => {
     expect(checkFiles([f("src/a.ts"), f("test/fixtures/sample.csv")])).toEqual([]);
   });
 
+  test("allows exactly the import template, and still refuses any other CSV beside it", () => {
+    expect(checkFiles([f("docs/import-template.csv")])).toEqual([]);
+    expect(checkFiles([f("docs/other.csv")]).map((v) => v.path)).toEqual(["docs/other.csv"]);
+    expect(checkFiles([f("docs/sub/import-template.csv")])).toHaveLength(1);
+    expect(checkFiles([f("docs/Import-template.csv")])).toHaveLength(1);
+    expect(checkFiles([f("./docs/import-template.csv")])).toHaveLength(1);
+    expect(checkFiles([f("docs\\import-template.csv")])).toHaveLength(1);
+    expect(checkFiles([f("import-template.csv")])).toHaveLength(1);
+    expect(checkFiles([f("docs/import-template.csv.bak.csv")])).toHaveLength(1);
+  });
+
   test("fails naming a CSV at the root", () => {
     const v = checkFiles([f("export.csv")]);
     expect(v).toHaveLength(1);

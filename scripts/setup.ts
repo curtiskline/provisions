@@ -806,7 +806,9 @@ function nextSteps(run: Run, setup: Setup): void {
   run.say(
     "  2. Add the app to the home screen (Share, then Add to Home Screen on iPhone; the install prompt or menu on Android).",
   );
-  run.say("  3. To bring over a Todoist history, follow docs/import.md.");
+  run.say(
+    "  3. To bring over a history (a simple CSV or a Todoist export), follow docs/import.md.",
+  );
   run.say(
     `  4. The admin token is in ${token}. Keep it private; the admin tool reads it from there.`,
   );
