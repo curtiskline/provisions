@@ -6,7 +6,7 @@
 // the key index, the item row an item->pointer move replaces (removeItem), and the change-index
 // entry that move replaces. A wipe is separate code.
 
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../shared/model.ts";
 import type { WireRow, WireTable } from "../shared/protocol.ts";
 import type { ChangedRow, LogEntry, ObjectState, ServerStore } from "../shared/server-apply.ts";
 
@@ -164,6 +164,26 @@ export class HouseholdStore implements ServerStore {
     );
   }
 
+  getStore(id: string): StoreRow | undefined {
+    const [row] = this.all<{ data: string }>("SELECT data FROM stores WHERE id = ?", id);
+    return row === undefined ? undefined : parseJson<StoreRow>(row.data, "store");
+  }
+
+  putStore(row: StoreRow): void {
+    this.run(
+      "INSERT INTO stores (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
+      row.id,
+      JSON.stringify(row),
+    );
+  }
+
+  /** Every store row. The reducer keeps the table at MAX_STORE_ROWS, so this is a small read. */
+  listStores(): StoreRow[] {
+    return this.all<{ data: string }>("SELECT data FROM stores ORDER BY id").map((row) =>
+      parseJson<StoreRow>(row.data, "store"),
+    );
+  }
+
   getKeyOwner(key: string): string | undefined {
     const [row] = this.all<{ item_id: string }>("SELECT item_id FROM item_keys WHERE key = ?", key);
     return row?.item_id;
@@ -285,16 +305,18 @@ export class HouseholdStore implements ServerStore {
       pointer_target: string | null;
       purchase_item: string | null;
       purchase_date: string | null;
+      store_data: string | null;
     }>(
       `SELECT c.sequence AS sequence, c.table_name AS table_name, c.row_id AS row_id,
               a.data AS add_data, i.data AS item_data, p.target AS pointer_target,
-              u.item_id AS purchase_item, u.date AS purchase_date
+              u.item_id AS purchase_item, u.date AS purchase_date, s.data AS store_data
        FROM (SELECT table_name, row_id, sequence FROM changes
              WHERE sequence > ? ORDER BY sequence LIMIT ?) AS c
        LEFT JOIN adds a ON c.table_name = 'add' AND a.id = c.row_id
        LEFT JOIN items i ON c.table_name = 'item' AND i.id = c.row_id
        LEFT JOIN pointers p ON c.table_name = 'pointer' AND p.id = c.row_id
        LEFT JOIN purchases u ON c.table_name = 'purchase' AND u.id = c.row_id
+       LEFT JOIN stores s ON c.table_name = 'store' AND s.id = c.row_id
        ORDER BY c.sequence`,
       afterSequence,
       limit,
@@ -316,6 +338,7 @@ function wireRow(entry: {
   pointer_target: string | null;
   purchase_item: string | null;
   purchase_date: string | null;
+  store_data: string | null;
 }): WireRow {
   const missing = () => new Error(`no ${entry.table_name} row for a recorded change`);
   switch (entry.table_name) {
@@ -334,5 +357,8 @@ function wireRow(entry: {
         table: "purchase",
         row: { id: entry.row_id, itemId: entry.purchase_item, date: entry.purchase_date },
       };
+    case "store":
+      if (entry.store_data === null) throw missing();
+      return { table: "store", row: parseJson<StoreRow>(entry.store_data, "store") };
   }
 }

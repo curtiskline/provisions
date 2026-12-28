@@ -29,12 +29,13 @@ import {
   keyEntryKinds,
   pointerRowKinds,
   purchaseRowKinds,
+  storeRowKinds,
   type ViolationKind,
   ViolationTally,
 } from "../shared/invariants.ts";
 import { resolveItem } from "../shared/items.ts";
 import { operationLimitProblem } from "../shared/limits.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../shared/model.ts";
 import type { WireTable } from "../shared/protocol.ts";
 import { applyOp, InvalidOperationError } from "../shared/reducer.ts";
 import { rekeyItems } from "../shared/rekey.ts";
@@ -50,8 +51,8 @@ export const WIPE_ROWS_PER_CALL = 400;
  * (which the `wiping` flag also guards against) leaves the least harmful leftovers:
  *   op_log first     a dedupe record must never outlive the rows it vouches for: an import run again
  *                    would skip an operation whose add row is already gone and lose it silently;
- *   adds, purchases, then pointers, then item_keys, then items
- *                    dependents before what they depend on;
+ *   adds, purchases, then pointers, then item_keys, then items, then stores
+ *                    dependents before what they depend on (an item's `storeId` names a store);
  *   changes LAST     the change index outlives the rows. A leftover entry with no row is LOUD (the
  *                    data check flags it, a pull of it fails); a leftover row with no entry is
  *                    SILENT (no phone would ever receive it), which is the bug this order rules out.
@@ -63,6 +64,7 @@ const WIPE_TABLES = [
   "pointers",
   "item_keys",
   "items",
+  "stores",
   "changes",
 ] as const;
 type WipeTable = (typeof WIPE_TABLES)[number];
@@ -75,11 +77,12 @@ const ROW_TABLES: Record<WireTable, string> = {
   item: "items",
   pointer: "pointers",
   purchase: "purchases",
+  store: "stores",
 };
 const WIRE_TABLES = Object.keys(ROW_TABLES) as WireTable[];
 
 /** The ordering of change entries: by wire table name, then row ID. */
-const CHANGE_CURSOR = /^(add|item|pointer|purchase)\|/;
+const CHANGE_CURSOR = /^(add|item|pointer|purchase|store)\|/;
 
 function assertIn<T extends string>(list: readonly T[], value: string): T {
   if (!(list as readonly string[]).includes(value)) throw new Error("not a known table");
@@ -201,6 +204,19 @@ export class AdminSql {
   /** Every add. */
   allAdds(): AddRow[] {
     return this.everyRow("adds", (rows) => rows as AddRow[]);
+  }
+
+  /** Store rows after `after`, by ID. (Not part of the export yet: see ExportTable.) */
+  storePage(after: string, limit: number): { rows: StoreRow[]; more: boolean } {
+    const found = this.all<{ id: string; data: string }>(
+      "SELECT id, data FROM stores WHERE id > ? ORDER BY id LIMIT ?",
+      after,
+      limit + 1,
+    );
+    return {
+      rows: found.slice(0, limit).map((r) => parseJson<StoreRow>(r.data, "store")),
+      more: found.length > limit,
+    };
   }
 
   /** Every imported purchase as (item, date), in one statement that reads only those two columns. */
@@ -576,6 +592,7 @@ export function checkPage(
     item: (id) => store.getItem(id),
     pointerTarget: (id) => store.getPointer(id)?.target,
     keyOwner: (key) => store.getKeyOwner(key),
+    stores: () => store.listStores(),
     hasChange: (table, id) => admin.hasChange(table, id),
     rowExists: (table, id) => admin.rowExists(table, id),
   };
@@ -623,6 +640,14 @@ export function checkPage(
       checked += 1;
       last = purchase.id;
       tally.flagAll(purchaseRowKinds(purchase, lookups), purchase.id);
+    }
+  } else if (cursor.phase === "stores") {
+    const page = admin.storePage(cursor.after, size);
+    more = page.more;
+    for (const row of page.rows) {
+      checked += 1;
+      last = row.id;
+      tally.flagAll(storeRowKinds(row, lookups), row.id);
     }
   } else {
     const page = admin.changePage(cursor.after, size);

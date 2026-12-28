@@ -12,6 +12,7 @@ function lookupsOf(state: Snapshot): InvariantLookups {
     item: (id) => items.get(id),
     pointerTarget: (id) => pointers.get(id),
     keyOwner: (key) => keys.get(key),
+    stores: () => state.stores,
   };
 }
 
@@ -28,6 +29,7 @@ export function itemInvariantProblems(
       items: state.items,
       pointers: state.pointers,
       adds: state.adds,
+      stores: state.stores,
       keyEntries: state.keys.map(([key, itemId]) => ({ key, itemId })),
     },
     lookupsOf(state),

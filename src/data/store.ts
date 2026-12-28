@@ -24,6 +24,7 @@ import { MAX_NOTE_LENGTH, matchKey, validateLengths } from "../../shared/normali
 import { MAX_IDS_PER_OP, type Op, type OpBase, type OpType } from "../../shared/ops.ts";
 import { parseEntry } from "../../shared/parse-entry.ts";
 import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
+import { liveStores } from "../../shared/stores.ts";
 import { replaceControlCharacters } from "../../shared/value-rules.ts";
 import {
   type CheckedLine,
@@ -67,21 +68,31 @@ export interface StoreOptions {
   openDisk?: OpenDisk;
 }
 
+/**
+ * The kinds of operation the "could not be saved" list has words for. The four store operations
+ * are reported as an "edit" until a screen has words of its own for them (see `describeMark`).
+ */
+export type NoticeOpType = Exclude<
+  OpType,
+  "set-store" | "store-add" | "store-rename" | "store-remove"
+>;
+
 /** What a screen shows for an operation the server did not apply, resolved from the operation. */
 export interface MarkNotice {
   mark: Mark;
-  opType: OpType;
+  opType: NoticeOpType;
   /**
    * The item the operation was about, by name (null when no local row names it any more):
    * add: the typed name the operation carries, else the item its ID resolves to;
    * edit, check, remove: the item of the first of its adds that is still held;
    * uncheck: the same, over its targets;
-   * rename: the item's current name; combine: the source's name; dont-suggest: the item's name.
+   * rename: the item's current name; combine: the source's name; dont-suggest: the item's name;
+   * set-store: the item's name; the store operations name no item.
    */
   itemName: string | null;
   /** rename: the name that was asked for; combine: the target's name. */
   requestedName: string | null;
-  /** "not-applied" only: the name of the item that already holds the name. */
+  /** "not-applied" only: the name of the item (or, for a store name, the store) that already holds the name. */
   ownerName: string | null;
 }
 
@@ -128,6 +139,19 @@ export type AddTextResult =
 export interface LineOptions {
   note?: string;
   urgent?: boolean;
+}
+
+/** The store operations read as an edit in the "could not be saved" list. */
+function noticeType(type: OpType): NoticeOpType {
+  switch (type) {
+    case "set-store":
+    case "store-add":
+    case "store-rename":
+    case "store-remove":
+      return "edit";
+    default:
+      return type;
+  }
 }
 
 type WithoutBase<T> = T extends unknown ? Omit<T, keyof OpBase> : never;
@@ -542,14 +566,26 @@ export class LocalStore extends JournaledState implements ClientState {
       case "dont-suggest":
         itemName = nameOf(op.itemId);
         break;
+      case "set-store":
+        itemName = nameOf(op.itemId);
+        break;
+      case "store-add":
+      case "store-rename":
+        requestedName = op.name;
+        break;
+      case "store-remove":
+        break;
     }
-    return {
-      mark,
-      opType: op.type,
-      itemName,
-      requestedName,
-      ownerName: mark.outcome === "not-applied" ? nameOf(mark.ownerItemId) : null,
-    };
+    let ownerName: string | null = null;
+    if (mark.outcome === "not-applied") {
+      if ("ownerItemId" in mark) ownerName = nameOf(mark.ownerItemId);
+      else if (mark.reason === "store-name-taken") {
+        ownerName =
+          liveStores(store.listStores()).find((entry) => entry.id === mark.ownerStoreId)?.name ??
+          null;
+      }
+    }
+    return { mark, opType: noticeType(op.type), itemName, requestedName, ownerName };
   }
 
   // ---------------------------------------------------------------- actions

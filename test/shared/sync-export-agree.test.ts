@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import { validateRows } from "../../shared/export-format.ts";
+import type { ItemRow } from "../../shared/model.ts";
 import { MAX_NAME_LENGTH, MAX_NOTE_LENGTH } from "../../shared/normalize.ts";
 import type { Op } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION, type SyncOk } from "../../shared/protocol.ts";
@@ -144,9 +145,65 @@ describe("what sync accepts, a backup holds (every operation type, awkward but v
       op.combine(A, at(16), "item-quote", "item-ws"),
       op.uncheck(A, at(17), [{ addId: "a1", checks: [check.id] }]),
       op.remove(A, at(18), ["a6", "a7"]),
+      // Stores: an item's store (an unknown ID is fine), a typed add that carries one, and the four
+      // store operations. The rows that carry a store are the items; store rows are not exported yet.
+      op.addTyped(A, at(19), "a19", "item-bandages", "Bandages", { storeId: "builtin-drugstore" }),
+      op.setStore(A, at(20), "item-milk", "store-that-never-was"),
+      op.storeAdd(A, at(21), "store-corner", "Corner Shop"),
+      op.storeRename(A, at(22), "store-corner", "Corner Market"),
+      op.storeRename(A, at(23), "builtin-target", "Costco"),
+      op.storeRemove(A, at(24), "builtin-drugstore"),
+      op.storeRemove(A, at(25), "store-corner"),
     ];
     const response = send(store, ops);
     expect(statuses(response)).toEqual(ops.map(() => "applied"));
     expect(exportProblem(store)).toBeNull();
+  });
+
+  it("an item's store survives the export checks exactly (both fields, or neither key at all)", () => {
+    const store = new MemoryServerStore();
+    send(store, [
+      op.addTyped(A, at(1), "a1", "item-milk", "Milk"),
+      op.addTyped(A, at(2), "a2", "item-bandages", "Bandages", { storeId: "builtin-drugstore" }),
+      op.setStore(A, at(3), "item-milk", "builtin-target"),
+    ]);
+    const { items, pointers, adds } = store.snapshot();
+    const checked = validateRows({ items, pointers, adds, purchases: [] }, "rows", NOW);
+    if (!checked.ok) throw new Error(checked.error);
+    expect(checked.value.items).toEqual(items);
+    expect(JSON.stringify(checked.value.items)).toBe(JSON.stringify(items));
+    // An item that never had a store gets no store keys from the checks.
+    const plain = { ...(items[0] as ItemRow) };
+    delete plain.storeId;
+    delete plain.storeStamp;
+    const again = validateRows(
+      { items: [plain], pointers: [], adds: [], purchases: [] },
+      "rows",
+      NOW,
+    );
+    if (!again.ok) throw new Error(again.error);
+    expect(Object.keys(again.value.items[0] as ItemRow)).not.toContain("storeId");
+    expect(Object.keys(again.value.items[0] as ItemRow)).not.toContain("storeStamp");
+  });
+
+  it("an item row with only one of its two store fields, or a bad store ID or stamp, is refused", () => {
+    const store = new MemoryServerStore();
+    send(store, [op.addTyped(A, at(1), "a1", "item-milk", "Milk", { storeId: "builtin-target" })]);
+    const [item] = store.snapshot().items as [ItemRow];
+    for (const bad of [
+      { ...item, storeStamp: undefined },
+      { ...item, storeId: undefined },
+      { ...item, storeId: "has space" },
+      { ...item, storeId: 7 },
+      { ...item, storeStamp: "junk" },
+      { ...item, storeStamp: "" },
+    ]) {
+      const checked = validateRows(
+        { items: [bad], pointers: [], adds: [], purchases: [] },
+        "rows",
+        NOW,
+      );
+      expect(checked.ok, JSON.stringify(bad)).toBe(false);
+    }
   });
 });

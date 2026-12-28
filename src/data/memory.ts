@@ -10,7 +10,7 @@
 import type { ClientState, Mark, SyncStatus } from "../../shared/client-merge.ts";
 import { type ClockState, INITIAL_CLOCK, parseStamp } from "../../shared/clock.ts";
 import { itemKeys } from "../../shared/items.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { Op } from "../../shared/ops.ts";
 import type { DiskSnapshot, MetaKey, Write } from "./db.ts";
 
@@ -46,6 +46,7 @@ export abstract class JournaledState implements ClientState {
   private items = new Map<string, ItemRow>();
   private pointers = new Map<string, PointerRow>();
   private purchases = new Map<string, PurchaseRow>();
+  private stores = new Map<string, StoreRow>();
   /** Match key -> owning item ID, derived from the item rows. */
   private keys = new Map<string, string>();
   private queue: QueueEntry[] = [];
@@ -93,6 +94,7 @@ export abstract class JournaledState implements ClientState {
     }
     this.pointers = new Map(snapshot.pointers.map((row) => [row.id, deepFreeze(row)]));
     this.purchases = new Map(snapshot.purchases.map((row) => [row.id, deepFreeze(row)]));
+    this.stores = new Map(snapshot.stores.map((row) => [row.id, deepFreeze(row)]));
     this.marks = new Map(snapshot.marks.map((mark) => [mark.opId, deepFreeze(mark)]));
     this.queue = [...snapshot.queue]
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
@@ -130,6 +132,7 @@ export abstract class JournaledState implements ClientState {
         items: [],
         pointers: [],
         purchases: [],
+        stores: [],
         queue: [],
         marks: [],
         meta: {},
@@ -300,6 +303,23 @@ export abstract class JournaledState implements ClientState {
     return this.keys.get(key);
   }
 
+  getStore(id: string): StoreRow | undefined {
+    const row = this.stores.get(id);
+    return row === undefined ? undefined : structuredClone(row);
+  }
+
+  putStore(row: StoreRow): void {
+    this.mutate(() => {
+      const stored = keep(row);
+      this.setIn(this.stores, row.id, stored);
+      this.record({ kind: "put", store: "stores", value: stored }, true);
+    });
+  }
+
+  listStores(): StoreRow[] {
+    return [...this.stores.values()];
+  }
+
   listAdds(): AddRow[] {
     return [...this.adds.values()];
   }
@@ -328,21 +348,24 @@ export abstract class JournaledState implements ClientState {
         items: this.items,
         pointers: this.pointers,
         purchases: this.purchases,
+        stores: this.stores,
         keys: this.keys,
       };
       this.adds = new Map();
       this.items = new Map();
       this.pointers = new Map();
       this.purchases = new Map();
+      this.stores = new Map();
       this.keys = new Map();
       this.journal.push(() => {
         this.adds = before.adds;
         this.items = before.items;
         this.pointers = before.pointers;
         this.purchases = before.purchases;
+        this.stores = before.stores;
         this.keys = before.keys;
       });
-      for (const store of ["adds", "items", "pointers", "purchases"] as const) {
+      for (const store of ["adds", "items", "pointers", "purchases", "stores"] as const) {
         this.record({ kind: "clear", store }, true);
       }
     });

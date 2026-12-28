@@ -58,6 +58,30 @@ export interface ItemRow {
   dontSuggest: boolean;
   /** Stamp of the write that set `dontSuggest`; "" while never set. */
   dontSuggestStamp: string;
+  /**
+   * The store this item is bought from. OPTIONAL: an item that has never had a store set has
+   * neither this nor `storeStamp` (the keys are absent from its stored JSON, never undefined and
+   * never empty). Once set they stay. Both are present or both absent. An ID that names no live
+   * store reads as the default store (shared/stores.ts).
+   */
+  storeId?: string;
+  /** Stamp of the write that set `storeId`; a missing stamp compares as "". */
+  storeStamp?: string;
+}
+
+/**
+ * A store a household added, or a built-in store it renamed or removed. Built-in stores are
+ * constants (shared/stores.ts) and have a row only once one of those happens. Nothing is seeded.
+ */
+export interface StoreRow {
+  /** A plain ID. Built-in IDs are allowed. */
+  id: string;
+  /** Cleaned shown name. */
+  name: string;
+  /** Stamp of the write that set `name`; "" when the row only records the removal of a built-in. */
+  nameStamp: string;
+  /** Earliest removal stamp seen, or null (grow-only, like AddRow.removedStamp). */
+  removedStamp: string | null;
 }
 
 /**

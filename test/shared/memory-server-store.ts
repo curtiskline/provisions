@@ -1,4 +1,4 @@
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { WireRow, WireTable } from "../../shared/protocol.ts";
 import type { ChangedRow, LogEntry, ObjectState, ServerStore } from "../../shared/server-apply.ts";
 import { MemoryStore, type Snapshot } from "./memory-store.ts";
@@ -54,6 +54,15 @@ export class MemoryServerStore implements ServerStore {
   getKeyOwner(key: string): string | undefined {
     return this.rows.getKeyOwner(key);
   }
+  getStore(id: string): StoreRow | undefined {
+    return this.rows.getStore(id);
+  }
+  putStore(row: StoreRow): void {
+    this.rows.putStore(row);
+  }
+  listStores(): StoreRow[] {
+    return this.rows.listStores();
+  }
 
   getState(): ObjectState {
     return this.state;
@@ -105,6 +114,8 @@ export class MemoryServerStore implements ServerStore {
           table: "purchase",
           row: structuredClone(this.purchases.get(entry.id) ?? fail(missing())),
         };
+      case "store":
+        return { table: "store", row: this.rows.getStore(entry.id) ?? fail(missing()) };
     }
   }
 
@@ -158,7 +169,7 @@ export class MemoryServerStore implements ServerStore {
    * go, a new epoch starts, and the sequence carries on from where it was.
    */
   wipe(newEpoch: string): void {
-    this.rows.restore({ adds: [], items: [], pointers: [], keys: [] });
+    this.rows.restore({ adds: [], items: [], pointers: [], stores: [], keys: [] });
     this.purchases = new Map();
     this.changes = new Map();
     this.log = new Map();

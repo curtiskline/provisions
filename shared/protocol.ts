@@ -18,6 +18,12 @@
 // key). A phone on version 1 keys those names differently, so the floor went up with it, and keys
 // already stored on a server are brought up to date with `rekey` (shared/rekey.ts).
 //
+// Version 3 added stores (shared/stores.ts): rows in a "store" table, an optional `storeId` and
+// `storeStamp` on an item, four new operations and two new reasons an operation is not applied. A
+// phone on version 2 could not show or keep store rows, so the floor went up with it; it is told to
+// update and keeps its queue. The gate is per request: operations queued under version 2 and sent
+// inside a version 3 request are applied like any other.
+//
 // How versions meet:
 //  - An older phone that gets a row of a kind, or an outcome of a status, it
 //    does not know changes nothing, keeps its queue and asks for an update
@@ -30,14 +36,15 @@
 //    means is not: both sides would apply it differently, so raise
 //    MIN_SUPPORTED_PROTOCOL.
 
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "./model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "./model.ts";
 import type { Op } from "./ops.ts";
+import type { NotAppliedReason } from "./result.ts";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 /** The oldest protocol the server still serves. */
-export const MIN_SUPPORTED_PROTOCOL = 2;
+export const MIN_SUPPORTED_PROTOCOL = 3;
 
-export type WireTable = "add" | "item" | "pointer" | "purchase";
+export type WireTable = "add" | "item" | "pointer" | "purchase" | "store";
 
 /**
  * One stored row on the wire. A "pointer" row for ID X REPLACES any "item" row
@@ -48,7 +55,8 @@ export type WireRow =
   | { table: "add"; row: AddRow }
   | { table: "item"; row: ItemRow }
   | { table: "pointer"; row: PointerRow }
-  | { table: "purchase"; row: PurchaseRow };
+  | { table: "purchase"; row: PurchaseRow }
+  | { table: "store"; row: StoreRow };
 
 export interface SyncRequest {
   protocol: number;
@@ -69,7 +77,7 @@ export type QuarantineCode = "too-large" | "too-many-ids" | "invalid" | "failed"
 /** What happened to an operation the first time the server saw it. */
 export type StoredOutcome =
   | { status: "applied" }
-  | { status: "not-applied"; reason: "name-taken"; ownerItemId: string }
+  | ({ status: "not-applied" } & NotAppliedReason)
   | { status: "quarantined"; code: QuarantineCode };
 
 /**

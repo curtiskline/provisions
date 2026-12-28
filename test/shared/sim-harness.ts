@@ -15,7 +15,7 @@ import {
 import { type ClockState, issueStamp } from "../../shared/clock.ts";
 import { cleanName, resolveId } from "../../shared/items.ts";
 import { MAX_OPERATIONS_PER_REQUEST } from "../../shared/limits.ts";
-import type { AddRow, ItemRow, PointerRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, StoreRow } from "../../shared/model.ts";
 import { matchKey } from "../../shared/normalize.ts";
 import type { Op, OpBase } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION, type SyncRequest, type SyncResponse } from "../../shared/protocol.ts";
@@ -60,6 +60,7 @@ export interface Rows {
   adds: AddRow[];
   items: ItemRow[];
   pointers: PointerRow[];
+  stores: StoreRow[];
 }
 
 export interface Line {
@@ -145,8 +146,8 @@ export class Phone {
   }
 
   viewRows(): Rows {
-    const { adds, items, pointers } = this.view().input();
-    return { adds, items, pointers };
+    const { adds, items, pointers, stores } = this.view().input();
+    return { adds, items, pointers, stores };
   }
 
   line(name: string): Line | undefined {
@@ -169,7 +170,7 @@ export class Phone {
   // Local actions, each made from what this phone's view shows.
 
   /** Typed text: an existing item by key, else a new item under a proposed ID. */
-  addText(text: string, extra: { note?: string; urgent?: boolean } = {}): Op {
+  addText(text: string, extra: { note?: string; urgent?: boolean; storeId?: string } = {}): Op {
     const name = cleanName(text);
     const owner = this.view().store.getKeyOwner(matchKey(name));
     const base = {
@@ -177,6 +178,7 @@ export class Phone {
       addId: `add-${this.id}-${this.counter + 1}`,
       note: extra.note ?? "",
       urgent: extra.urgent ?? false,
+      ...(extra.storeId === undefined ? {} : { storeId: extra.storeId }),
     };
     return this.queueOp(
       owner === undefined
@@ -237,6 +239,30 @@ export class Phone {
 
   dontSuggest(name: string, value: boolean): Op {
     return this.queueOp({ type: "dont-suggest", itemId: this.itemIdNamed(name), value });
+  }
+
+  /** Move an item to a store (any plain ID: it need not exist). */
+  setStore(name: string, storeId: string): Op {
+    return this.queueOp({ type: "set-store", itemId: this.itemIdNamed(name), storeId });
+  }
+
+  /** Propose a new store under a fresh ID, which is returned with the operation. */
+  addStore(name: string): { op: Op; storeId: string } {
+    const storeId = `store-${this.id}-${this.counter + 1}`;
+    return { op: this.queueOp({ type: "store-add", storeId, name }), storeId };
+  }
+
+  renameStore(storeId: string, name: string): Op {
+    return this.queueOp({ type: "store-rename", storeId, name });
+  }
+
+  removeStore(storeId: string): Op {
+    return this.queueOp({ type: "store-remove", storeId });
+  }
+
+  /** The stores this phone's view shows (the rows it holds with the queue replayed). */
+  stores(): StoreRow[] {
+    return this.viewRows().stores;
   }
 
   // Syncing.
@@ -326,8 +352,8 @@ export class Sim {
 
   /** Server rows, for assertions. */
   serverRows(): Rows {
-    const { adds, items, pointers } = this.server.snapshot();
-    return { adds, items, pointers };
+    const { adds, items, pointers, stores } = this.server.snapshot();
+    return { adds, items, pointers, stores };
   }
 
   serverLine(name: string): Line | undefined {
@@ -344,6 +370,7 @@ function canonical(rows: Rows): string {
     adds: sortedById(rows.adds),
     items: sortedById(rows.items),
     pointers: sortedById(rows.pointers),
+    stores: sortedById(rows.stores),
   });
 }
 

@@ -22,19 +22,21 @@ import {
   MAX_REQUEST_BYTES,
   REQUEST_OVERHEAD_BYTES,
 } from "./limits.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "./model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "./model.ts";
 import type { Op } from "./ops.ts";
 import { type ListableStore, OverlayStore } from "./overlay-store.ts";
 import {
   effectiveOutcome,
   PROTOCOL_VERSION,
   type QuarantineCode,
+  type StoredOutcome,
   type SyncOk,
   type SyncRequest,
   type SyncResponse,
   type WireRow,
 } from "./protocol.ts";
 import { applyOp } from "./reducer.ts";
+import { NOT_APPLIED_REASONS } from "./result.ts";
 
 /** The server rows the phone holds, in memory. */
 export interface ClientRows extends ListableStore {
@@ -44,9 +46,14 @@ export interface ClientRows extends ListableStore {
   clearRows(): void;
 }
 
-/** An operation the server did not apply, kept so the screen can say so. */
+/**
+ * An operation the server did not apply, kept so the screen can say so. A refused rename names the
+ * item that owns the name; a refused store name or limit (which carry a `reason`) name the store.
+ */
 export type Mark = { opId: string; op: Op } & (
   | { outcome: "not-applied"; ownerItemId: string }
+  | { outcome: "not-applied"; reason: "store-name-taken"; ownerStoreId: string }
+  | { outcome: "not-applied"; reason: "store-limit" }
   | { outcome: "quarantined"; code: QuarantineCode }
 );
 
@@ -139,6 +146,9 @@ function storeRow(state: ClientRows, wire: WireRow): void {
     case "purchase":
       state.putPurchase(wire.row);
       break;
+    case "store":
+      state.putStore(wire.row);
+      break;
   }
 }
 
@@ -153,7 +163,9 @@ function stampsOf(wire: WireRow): string[] {
         ...wire.row.checks.map((check) => check.stamp),
       ];
     case "item":
-      return [wire.row.nameStamp, wire.row.dontSuggestStamp];
+      return [wire.row.nameStamp, wire.row.dontSuggestStamp, wire.row.storeStamp ?? ""];
+    case "store":
+      return [wire.row.nameStamp, wire.row.removedStamp ?? ""];
     default:
       return [];
   }
@@ -175,7 +187,7 @@ function absorbAll(clock: ClockState, response: SyncOk): ClockState {
   return next;
 }
 
-const KNOWN_TABLES: ReadonlySet<string> = new Set(["add", "item", "pointer", "purchase"]);
+const KNOWN_TABLES: ReadonlySet<string> = new Set(["add", "item", "pointer", "purchase", "store"]);
 const KNOWN_STATUSES: ReadonlySet<string> = new Set([
   "applied",
   "not-applied",
@@ -191,8 +203,35 @@ const KNOWN_STATUSES: ReadonlySet<string> = new Set([
  */
 function understands(response: SyncOk): boolean {
   for (const wire of response.rows) if (!KNOWN_TABLES.has(wire.table)) return false;
-  for (const outcome of response.outcomes) if (!KNOWN_STATUSES.has(outcome.status)) return false;
+  for (const outcome of response.outcomes) {
+    if (!KNOWN_STATUSES.has(outcome.status)) return false;
+    // A newer server may also give a refusal a reason this version has no word for.
+    const effective = outcome.status === "already-applied" ? outcome.original : outcome;
+    if (
+      effective?.status === "not-applied" &&
+      !(NOT_APPLIED_REASONS as readonly string[]).includes(effective.reason)
+    ) {
+      return false;
+    }
+  }
   return true;
+}
+
+function notAppliedMark(op: Op, outcome: Extract<StoredOutcome, { status: "not-applied" }>): Mark {
+  switch (outcome.reason) {
+    case "name-taken":
+      return { opId: op.id, op, outcome: "not-applied", ownerItemId: outcome.ownerItemId };
+    case "store-name-taken":
+      return {
+        opId: op.id,
+        op,
+        outcome: "not-applied",
+        reason: "store-name-taken",
+        ownerStoreId: outcome.ownerStoreId,
+      };
+    case "store-limit":
+      return { opId: op.id, op, outcome: "not-applied", reason: "store-limit" };
+  }
 }
 
 function mergeOk(state: ClientState, response: SyncOk): MergeResult {
@@ -218,7 +257,7 @@ function mergeOk(state: ClientState, response: SyncOk): MergeResult {
       answered.push(outcome.opId);
       const effective = effectiveOutcome(outcome);
       if (effective.status === "not-applied") {
-        marks.push({ opId: op.id, op, outcome: "not-applied", ownerItemId: effective.ownerItemId });
+        marks.push(notAppliedMark(op, effective));
       } else if (effective.status === "quarantined") {
         marks.push({ opId: op.id, op, outcome: "quarantined", code: effective.code });
       }
@@ -285,6 +324,7 @@ export interface View {
     items: ItemRow[];
     pointers: PointerRow[];
     importedPurchases: PurchaseRow[];
+    stores: StoreRow[];
   };
 }
 
@@ -313,6 +353,7 @@ export function buildView(state: ClientState): View {
       items: store.listItems(),
       pointers: store.listPointers(),
       importedPurchases: state.listPurchases(),
+      stores: store.listStores(),
     }),
   };
 }

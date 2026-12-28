@@ -60,6 +60,48 @@ export const WIDE_POOL = [
 ];
 const NOTES = ["", "2", "ripe"];
 
+// Store names a phone might type. "Costco" and "costco " share a name key; so do the built-in
+// "Target" and "TARGET", and a rename of a built-in can land on a custom name.
+export const STORE_NAMES = [
+  "Costco",
+  "costco ",
+  "Farmers Market",
+  "Hardware Store",
+  "Bakery",
+  "Pharmacy",
+  "TARGET",
+  "Corner Shop",
+];
+const BUILTIN_IDS = ["builtin-grocery", "builtin-drugstore", "builtin-target"];
+/** An ID no store has: items may point at one, and read as the default store. */
+const UNKNOWN_STORE = "store-nowhere";
+
+/** A store ID a phone might name: one it holds, a built-in, or (rarely) one that does not exist. */
+function pickStoreId(r: Rng, held: readonly { id: string }[]): string {
+  if (r.chance(0.05)) return UNKNOWN_STORE;
+  return r.pick([...BUILTIN_IDS, ...held.map((row) => row.id)]);
+}
+
+/** A store operation (or an add that carries a store) from what the phone's own view shows. */
+function randomStoreAction(phone: Phone, r: Rng, pool: string[]): void {
+  const held = phone.stores();
+  const names = phone.names();
+  const roll = r.next();
+  if (roll < 0.3) phone.addStore(r.pick(STORE_NAMES));
+  else if (roll < 0.6 && names.length > 0) phone.setStore(r.pick(names), pickStoreId(r, held));
+  else if (roll < 0.75) {
+    const id = pickStoreId(r, held);
+    if (id !== UNKNOWN_STORE) phone.renameStore(id, r.pick(STORE_NAMES));
+    else phone.addStore(r.pick(STORE_NAMES));
+  } else if (roll < 0.85) {
+    // The default store cannot be removed (that operation is refused outright).
+    const removable = [...BUILTIN_IDS, ...held.map((row) => row.id)].filter(
+      (id) => id !== "builtin-grocery",
+    );
+    phone.removeStore(r.pick(removable));
+  } else phone.addText(r.pick(pool), { storeId: pickStoreId(r, held) });
+}
+
 /** Flights sent but not yet heard, per phone. Delivered later, out of order, maybe twice. */
 export type Held = Map<Phone, Flight[]>;
 
@@ -128,6 +170,8 @@ export function randomAction(phone: Phone, r: Rng, pool: string[], calm = false)
   const cuts = calm
     ? [0.3, 0.42, 0.44, 0.46, 0.5, 0.65, 0.73, 0.83, 1]
     : [0.3, 0.4, 0.5, 0.58, 0.63, 0.75, 0.81, 0.88, 1];
+  // On top of the usual action, not instead of it, so the other operations keep their share.
+  if (r.chance(0.15)) randomStoreAction(phone, r, pool);
   const roll = r.next();
   const choice = cuts.findIndex((cut) => roll < cut);
   if (choice === 0 || names.length === 0) {
@@ -164,13 +208,19 @@ export interface LiveRun {
   replayMismatches: string[];
 }
 
-function canonicalRows(rows: { adds: unknown[]; items: unknown[]; pointers: unknown[] }): string {
+function canonicalRows(rows: {
+  adds: unknown[];
+  items: unknown[];
+  pointers: unknown[];
+  stores: unknown[];
+}): string {
   const byId = (a: unknown, b: unknown) =>
     (a as { id: string }).id < (b as { id: string }).id ? -1 : 1;
   return JSON.stringify({
     adds: [...rows.adds].sort(byId),
     items: [...rows.items].sort(byId),
     pointers: [...rows.pointers].sort(byId),
+    stores: [...rows.stores].sort(byId),
   });
 }
 
@@ -240,6 +290,42 @@ interface Fixed {
   endWall: number;
 }
 
+/** One store operation for a fixed run, naming only stores and items the phone has seen. */
+function fixedStoreOp(
+  base: { id: string; deviceId: string; stamp: string; deviceTime: number; protocol: number },
+  r: Rng,
+  stores: readonly { id: string }[],
+  itemIds: string[],
+  counter: number,
+  ownerOf: (name: string) => string | undefined,
+): Op {
+  const roll = r.next();
+  const storeId = pickStoreId(r, stores);
+  if (roll < 0.3) {
+    return { ...base, type: "store-add", storeId: `store-${counter}`, name: r.pick(STORE_NAMES) };
+  }
+  if (roll < 0.6) return { ...base, type: "set-store", itemId: r.pick(itemIds), storeId };
+  if (roll < 0.75 && storeId !== UNKNOWN_STORE) {
+    return { ...base, type: "store-rename", storeId, name: r.pick(STORE_NAMES) };
+  }
+  if (roll < 0.85 && storeId !== "builtin-grocery" && storeId !== UNKNOWN_STORE) {
+    return { ...base, type: "store-remove", storeId };
+  }
+  // Typed text carrying a store: used only if it creates the item.
+  const name = r.pick(WIDE_POOL);
+  const owner = ownerOf(name);
+  return {
+    ...base,
+    type: "add",
+    addId: `add-${counter}`,
+    itemId: owner ?? `item-${counter}-new`,
+    ...(owner === undefined ? { name } : {}),
+    note: "",
+    urgent: false,
+    storeId,
+  };
+}
+
 /** Decide both phones' operations, each made from what that phone had seen of the other's. */
 export function generateFixed(seed: number, steps: number): Fixed {
   const r = rng(seed);
@@ -285,7 +371,11 @@ export function generateFixed(seed: number, steps: number): Fixed {
     const itemIds = seen.items.map((item) => item.id);
     let next: Op | undefined;
     const roll = r.next();
-    if (roll < 0.3) {
+    if (r.chance(0.15)) {
+      next = fixedStoreOp(base, r, seen.stores, itemIds, counter, (name) =>
+        me.replica.getKeyOwner(matchKey(name)),
+      );
+    } else if (roll < 0.3) {
       const name = r.pick(pool);
       const owner = me.replica.getKeyOwner(matchKey(name));
       next = {

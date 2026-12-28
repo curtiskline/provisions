@@ -199,7 +199,7 @@ describe("POST /api/sync: the body", () => {
     const epoch = await makeReady(theHousehold());
     const queued = op.addTyped("device-a", NOW, "add-kiwis", "item-kiwis", "Kiwis");
     const res = await sync(cookie, syncRequest(epoch, { protocol: 1, operations: [queued] }));
-    expect(await res.json()).toEqual({ kind: "update-required", minProtocol: 2 });
+    expect(await res.json()).toEqual({ kind: "update-required", minProtocol: 3 });
     expect(await counts()).toEqual({ adds: 0, log: 0, sequence: 0 });
   });
 });

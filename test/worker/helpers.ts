@@ -8,6 +8,7 @@ import { afterEach, beforeEach } from "vitest";
 import { PROTOCOL_VERSION, type SyncRequest } from "../../shared/protocol.ts";
 import { CODE_LENGTH } from "../../worker/auth.ts";
 import { HOUSEHOLD_NAME } from "../../worker/household.ts";
+import { SCHEMA_VERSION } from "../../worker/household-schema.ts";
 import app from "../../worker/index.ts";
 
 export const ORIGIN = "https://list.example.com";
@@ -204,13 +205,15 @@ export function resetHousehold() {
         "pointers",
         "adds",
         "purchases",
+        "stores",
         "op_log",
         "changes",
       ]) {
         state.storage.sql.exec(`DELETE FROM ${table}`);
       }
       state.storage.sql.exec(
-        "UPDATE meta SET schema_version = 1, state = 'empty', epoch = '', sequence = 0, wiping = 0",
+        "UPDATE meta SET schema_version = ?, state = 'empty', epoch = '', sequence = 0, wiping = 0",
+        SCHEMA_VERSION,
       );
     });
   });
