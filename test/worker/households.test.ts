@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { describe, expect, test } from "vitest";
 import {
   FIRST_HOUSEHOLD_ID,
+  INVITE_RETENTION_MS,
   INVITE_TTL_MS,
   MAX_INVITES_PER_DEPLOYMENT_PER_DAY,
   MAX_INVITES_PER_HOUSEHOLD_PER_DAY,
@@ -19,7 +20,8 @@ import {
   getHousehold,
   getMembership,
   hasUsableInvite,
-  invite,
+  inviteAsMember,
+  inviteAsOperator,
   isMemberAddress,
   joinWithInvite,
   listHouseholds,
@@ -185,11 +187,16 @@ async function snapshot(): Promise<string> {
   return JSON.stringify(out);
 }
 
-/** True when no row anywhere mentions the user id or the address. */
+/**
+ * The tables with a row that mentions the user id or the address. Void invitations are not looked
+ * at: they are left alone on purpose, so that no household can see that a person was removed.
+ */
 async function traceOf(userId: string, address: string): Promise<string[]> {
   const left: string[] = [];
   const mentions = async (table: string) => {
-    const rows = await all(`SELECT * FROM "${table}"`);
+    const rows = await all(
+      table === "invite" ? `SELECT * FROM "invite" WHERE "void" = 0` : `SELECT * FROM "${table}"`,
+    );
     return rows.filter((row) => {
       const text = JSON.stringify(row);
       return text.includes(userId) || text.includes(address);
@@ -428,8 +435,8 @@ describe("two households inviting the same address", () => {
     await addMemberUser("o1", email("o1"), "h1", "owner");
     await addMemberUser("o2", email("o2"), "h2", "owner");
     await addUser("guest", email("guest"));
-    const first = await invite(db, "h1", email("guest"), "o1", NOW);
-    const second = await invite(db, "h2", email("guest"), "o2", NOW + 1);
+    const first = await inviteAsMember(db, "h1", email("guest"), "o1", NOW);
+    const second = await inviteAsMember(db, "h2", email("guest"), "o2", NOW + 1);
     expect(first).toMatchObject({ outcome: "invited" });
     expect(first.outcome === "invited" && first.serverOnlyEmailToSend).not.toBeNull();
     expect(second.outcome === "invited" && second.serverOnlyEmailToSend).toBeNull();
@@ -447,15 +454,15 @@ describe("two households inviting the same address", () => {
     await addHousehold("h2");
     await addMemberUser("o1", email("o1"), "h1", "owner");
     await addMemberUser("o2", email("o2"), "h2", "owner");
-    const first = await invite(db, "h1", email("guest"), "o1", NOW);
-    const second = await invite(db, "h2", email("guest"), "o2", NOW + 1);
+    const first = await inviteAsMember(db, "h1", email("guest"), "o1", NOW);
+    const second = await inviteAsMember(db, "h2", email("guest"), "o2", NOW + 1);
     if (first.outcome !== "invited" || second.outcome !== "invited") throw new Error("setup");
     expect(await cancelInvite(db, "h1", first.id, NOW + 2)).toBe(true);
     // The void row cannot be used even now.
     await addUser("guest", email("guest"));
     expect(await joinWithInvite(db, "guest", email("guest"), NOW + 3)).toBeNull();
     expect(await hasUsableInvite(db, email("guest"), NOW + 3)).toBe(false);
-    const third = await invite(db, "h2", email("guest"), "o2", NOW + 4);
+    const third = await inviteAsMember(db, "h2", email("guest"), "o2", NOW + 4);
     expect(third.outcome === "invited" && third.serverOnlyEmailToSend).not.toBeNull();
     expect(await joinWithInvite(db, "guest", email("guest"), NOW + 5)).toEqual({
       householdId: "h2",
@@ -475,7 +482,7 @@ describe("invite", () => {
 
   test("a member invites: a pending member-role row with a seven-day expiry and an email to send", async () => {
     await household();
-    const result = await invite(db, "h1", " New.Person@Example.com ", "m0", NOW);
+    const result = await inviteAsMember(db, "h1", " New.Person@Example.com ", "m0", NOW);
     expect(result).toEqual({
       outcome: "invited",
       id: expect.any(String),
@@ -502,7 +509,7 @@ describe("invite", () => {
 
   test("the operator's invitation has no inviter and an email with no inviter address", async () => {
     await household();
-    const result = await invite(db, "h1", email(9), null, NOW);
+    const result = await inviteAsOperator(db, "h1", email(9), NOW);
     expect(result.outcome === "invited" && result.serverOnlyEmailToSend?.inviterAddress).toBeNull();
     expect(await count("invite", "invited_by IS NULL AND role = 'member'")).toBe(1);
   });
@@ -519,21 +526,23 @@ describe("invite", () => {
     ["nothing", ""],
   ])("an address with %s is refused and nothing is written", async (_label, address) => {
     await household();
-    expect(await invite(db, "h1", address, "m0", NOW)).toEqual({ outcome: "invalid-address" });
+    expect(await inviteAsMember(db, "h1", address, "m0", NOW)).toEqual({
+      outcome: "invalid-address",
+    });
     expect(await count("invite")).toBe(0);
   });
 
   test("an address with capitals is normalised and accepted", async () => {
     await household();
-    const result = await invite(db, "h1", "LOUD@EXAMPLE.COM", "m0", NOW);
+    const result = await inviteAsMember(db, "h1", "LOUD@EXAMPLE.COM", "m0", NOW);
     expect(result.outcome).toBe("invited");
     expect(await all("SELECT email FROM invite")).toEqual([{ email: "loud@example.com" }]);
   });
 
   test("the role is always member, even for an operator's invitation", async () => {
     await household();
-    await invite(db, "h1", email(1), "m0", NOW);
-    await invite(db, "h1", email(2), null, NOW);
+    await inviteAsMember(db, "h1", email(1), "m0", NOW);
+    await inviteAsOperator(db, "h1", email(2), NOW);
     expect(await count("invite", "role = 'member'")).toBe(2);
   });
 
@@ -542,21 +551,90 @@ describe("invite", () => {
     await addHousehold("h2");
     await addMemberUser("x", email("x"), "h2");
     const before = await snapshot();
-    expect(await invite(db, "h1", email(1), "x", NOW)).toEqual({ outcome: "not-a-member" });
-    expect(await invite(db, "h1", email(1), "nobody", NOW)).toEqual({ outcome: "not-a-member" });
+    expect(await inviteAsMember(db, "h1", email(1), "x", NOW)).toEqual({ outcome: "not-a-member" });
+    expect(await inviteAsMember(db, "h1", email(1), "nobody", NOW)).toEqual({
+      outcome: "not-a-member",
+    });
     expect(await snapshot()).toBe(before);
   });
 
-  test("an invitation to a household that does not exist writes nothing", async () => {
-    expect(await invite(db, "missing", email(1), null, NOW)).toEqual({ outcome: "no-household" });
+  test("an invitation by the operator to a household that does not exist writes nothing", async () => {
+    expect(await inviteAsOperator(db, "missing", email(1), NOW)).toEqual({
+      outcome: "no-household",
+    });
     expect(await count("invite")).toBe(0);
+  });
+
+  test("a non-member is told not-a-member whether the household exists, is full or is missing", async () => {
+    await household();
+    await addHousehold("h2");
+    await addMemberUser("x", email("x"), "h2");
+    // h1 is at its pending limit; h2 is fine; "missing" does not exist.
+    for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD; i++) {
+      await addInvite({ email: email(`p${i}`), invitedBy: "m0", createdAt: NOW - 2 * DAY });
+    }
+    const before = await snapshot();
+    for (const target of ["h1", "h2", "missing"]) {
+      expect(await inviteAsMember(db, target, email("new"), "stranger", NOW)).toEqual({
+        outcome: "not-a-member",
+      });
+    }
+    expect(await inviteAsMember(db, "missing", email("new"), "x", NOW)).toEqual({
+      outcome: "not-a-member",
+    });
+    expect(await snapshot()).toBe(before);
+  });
+
+  test("inviteAsMember throws a TypeError without a real inviter id; there is no way to get the operator by accident", async () => {
+    await household();
+    for (const bad of [null, undefined, "", 5]) {
+      await expect(
+        inviteAsMember(db, "h1", email(1), bad as unknown as string, NOW),
+      ).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(await count("invite")).toBe(0);
+  });
+
+  test("an address that is not a string is invalid, not an exception", async () => {
+    await household();
+    for (const bad of [undefined, null, 5, {}, ["a@example.com"]]) {
+      expect(await inviteAsMember(db, "h1", bad, "m0", NOW)).toEqual({
+        outcome: "invalid-address",
+      });
+      expect(await inviteAsOperator(db, "h1", bad, NOW)).toEqual({ outcome: "invalid-address" });
+    }
+    expect(await count("invite")).toBe(0);
+  });
+
+  test("two invitations for one address with out-of-order times around an expiry never throw", async () => {
+    await household();
+    const first = NOW;
+    const afterExpiry = NOW + INVITE_TTL_MS + 1;
+    for (const invite of [
+      (at: number) => inviteAsMember(db, "h1", email(1), "m0", at),
+      (at: number) => inviteAsOperator(db, "h1", email(1), at),
+    ]) {
+      await db.prepare('DELETE FROM "invite"').run();
+      expect((await invite(first)).outcome).toBe("invited");
+      // After the first expired: it is cancelled and replaced by a usable row.
+      const later = await invite(afterExpiry);
+      expect(later).toMatchObject({ outcome: "invited" });
+      expect(later.outcome === "invited" && later.serverOnlyEmailToSend).not.toBeNull();
+      // A call whose clock is back before the expiry sees that usable row: void, no exception.
+      const earlier = await invite(first + 5);
+      expect(earlier).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
+      // And back at exactly the expiry instant of the first row.
+      const atExpiry = await invite(first + INVITE_TTL_MS);
+      expect(atExpiry).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
+      expect(await count("invite", "void = 0 AND cancelled_at IS NULL")).toBe(1);
+    }
   });
 
   test("an address that is already a member gets a void row and no email, and the row counts and is listed", async () => {
     await household();
     await addHousehold("h2");
     await addMemberUser("other", email("other"), "h2");
-    const result = await invite(db, "h1", email("other"), "m0", NOW);
+    const result = await inviteAsMember(db, "h1", email("other"), "m0", NOW);
     expect(result).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
     expect(await count("invite", "void = 1")).toBe(1);
     expect(await listPendingInvites(db, "h1", NOW)).toHaveLength(1);
@@ -564,8 +642,8 @@ describe("invite", () => {
 
   test("an address with a usable invitation in this household or another gets a void row", async () => {
     await household();
-    await invite(db, "h1", email(1), "m0", NOW);
-    const again = await invite(db, "h1", email(1), "m0", NOW + 1);
+    await inviteAsMember(db, "h1", email(1), "m0", NOW);
+    const again = await inviteAsMember(db, "h1", email(1), "m0", NOW + 1);
     expect(again).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
     expect(await count("invite", "void = 0")).toBe(1);
     expect(await count("invite", "void = 1")).toBe(1);
@@ -574,7 +652,7 @@ describe("invite", () => {
   test("an expired invitation for the address is cancelled and replaced by a usable one", async () => {
     await household();
     const old = await addInvite({ email: email(1), invitedBy: "m0", expiresAt: NOW - 1 });
-    const result = await invite(db, "h1", email(1), "m0", NOW);
+    const result = await inviteAsMember(db, "h1", email(1), "m0", NOW);
     expect(result).toMatchObject({ outcome: "invited" });
     expect(result.outcome === "invited" && result.serverOnlyEmailToSend).not.toBeNull();
     expect(
@@ -591,7 +669,9 @@ describe("invite", () => {
   test("a refused invitation does not cancel the expired one either", async () => {
     await household();
     const old = await addInvite({ email: email(1), invitedBy: "m0", expiresAt: NOW - 1 });
-    expect(await invite(db, "h1", email(1), "nobody", NOW)).toEqual({ outcome: "not-a-member" });
+    expect(await inviteAsMember(db, "h1", email(1), "nobody", NOW)).toEqual({
+      outcome: "not-a-member",
+    });
     expect(
       (
         await all<{ cancelled_at: number | null }>(
@@ -602,7 +682,7 @@ describe("invite", () => {
     ).toBeNull();
   });
 
-  test("pending limit: the 10th is accepted and the 11th refused; void rows count; expired, used and cancelled do not", async () => {
+  test("pending limit: void rows count and hold a seat; expired, used and cancelled rows do not", async () => {
     await household();
     // Dead rows (old enough not to count toward the day) never count as pending.
     await addInvite({
@@ -623,9 +703,8 @@ describe("invite", () => {
       createdAt: NOW - 3 * DAY,
       cancelledAt: NOW - 2 * DAY,
     });
-    // Eight usable from yesterday, so the daily count (24h) stays low. Use a second household member
-    // to keep the members-plus-pending cap out of the way: pending is what is tested here.
-    for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD - 2; i++) {
+    // Seven usable from two days ago, so the daily count (24h) stays low.
+    for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD - 3; i++) {
       await addInvite({
         email: email(`p${i}`),
         invitedBy: "m0",
@@ -640,21 +719,18 @@ describe("invite", () => {
       expiresAt: NOW + DAY,
       void: true,
     });
-    // 9 pending (8 usable + 1 void) plus 1 member = 10: the members-plus-pending cap would refuse
-    // first, so remove the member cap's effect by testing it separately below. Here make the member
-    // count small by checking the pending boundary with the member cap already satisfied.
+    // 8 pending (7 usable + 1 void) plus 1 member = 9 places used: one more fits, then it is full.
+    expect((await listPendingInvites(db, "h1", NOW)).length).toBe(8);
+    const ninth = await inviteAsMember(db, "h1", email("ninth"), "m0", NOW);
+    expect(ninth.outcome).toBe("invited");
     expect((await listPendingInvites(db, "h1", NOW)).length).toBe(9);
-    const tenth = await invite(db, "h1", email("tenth"), "m0", NOW);
-    // 1 member + 9 usable pending... void is not usable, so 1 + 8 = 9 < 10: accepted.
-    expect(tenth.outcome).toBe("invited");
-    expect((await listPendingInvites(db, "h1", NOW)).length).toBe(10);
-    expect(await invite(db, "h1", email("eleventh"), "m0", NOW)).toEqual({ outcome: "limit" });
-    expect(await count("invite", "email = ?1", email("eleventh"))).toBe(0);
+    expect(await inviteAsMember(db, "h1", email("tenth"), "m0", NOW)).toEqual({ outcome: "limit" });
+    expect(await count("invite", "email = ?1", email("tenth"))).toBe(0);
   });
 
-  test("pending limit on its own: void rows hold no seat and still count, so ten of them refuse an eleventh", async () => {
+  test("pending limit: ten pending rows seeded directly (as an operator could) refuse a member's invitation", async () => {
     await household();
-    for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD - 1; i++) {
+    for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD; i++) {
       await addInvite({
         email: email(`v${i}`),
         invitedBy: "m0",
@@ -663,8 +739,9 @@ describe("invite", () => {
         void: true,
       });
     }
-    expect((await invite(db, "h1", email("tenth"), "m0", NOW)).outcome).toBe("invited");
-    expect(await invite(db, "h1", email("eleventh"), "m0", NOW)).toEqual({ outcome: "limit" });
+    expect(await inviteAsMember(db, "h1", email("eleventh"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
   });
 
   test("household daily limit: the 10th in 24 hours is accepted, the 11th refused, and cancelled rows still count", async () => {
@@ -678,20 +755,26 @@ describe("invite", () => {
         cancelledAt: NOW - 500,
       });
     }
-    expect((await invite(db, "h1", email("tenth"), "m0", NOW)).outcome).toBe("invited");
-    expect(await invite(db, "h1", email("eleventh"), "m0", NOW)).toEqual({ outcome: "limit" });
+    expect((await inviteAsMember(db, "h1", email("tenth"), "m0", NOW)).outcome).toBe("invited");
+    expect(await inviteAsMember(db, "h1", email("eleventh"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
     // Once the oldest has aged past 24 hours there is room again.
-    expect((await invite(db, "h1", email("later"), "m0", NOW + DAY - 999)).outcome).toBe("invited");
+    expect((await inviteAsMember(db, "h1", email("later"), "m0", NOW + DAY - 999)).outcome).toBe(
+      "invited",
+    );
   });
 
   test("invite then cancel eleven times in a day is refused the eleventh time", async () => {
     await household();
     for (let i = 0; i < MAX_INVITES_PER_HOUSEHOLD_PER_DAY; i++) {
-      const result = await invite(db, "h1", email(`x${i}`), "m0", NOW + i);
+      const result = await inviteAsMember(db, "h1", email(`x${i}`), "m0", NOW + i);
       if (result.outcome !== "invited") throw new Error(`invitation ${i} refused`);
       expect(await cancelInvite(db, "h1", result.id, NOW + i)).toBe(true);
     }
-    expect(await invite(db, "h1", email("x-last"), "m0", NOW + 20)).toEqual({ outcome: "limit" });
+    expect(await inviteAsMember(db, "h1", email("x-last"), "m0", NOW + 20)).toEqual({
+      outcome: "limit",
+    });
   });
 
   test("deployment daily limit: the 100th is accepted, the 101st refused, for members and the operator alike", async () => {
@@ -706,9 +789,9 @@ describe("invite", () => {
         cancelledAt: NOW - 500,
       });
     }
-    expect((await invite(db, "h1", email("hundredth"), "m0", NOW)).outcome).toBe("invited");
-    expect(await invite(db, "h1", email("over"), "m0", NOW)).toEqual({ outcome: "limit" });
-    expect(await invite(db, "h1", email("over"), null, NOW)).toEqual({ outcome: "limit" });
+    expect((await inviteAsMember(db, "h1", email("hundredth"), "m0", NOW)).outcome).toBe("invited");
+    expect(await inviteAsMember(db, "h1", email("over"), "m0", NOW)).toEqual({ outcome: "limit" });
+    expect(await inviteAsOperator(db, "h1", email("over"), NOW)).toEqual({ outcome: "limit" });
     expect(await count("invite", "email = ?1", email("over"))).toBe(0);
   });
 
@@ -717,18 +800,47 @@ describe("invite", () => {
     for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD + 3; i++) {
       await addInvite({ email: email(`q${i}`), invitedBy: "m0", createdAt: NOW - 100 });
     }
-    expect(await invite(db, "h1", email("member-try"), "m0", NOW)).toEqual({ outcome: "limit" });
-    expect((await invite(db, "h1", email("operator-try"), null, NOW)).outcome).toBe("invited");
+    expect(await inviteAsMember(db, "h1", email("member-try"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
+    expect((await inviteAsOperator(db, "h1", email("operator-try"), NOW)).outcome).toBe("invited");
   });
 
-  test("members plus usable pending invitations stop at the member cap", async () => {
+  test("members plus pending invitations stop at the member cap", async () => {
     await household(MAX_MEMBERS_PER_HOUSEHOLD - 1);
-    expect((await invite(db, "h1", email("last-seat"), "m0", NOW)).outcome).toBe("invited");
-    expect(await invite(db, "h1", email("no-seat"), "m0", NOW)).toEqual({ outcome: "limit" });
-    // A void row does not hold a seat.
-    await db.prepare('UPDATE "invite" SET "void" = 1').run();
-    expect((await invite(db, "h1", email("seat-again"), "m0", NOW)).outcome).toBe("invited");
+    expect((await inviteAsMember(db, "h1", email("last-seat"), "m0", NOW)).outcome).toBe("invited");
+    expect(await inviteAsMember(db, "h1", email("no-seat"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
   });
+
+  test.each([
+    ["a known address (a void row)", true],
+    ["an unknown address (a usable row)", false],
+  ])(
+    "with nine members, %s uses up the last place exactly like the other",
+    async (_label, known) => {
+      await household(MAX_MEMBERS_PER_HOUSEHOLD - 1);
+      await addHousehold("h2");
+      await addMemberUser("elsewhere", email("elsewhere"), "h2");
+      const target = known ? email("elsewhere") : email("newcomer");
+      const first = await inviteAsMember(db, "h1", target, "m0", NOW);
+      expect(first).toEqual({
+        outcome: "invited",
+        id: expect.any(String),
+        serverOnlyEmailToSend: known ? null : expect.anything(),
+      });
+      expect(await count("invite", "household_id = 'h1' AND void = ?1", known ? 1 : 0)).toBe(1);
+      // The same follow-up refusal either way, for a known and for an unknown address.
+      expect(await inviteAsMember(db, "h1", email("next-known"), "m0", NOW)).toEqual({
+        outcome: "limit",
+      });
+      expect(await inviteAsMember(db, "h1", email("elsewhere"), "m0", NOW)).toEqual({
+        outcome: "limit",
+      });
+      expect(await count("invite", "household_id = 'h1'")).toBe(1);
+    },
+  );
 
   test("the limits decide before the address is looked at: a refusal looks the same for a known and an unknown address", async () => {
     await household();
@@ -742,8 +854,8 @@ describe("invite", () => {
         expiresAt: NOW + DAY,
       });
     }
-    const known = await invite(db, "h1", email("known"), "m0", NOW);
-    const unknown = await invite(db, "h1", email("unknown"), "m0", NOW);
+    const known = await inviteAsMember(db, "h1", email("known"), "m0", NOW);
+    const unknown = await inviteAsMember(db, "h1", email("unknown"), "m0", NOW);
     expect(known).toEqual({ outcome: "limit" });
     expect(unknown).toEqual(known);
   });
@@ -751,7 +863,7 @@ describe("invite", () => {
   test("concurrent invitations by one household cannot overrun the limits", async () => {
     await household(1);
     const results = await Promise.all(
-      Array.from({ length: 20 }, (_, i) => invite(db, "h1", email(`c${i}`), "m0", NOW)),
+      Array.from({ length: 20 }, (_, i) => inviteAsMember(db, "h1", email(`c${i}`), "m0", NOW)),
     );
     // One member plus nine usable invitations fills the ten seats; the rest are refused.
     expect(results.filter((r) => r.outcome === "invited")).toHaveLength(
@@ -761,19 +873,21 @@ describe("invite", () => {
     expect(await count("invite")).toBe(MAX_MEMBERS_PER_HOUSEHOLD - 1);
   });
 
-  test("twenty concurrent invitations of addresses that are already members leave exactly ten rows", async () => {
-    // Void rows hold no seat, so here the pending and daily limits are what stop the twentieth.
+  test("twenty concurrent invitations of addresses that are already members stop at the seats", async () => {
+    // Void rows hold a seat like any other, so one member plus nine void rows fills the household.
     await household(1);
     await addHousehold("h2");
     for (let i = 0; i < 20; i++) await addMemberUser(`k${i}`, email(`k${i}`), "h2");
     const results = await Promise.all(
-      Array.from({ length: 20 }, (_, i) => invite(db, "h1", email(`k${i}`), "m0", NOW)),
+      Array.from({ length: 20 }, (_, i) => inviteAsMember(db, "h1", email(`k${i}`), "m0", NOW)),
     );
     expect(results.filter((r) => r.outcome === "invited")).toHaveLength(
-      MAX_INVITES_PER_HOUSEHOLD_PER_DAY,
+      MAX_MEMBERS_PER_HOUSEHOLD - 1,
     );
-    expect(await count("invite", "household_id = 'h1'")).toBe(10);
-    expect(await count("invite", "household_id = 'h1' AND void = 1")).toBe(10);
+    expect(await count("invite", "household_id = 'h1'")).toBe(MAX_MEMBERS_PER_HOUSEHOLD - 1);
+    expect(await count("invite", "household_id = 'h1' AND void = 1")).toBe(
+      MAX_MEMBERS_PER_HOUSEHOLD - 1,
+    );
   });
 
   test("concurrent invitations of one address by two households leave one usable and one void row", async () => {
@@ -781,12 +895,87 @@ describe("invite", () => {
     await addHousehold("h2");
     await addMemberUser("o2", email("o2"), "h2", "owner");
     const [a, b] = await Promise.all([
-      invite(db, "h1", email("shared"), "m0", NOW),
-      invite(db, "h2", email("shared"), "o2", NOW),
+      inviteAsMember(db, "h1", email("shared"), "m0", NOW),
+      inviteAsMember(db, "h2", email("shared"), "o2", NOW),
     ]);
     expect([a.outcome, b.outcome]).toEqual(["invited", "invited"]);
     expect(await count("invite", "void = 0 AND email = ?1", email("shared"))).toBe(1);
     expect(await count("invite", "void = 1 AND email = ?1", email("shared"))).toBe(1);
+  });
+});
+
+describe("pruning old invitation rows", () => {
+  const old = NOW - INVITE_RETENTION_MS - 1;
+
+  async function seedOld() {
+    await addHousehold("h1");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    await addInvite({ id: "used", email: email("a"), createdAt: old, usedAt: old });
+    await addInvite({ id: "cancelled", email: email("b"), createdAt: old, cancelledAt: old });
+    await addInvite({ id: "expired", email: email("c"), createdAt: old, expiresAt: old + 1000 });
+    await addInvite({ id: "never", email: email("d"), createdAt: old, expiresAt: null });
+    await addInvite({
+      id: "young-used",
+      email: email("e"),
+      createdAt: NOW - DAY,
+      usedAt: NOW - DAY,
+    });
+    await addInvite({
+      id: "exactly",
+      email: email("f"),
+      createdAt: NOW - INVITE_RETENTION_MS,
+      usedAt: old,
+    });
+  }
+  const ids = async () =>
+    (await all<{ id: string }>("SELECT id FROM invite ORDER BY id")).map((r) => r.id);
+
+  test("an invitation by a member deletes finished rows over thirty days old and keeps the rest", async () => {
+    await seedOld();
+    expect((await inviteAsMember(db, "h1", email("new"), "m0", NOW)).outcome).toBe("invited");
+    expect(await ids()).toEqual(expect.arrayContaining(["never", "young-used", "exactly"]));
+    expect(await ids()).not.toEqual(expect.arrayContaining(["used"]));
+    expect((await ids()).filter((id) => ["used", "cancelled", "expired"].includes(id))).toEqual([]);
+    expect(await ids()).toHaveLength(4);
+  });
+
+  test("an invitation by the operator prunes too", async () => {
+    await seedOld();
+    expect((await inviteAsOperator(db, "h1", email("new"), NOW)).outcome).toBe("invited");
+    expect((await ids()).filter((id) => ["used", "cancelled", "expired"].includes(id))).toEqual([]);
+  });
+
+  test("it does not depend on the gate: a refused invitation prunes as well", async () => {
+    await seedOld();
+    expect(await inviteAsMember(db, "h1", email("new"), "stranger", NOW)).toEqual({
+      outcome: "not-a-member",
+    });
+    expect((await ids()).filter((id) => ["used", "cancelled", "expired"].includes(id))).toEqual([]);
+  });
+
+  test("it never changes what a limit counts: a household one short of its daily limit still gets exactly the same answers", async () => {
+    await addHousehold("h1");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    // Nine rows inside the last 24 hours (they count), plus old ones that are pruned in the batch.
+    for (let i = 0; i < MAX_INVITES_PER_HOUSEHOLD_PER_DAY - 1; i++) {
+      await addInvite({
+        email: email(`r${i}`),
+        invitedBy: "m0",
+        createdAt: NOW - 1000,
+        cancelledAt: NOW - 500,
+      });
+    }
+    for (let i = 0; i < 20; i++) {
+      await addInvite({ email: email(`o${i}`), invitedBy: "m0", createdAt: old, cancelledAt: old });
+    }
+    expect((await inviteAsMember(db, "h1", email("tenth"), "m0", NOW)).outcome).toBe("invited");
+    expect(await inviteAsMember(db, "h1", email("eleventh"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
+    expect(await count("invite", "created_at > ?1", NOW - DAY)).toBe(
+      MAX_INVITES_PER_HOUSEHOLD_PER_DAY,
+    );
+    expect(await count("invite", "created_at = ?1", old)).toBe(0);
   });
 });
 
@@ -840,6 +1029,13 @@ describe("deleteOrphanAccount", () => {
     expect(await count("session", "\"userId\" = 'bystander'")).toBe(1);
   });
 
+  test("it deliberately keeps the address's code_request rows, so the sign-in code rate limit is not reset", async () => {
+    await addFullUser("orphan", email("orphan"));
+    expect(await count("code_request", "email = ?1", email("orphan"))).toBe(2);
+    expect(await deleteOrphanAccount(db, "orphan")).toBe(true);
+    expect(await count("code_request", "email = ?1", email("orphan"))).toBe(2);
+  });
+
   test("given a member's user id it deletes nothing", async () => {
     await addHousehold("h1");
     await addMemberUser("m", email("m"), "h1");
@@ -871,11 +1067,11 @@ describe("removeMember", () => {
     await addInvite({ id: "to-void", email: email("m1"), household: "h2", void: true });
   }
 
-  test("afterwards nothing refers to the user or the address, and their pending invitations are cancelled", async () => {
+  test("afterwards nothing refers to the user or the address except void invitations, and their pending invitations are cancelled", async () => {
     await twoHouseholds();
     const others = JSON.stringify(
       await all(
-        `SELECT * FROM "invite" WHERE id NOT IN ('sent-pending','sent-used','to-member','to-void') ORDER BY id`,
+        `SELECT * FROM "invite" WHERE id NOT IN ('sent-pending','sent-used','to-member') ORDER BY id`,
       ),
     );
     expect(await removeMember(db, "h1", "m1", { now: NOW + 50 })).toBe("removed");
@@ -889,13 +1085,280 @@ describe("removeMember", () => {
       { id: "sent-used", cancelled_at: null, used_at: NOW },
     ]);
     expect(await hasUsableInvite(db, email("a"), NOW + 60)).toBe(false);
+    // The invitation they used is kept (it counts toward the limits) but names no one; the void
+    // invitation another household made for their address is exactly as it was.
+    expect(await all("SELECT id, email, used_at, void FROM invite WHERE id = 'to-member'")).toEqual(
+      [{ id: "to-member", email: "removed", used_at: NOW, void: 0 }],
+    );
     expect(
       JSON.stringify(
         await all(
-          `SELECT * FROM "invite" WHERE id NOT IN ('sent-pending','sent-used','to-member','to-void') ORDER BY id`,
+          `SELECT * FROM "invite" WHERE id NOT IN ('sent-pending','sent-used','to-member') ORDER BY id`,
         ),
       ),
     ).toBe(others);
+    expect(await all("SELECT email, household_id, void FROM invite WHERE id = 'to-void'")).toEqual([
+      { email: email("m1"), household_id: "h2", void: 1 },
+    ]);
+  });
+
+  test("household 2 sees the same pending list and counts before and after a person is removed from household 1", async () => {
+    await addHousehold("h1");
+    await addHousehold("h2");
+    await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+    await addMemberUser("o2", email("o2"), "h2", "owner", NOW);
+    await addUser("guest", email("guest"));
+    const sent = await inviteAsMember(db, "h1", email("guest"), "o1", NOW + 1);
+    if (sent.outcome !== "invited") throw new Error("setup");
+    expect(await joinWithInvite(db, "guest", email("guest"), NOW + 2)).not.toBeNull();
+    // Household 2 invites the same address: it is a member now, so the row is void and listed.
+    expect(await inviteAsMember(db, "h2", email("guest"), "o2", NOW + 3)).toMatchObject({
+      outcome: "invited",
+      serverOnlyEmailToSend: null,
+    });
+    const view = async () =>
+      JSON.stringify({
+        pending: await listPendingInvites(db, "h2", NOW + 10),
+        rows: await all(
+          `SELECT id, email, void, created_at, used_at, cancelled_at FROM invite WHERE household_id = 'h2' ORDER BY id`,
+        ),
+        daily: await count("invite", "household_id = 'h2' AND created_at > ?1", NOW - DAY),
+        deployment: await count("invite", "created_at > ?1", NOW - DAY),
+      });
+    const before = await view();
+    expect(JSON.parse(before).pending).toHaveLength(1);
+    expect(await removeMember(db, "h1", "guest", { now: NOW + 5 })).toBe("removed");
+    expect(await view()).toBe(before);
+  });
+
+  test("invite, join and remove twelve times in a day is refused by the household daily limit from the 11th invitation", async () => {
+    await addHousehold("h1");
+    await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+    const outcomes: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const at = NOW + i * 10;
+      await addUser(`g${i}`, email(`g${i}`));
+      const sent = await inviteAsMember(db, "h1", email(`g${i}`), "o1", at);
+      outcomes.push(sent.outcome);
+      if (sent.outcome !== "invited") continue;
+      expect(await joinWithInvite(db, `g${i}`, email(`g${i}`), at + 1)).not.toBeNull();
+      expect(await removeMember(db, "h1", `g${i}`, { now: at + 2 })).toBe("removed");
+    }
+    expect(outcomes).toEqual([
+      ...Array(MAX_INVITES_PER_HOUSEHOLD_PER_DAY).fill("invited"),
+      "limit",
+      "limit",
+    ]);
+    expect(await count("invite", "household_id = 'h1'")).toBe(MAX_INVITES_PER_HOUSEHOLD_PER_DAY);
+  });
+
+  test("removing two people with used, cancelled and expired invitations never hits the one-usable-invitation index", async () => {
+    await addHousehold("h1");
+    await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+    for (const who of ["p1", "p2"]) {
+      await addMemberUser(who, email(who), "h1", "member", NOW + 1);
+      await addInvite({ email: email(who), usedAt: NOW });
+      await addInvite({ email: email(who), cancelledAt: NOW });
+      await addInvite({ email: email(who), expiresAt: NOW - 5 });
+    }
+    expect(await removeMember(db, "h1", "p1", { now: NOW + 9 })).toBe("removed");
+    expect(await removeMember(db, "h1", "p2", { now: NOW + 9 })).toBe("removed");
+    expect(await count("invite", "email = 'removed'")).toBe(6);
+    expect(await count("invite", "email IN (?1, ?2)", email("p1"), email("p2"))).toBe(0);
+    expect(
+      await count("invite", "email = 'removed' AND used_at IS NULL AND cancelled_at IS NULL"),
+    ).toBe(0);
+  });
+
+  test("an address with a usable invitation left over has it cancelled and renamed, not deleted", async () => {
+    await addHousehold("h1");
+    await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+    await addMemberUser("p1", email("p1"), "h1", "member", NOW + 1);
+    await addInvite({ id: "stray", email: email("p1"), household: "h2" });
+    expect(await removeMember(db, "h1", "p1", { now: NOW + 9 })).toBe("removed");
+    expect(await all("SELECT email, cancelled_at FROM invite WHERE id = 'stray'")).toEqual([
+      { email: "removed", cancelled_at: NOW + 9 },
+    ]);
+  });
+
+  test("a user id with an underscore does not make the removal reach another user's change-email code", async () => {
+    await addHousehold("h1");
+    await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+    await addMemberUser("ab_cd", email("one"), "h1", "member", NOW + 1);
+    await addMemberUser("abXcd", email("two"), "h1", "member", NOW + 2);
+    await addMemberUser("a%", email("pct"), "h1", "member", NOW + 3);
+    await addMemberUser("abc", email("three"), "h1", "member", NOW + 4);
+    const stamp = new Date(NOW).toISOString();
+    for (const [id, user] of [
+      ["c1", "ab_cd"],
+      ["c2", "abXcd"],
+      ["c3", "abc"],
+    ]) {
+      await db
+        .prepare(
+          `INSERT INTO "verification" ("id","identifier","value","expiresAt","createdAt","updatedAt")
+           VALUES (?1, ?2, 'v', ?3, ?3, ?3)`,
+        )
+        .bind(id, `change-email-otp-${user}:new@example.com`, stamp)
+        .run();
+    }
+    expect(await removeMember(db, "h1", "ab_cd", { now: NOW + 9 })).toBe("removed");
+    expect(
+      (await all<{ id: string }>(`SELECT id FROM verification WHERE id LIKE 'c%' ORDER BY id`)).map(
+        (r) => r.id,
+      ),
+    ).toEqual(["c2", "c3"]);
+    // And a `%` in the id is not a wildcard either.
+    expect(await removeMember(db, "h1", "a%", { now: NOW + 9 })).toBe("removed");
+    expect(
+      (await all<{ id: string }>(`SELECT id FROM verification WHERE id LIKE 'c%' ORDER BY id`)).map(
+        (r) => r.id,
+      ),
+    ).toEqual(["c2", "c3"]);
+  });
+
+  describe("the acting member is re-checked inside the write", () => {
+    async function household() {
+      await addHousehold("h1", "One");
+      await addHousehold("h2", "Two");
+      await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+      await addMemberUser("m1", email("m1"), "h1", "member", NOW + 1);
+      await addMemberUser("z9", email("z9"), "h1", "member", NOW + 2);
+      await addMemberUser("o2", email("o2"), "h2", "owner", NOW);
+    }
+
+    test("an actor from another household changes nothing and gets not-found", async () => {
+      await household();
+      const before = await snapshot();
+      expect(await removeMember(db, "h1", "m1", { actor: { userId: "o2" } })).toBe("not-found");
+      expect(await removeMember(db, "h1", "m1", { actor: { userId: "nobody" } })).toBe("not-found");
+      expect(await snapshot()).toBe(before);
+      expect(await removeMember(db, "h1", "m1", { actor: { userId: "o1" } })).toBe("removed");
+    });
+
+    test("an actor removed a moment earlier cannot act, even when both run at once", async () => {
+      await household();
+      // o1 removes m1 while m1 (as the actor) tries to remove z9: either order is consistent, and
+      // m1 can only have removed z9 if that happened before m1 was removed.
+      const [a, b] = await Promise.all([
+        removeMember(db, "h1", "m1", { actor: { userId: "o1" } }),
+        removeMember(db, "h1", "z9", { actor: { userId: "m1" } }),
+      ]);
+      expect(a).toBe("removed");
+      expect(["removed", "not-found"]).toContain(b);
+      expect(await count("member", "user_id = 'm1'")).toBe(0);
+      // Sequentially, the former member is certainly refused.
+      expect(await removeMember(db, "h1", "o1", { actor: { userId: "m1" } })).toBe("not-found");
+      expect(await count("member", "user_id = 'o1'")).toBe(1);
+    });
+
+    test("ownerOnly refuses a plain member and allows an owner", async () => {
+      await household();
+      const before = await snapshot();
+      expect(await removeMember(db, "h1", "z9", { actor: { userId: "m1", ownerOnly: true } })).toBe(
+        "not-found",
+      );
+      expect(await snapshot()).toBe(before);
+      expect(await removeMember(db, "h1", "z9", { actor: { userId: "o1", ownerOnly: true } })).toBe(
+        "removed",
+      );
+    });
+
+    test("a member can remove themself when the actor is not required to be an owner", async () => {
+      await household();
+      expect(await removeMember(db, "h1", "m1", { actor: { userId: "m1" } })).toBe("removed");
+      expect(await traceOf("m1", email("m1"))).toEqual([]);
+      expect(await getMembership(db, "m1")).toBeNull();
+    });
+
+    test("a non-member actor learns nothing about an owner target (not-found, not is-owner)", async () => {
+      await household();
+      expect(
+        await removeMember(db, "h1", "o1", { refuseOwner: true, actor: { userId: "o2" } }),
+      ).toBe("not-found");
+      expect(
+        await removeMember(db, "h1", "o1", { refuseOwner: true, actor: { userId: "m1" } }),
+      ).toBe("is-owner");
+    });
+
+    test("cancelInvite and renameHousehold need the actor to belong, and to own when asked", async () => {
+      await household();
+      const pending = await addInvite({ email: email("x"), household: "h1" });
+      const before = await snapshot();
+      expect(await cancelInvite(db, "h1", pending, NOW + 1, { userId: "o2" })).toBe(false);
+      expect(
+        await cancelInvite(db, "h1", pending, NOW + 1, { userId: "m1", ownerOnly: true }),
+      ).toBe(false);
+      expect(await renameHousehold(db, "h1", "New", { userId: "o2" })).toBe("not-found");
+      expect(await renameHousehold(db, "h1", "New", { userId: "m1", ownerOnly: true })).toBe(
+        "not-found",
+      );
+      expect(await snapshot()).toBe(before);
+      expect(await cancelInvite(db, "h1", pending, NOW + 1, { userId: "m1" })).toBe(true);
+      expect(await renameHousehold(db, "h1", "New", { userId: "o1", ownerOnly: true })).toBe(
+        "renamed",
+      );
+      expect((await getHousehold(db, "h1"))?.name).toBe("New");
+      // A member who was removed is refused afterwards.
+      await removeMember(db, "h1", "m1");
+      expect(await renameHousehold(db, "h1", "Again", { userId: "m1" })).toBe("not-found");
+    });
+  });
+
+  describe("a household is not left without an owner", () => {
+    test("the operator removes the only owner of three: the earliest joiner becomes owner", async () => {
+      await addHousehold("h1");
+      await addMemberUser("o", email("o"), "h1", "owner", NOW);
+      await addMemberUser("late", email("late"), "h1", "member", NOW + 30);
+      await addMemberUser("b", email("b"), "h1", "member", NOW + 10);
+      await addMemberUser("a", email("a"), "h1", "member", NOW + 10);
+      expect(await removeMember(db, "h1", "o")).toBe("removed");
+      expect(await all("SELECT user_id, role FROM member ORDER BY user_id")).toEqual([
+        { user_id: "a", role: "owner" },
+        { user_id: "b", role: "member" },
+        { user_id: "late", role: "member" },
+      ]);
+    });
+
+    test("removing the last member promotes nobody", async () => {
+      await addHousehold("h1");
+      await addMemberUser("o", email("o"), "h1", "owner", NOW);
+      expect(await removeMember(db, "h1", "o")).toBe("removed");
+      expect(await count("member")).toBe(0);
+    });
+
+    test("removing one of two owners promotes nobody", async () => {
+      await addHousehold("h1");
+      await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+      await addMemberUser("o2", email("o2"), "h1", "owner", NOW + 1);
+      await addMemberUser("m", email("m"), "h1", "member", NOW + 2);
+      expect(await removeMember(db, "h1", "o1")).toBe("removed");
+      expect(await all("SELECT user_id, role FROM member ORDER BY user_id")).toEqual([
+        { user_id: "m", role: "member" },
+        { user_id: "o2", role: "owner" },
+      ]);
+    });
+
+    test("removing a plain member never changes anyone's role, and other households are not touched", async () => {
+      await addHousehold("h1");
+      await addHousehold("h2");
+      await addMemberUser("o1", email("o1"), "h1", "owner", NOW);
+      await addMemberUser("m1", email("m1"), "h1", "member", NOW + 1);
+      await addMemberUser("x", email("x"), "h2", "member", NOW);
+      expect(await removeMember(db, "h1", "m1")).toBe("removed");
+      expect(await all("SELECT user_id, role FROM member ORDER BY user_id")).toEqual([
+        { user_id: "o1", role: "owner" },
+        { user_id: "x", role: "member" },
+      ]);
+    });
+
+    test("deleting a household's rows is not a removal that promotes anyone", async () => {
+      await addHousehold("h1");
+      await addMemberUser("o", email("o"), "h1", "owner", NOW);
+      await addMemberUser("m", email("m"), "h1", "member", NOW + 1);
+      await deleteHouseholdRows(db, "h1", NOW + 2);
+      expect(await count("member")).toBe(0);
+    });
   });
 
   test("a code under the Better Auth identifier is removed with its owner", async () => {
@@ -952,16 +1415,17 @@ describe("removeMember", () => {
 
 describe("createHousehold", () => {
   test("the first household gets the id `household`; the second a random valid id; the marker exists after either", async () => {
-    const first = await createHousehold(db, "Smith Family", [email(1), email(2)], NOW);
+    const first = await createHousehold(db, "Smith Family", [email(1), email(2)], "", NOW);
     expect(first).toEqual({
       outcome: "created",
       id: FIRST_HOUSEHOLD_ID,
       toEmail: [email(1), email(2)],
+      voided: [],
     });
     expect(await all("SELECT * FROM deployment_state")).toEqual([
       { id: 1, first_household_at: NOW },
     ]);
-    const second = await createHousehold(db, "Jones Family", [email(3)], NOW + 10);
+    const second = await createHousehold(db, "Jones Family", [email(3)], "", NOW + 10);
     if (second.outcome !== "created") throw new Error("not created");
     expect(second.id).not.toBe(FIRST_HOUSEHOLD_ID);
     expect(isValidId(second.id)).toBe(true);
@@ -974,13 +1438,19 @@ describe("createHousehold", () => {
 
   test("the marker exists when the first household was made by another route (a marker only)", async () => {
     await db.prepare('INSERT INTO "deployment_state" VALUES (1, 5)').run();
-    const made = await createHousehold(db, "Home", [email(1)], NOW);
+    const made = await createHousehold(db, "Home", [email(1)], "", NOW);
     expect(made.outcome === "created" && made.id).not.toBe(FIRST_HOUSEHOLD_ID);
     expect(await all("SELECT * FROM deployment_state")).toEqual([{ id: 1, first_household_at: 5 }]);
   });
 
   test("the first address is invited as owner and the rest as members, operator-made, with seven days", async () => {
-    await createHousehold(db, "Home", ["B@example.com", email(2), email(3), "b@example.com"], NOW);
+    await createHousehold(
+      db,
+      "Home",
+      ["B@example.com", email(2), email(3), "b@example.com"],
+      "",
+      NOW,
+    );
     expect(
       await all(
         "SELECT email, role, invited_by, created_at, expires_at, void FROM invite ORDER BY rowid",
@@ -1015,7 +1485,7 @@ describe("createHousehold", () => {
 
   test("more invitations than any household limit are accepted", async () => {
     const addresses = Array.from({ length: 15 }, (_, i) => email(`bulk${i}`));
-    const made = await createHousehold(db, "Big", addresses, NOW);
+    const made = await createHousehold(db, "Big", addresses, "", NOW);
     expect(made.outcome === "created" && made.toEmail).toHaveLength(15);
     expect(await count("invite")).toBe(15);
   });
@@ -1026,7 +1496,7 @@ describe("createHousehold", () => {
     ["an invalid address", "Home", [email(1), "not an address"]],
     ["no addresses", "Home", []],
   ])("%s writes nothing", async (_label, name, addresses) => {
-    const result = await createHousehold(db, name, addresses, NOW);
+    const result = await createHousehold(db, name, addresses, "", NOW);
     expect(result.outcome).not.toBe("created");
     expect(await snapshot()).toBe(await snapshotOfEmpty());
   });
@@ -1039,10 +1509,12 @@ describe("createHousehold", () => {
       db,
       "Other",
       [email("member"), email("pending"), email("fresh")],
+      "",
       NOW,
     );
     if (made.outcome !== "created") throw new Error("not created");
     expect(made.toEmail).toEqual([email("fresh")]);
+    expect(made.voided).toEqual([email("member"), email("pending")]);
     expect(await count("invite", "household_id = ?1 AND void = 1", made.id)).toBe(2);
     expect(await count("invite", "household_id = ?1 AND void = 0", made.id)).toBe(1);
   });
@@ -1050,15 +1522,213 @@ describe("createHousehold", () => {
   test("an expired invitation for a listed address is replaced", async () => {
     await addHousehold("h1");
     await addInvite({ id: "stale", email: email(1), expiresAt: NOW - 1 });
-    const made = await createHousehold(db, "Home", [email(1)], NOW);
+    const made = await createHousehold(db, "Home", [email(1)], "", NOW);
     expect(made.outcome === "created" && made.toEmail).toEqual([email(1)]);
     expect(await count("invite", "id = 'stale' AND cancelled_at = ?1", NOW)).toBe(1);
   });
 
+  test("when the first address is already a member the result lists it as voided", async () => {
+    await addHousehold("h1");
+    await addMemberUser("u1", email("owner"), "h1");
+    const made = await createHousehold(db, "Other", [email("owner"), email("second")], "", NOW);
+    if (made.outcome !== "created") throw new Error("not created");
+    expect(made.toEmail).toEqual([email("second")]);
+    expect(made.voided).toEqual([email("owner")]);
+    expect(
+      await all(
+        "SELECT email, role, void FROM invite WHERE household_id = ?1 ORDER BY rowid",
+        made.id,
+      ),
+    ).toEqual([
+      { email: email("owner"), role: "owner", void: 1 },
+      { email: email("second"), role: "member", void: 0 },
+    ]);
+  });
+
+  test("a member's usable invitation for a listed address is cancelled, so the operator's is the usable one", async () => {
+    await addHousehold("h1");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    const theirs = await inviteAsMember(db, "h1", email("guest"), "m0", NOW);
+    if (theirs.outcome !== "invited") throw new Error("setup");
+    const made = await createHousehold(db, "New", [email("guest")], "", NOW + 5);
+    if (made.outcome !== "created") throw new Error("not created");
+    expect(made.toEmail).toEqual([email("guest")]);
+    expect(made.voided).toEqual([]);
+    expect(await all("SELECT cancelled_at FROM invite WHERE id = ?1", theirs.id)).toEqual([
+      { cancelled_at: NOW + 5 },
+    ]);
+    await addUser("guest", email("guest"));
+    expect(await joinWithInvite(db, "guest", email("guest"), NOW + 6)).toEqual({
+      householdId: made.id,
+      role: "owner",
+    });
+  });
+
+  test("a usable operator-made invitation is not cancelled by a later operator invitation, which is void", async () => {
+    const first = await createHousehold(db, "One", [email("guest")], "", NOW);
+    const second = await createHousehold(db, "Two", [email("guest")], "", NOW + 1);
+    if (first.outcome !== "created" || second.outcome !== "created") throw new Error("setup");
+    expect(second.voided).toEqual([email("guest")]);
+    expect(second.toEmail).toEqual([]);
+    expect(await count("invite", "household_id = ?1 AND cancelled_at IS NULL", first.id)).toBe(1);
+  });
+
+  test("an operator invitation by inviteAsOperator also wins over a member's, but not over a member address or an operator's", async () => {
+    await addHousehold("h1");
+    await addHousehold("h2");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    await addMemberUser("known", email("known"), "h1");
+    const theirs = await inviteAsMember(db, "h1", email("guest"), "m0", NOW);
+    const memberMade = await inviteAsMember(db, "h1", email("known"), "m0", NOW);
+    if (theirs.outcome !== "invited" || memberMade.outcome !== "invited") throw new Error("setup");
+    expect(memberMade.serverOnlyEmailToSend).toBeNull();
+
+    const won = await inviteAsOperator(db, "h2", email("guest"), NOW + 1);
+    expect(won).toMatchObject({ outcome: "invited" });
+    expect(won.outcome === "invited" && won.serverOnlyEmailToSend).not.toBeNull();
+    expect(await count("invite", "id = ?1 AND cancelled_at = ?2", theirs.id, NOW + 1)).toBe(1);
+    expect(await hasUsableInvite(db, email("guest"), NOW + 2)).toBe(true);
+
+    // Already a member: void, and nothing of anyone's is cancelled.
+    const known = await inviteAsOperator(db, "h2", email("known"), NOW + 2);
+    expect(known).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
+    expect(await count("invite", "id = ?1 AND cancelled_at IS NULL", memberMade.id)).toBe(1);
+
+    // A usable operator-made invitation: the later operator row is void and the first stays.
+    const again = await inviteAsOperator(db, "h1", email("guest"), NOW + 3);
+    expect(again).toMatchObject({ outcome: "invited", serverOnlyEmailToSend: null });
+    expect(
+      await count("invite", "email = ?1 AND void = 0 AND cancelled_at IS NULL", email("guest")),
+    ).toBe(1);
+  });
+
+  test("a refused operator invitation cancels nobody's invitation", async () => {
+    await addHousehold("h1");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    const theirs = await inviteAsMember(db, "h1", email("guest"), "m0", NOW);
+    if (theirs.outcome !== "invited") throw new Error("setup");
+    expect(await inviteAsOperator(db, "missing", email("guest"), NOW + 1)).toEqual({
+      outcome: "no-household",
+    });
+    expect(await count("invite", "id = ?1 AND cancelled_at IS NULL", theirs.id)).toBe(1);
+  });
+
+  test("an address that is not a string is invalid-address, and so is a list that is not a list", async () => {
+    expect(await createHousehold(db, "Home", [email(1), 5 as unknown as string], "", NOW)).toEqual({
+      outcome: "invalid-address",
+    });
+    expect(await createHousehold(db, "Home", [null as unknown as string], "", NOW)).toEqual({
+      outcome: "invalid-address",
+    });
+    expect(
+      await createHousehold(db, "Home", "a@example.com" as unknown as string[], "", NOW),
+    ).toEqual({
+      outcome: "no-addresses",
+    });
+    expect(await createHousehold(db, 5 as unknown as string, [email(1)], "", NOW)).toEqual({
+      outcome: "invalid-name",
+    });
+    expect(await snapshot()).toBe(await snapshotOfEmpty());
+  });
+
+  describe("on a deployment upgraded from the single-household Worker", () => {
+    const LEGACY_LIST = `${email("legacy1")}, ${email("legacy2")}`;
+    async function legacy() {
+      await addFullUser("l1", email("legacy1"));
+      await addFullUser("l2", email("legacy2"));
+    }
+
+    test("a household made for a stranger first leaves `household` to the old family", async () => {
+      await legacy();
+      const made = await createHousehold(db, "Stranger", [email("stranger")], LEGACY_LIST, NOW);
+      if (made.outcome !== "created") throw new Error("not created");
+      expect(made.id).not.toBe(FIRST_HOUSEHOLD_ID);
+      expect(isValidId(made.id)).toBe(true);
+      expect(await all("SELECT user_id, household_id, role FROM member ORDER BY user_id")).toEqual([
+        { user_id: "l1", household_id: FIRST_HOUSEHOLD_ID, role: "owner" },
+        { user_id: "l2", household_id: FIRST_HOUSEHOLD_ID, role: "member" },
+      ]);
+      expect((await getHousehold(db, made.id))?.name).toBe("Stranger");
+      expect(await count("invite", "household_id = ?1", made.id)).toBe(1);
+      // Their next sign-in finds them members: neither account can be deleted as an orphan.
+      expect(await deleteOrphanAccount(db, "l1")).toBe(false);
+      expect(await deleteOrphanAccount(db, "l2")).toBe(false);
+      expect(await count("user")).toBe(2);
+    });
+
+    test("createHousehold racing ensureFirstHousehold ends in one of two consistent outcomes, every time", async () => {
+      for (let round = 0; round < 6; round++) {
+        await db.batch(TABLES.map((t) => db.prepare(`DELETE FROM "${t}"`)));
+        await legacy();
+        await addFullUser("unlisted", email("unlisted"));
+        const [made] = await Promise.all([
+          createHousehold(db, "Stranger", [email("stranger")], LEGACY_LIST, NOW),
+          ensureFirstHousehold(db, LEGACY_LIST, NOW),
+        ]);
+        if (made.outcome !== "created") throw new Error("not created");
+        // The old family is in `household` with its owner, the unlisted account is gone, and the
+        // stranger's household has a random id.
+        expect(made.id).not.toBe(FIRST_HOUSEHOLD_ID);
+        expect(await all("SELECT user_id, role FROM member ORDER BY user_id")).toEqual([
+          { user_id: "l1", role: "owner" },
+          { user_id: "l2", role: "member" },
+        ]);
+        expect(await count("user", "id = 'unlisted'")).toBe(0);
+        expect(await count("household")).toBe(2);
+        expect(await count("deployment_state")).toBe(1);
+      }
+    });
+
+    test("with an empty list the created household may win `household`, and a racing ensure with a list then prunes nobody", async () => {
+      let createdWon = 0;
+      let ensureWon = 0;
+      for (let round = 0; round < 8; round++) {
+        await db.batch(TABLES.map((t) => db.prepare(`DELETE FROM "${t}"`)));
+        await legacy();
+        await addFullUser("unlisted", email("unlisted"));
+        const [made, ran] = await Promise.all([
+          createHousehold(db, "Fresh", [email("fresh")], "", NOW),
+          ensureFirstHousehold(db, LEGACY_LIST, NOW + 1),
+        ]);
+        if (made.outcome !== "created") throw new Error("not created");
+        expect(await count("deployment_state")).toBe(1);
+        if (made.id === FIRST_HOUSEHOLD_ID) {
+          // The created household won: ensure lost on the marker and changed nothing at all.
+          createdWon++;
+          expect(ran).toBe(false);
+          expect(await count("user")).toBe(3);
+          expect(await count("member")).toBe(0);
+          expect((await getHousehold(db, FIRST_HOUSEHOLD_ID))?.name).toBe("Fresh");
+        } else {
+          ensureWon++;
+          expect(ran).toBe(true);
+          expect(await count("member", "household_id = ?1", FIRST_HOUSEHOLD_ID)).toBe(2);
+          expect(await count("user", "id = 'unlisted'")).toBe(0);
+        }
+        expect(await count("household")).toBe(made.id === FIRST_HOUSEHOLD_ID ? 1 : 2);
+      }
+      expect(createdWon + ensureWon).toBe(8);
+    });
+  });
+
+  test("creating a household prunes old finished invitations in the same batch, even for other addresses", async () => {
+    await addHousehold("h1");
+    const old = NOW - INVITE_RETENTION_MS - 1;
+    await addInvite({ id: "old-used", email: email("a"), createdAt: old, usedAt: old });
+    await addInvite({ id: "old-keep", email: email("b"), createdAt: old, expiresAt: null });
+    const made = await createHousehold(db, "Home", [email("c")], "", NOW);
+    expect(made.outcome).toBe("created");
+    expect(
+      (await all<{ id: string }>("SELECT id FROM invite WHERE household_id = 'h1'")).map(
+        (r) => r.id,
+      ),
+    ).toEqual(["old-keep"]);
+  });
+
   test("two concurrent creations make two households and one marker", async () => {
     const [a, b] = await Promise.all([
-      createHousehold(db, "A", [email(1)], NOW),
-      createHousehold(db, "B", [email(2)], NOW),
+      createHousehold(db, "A", [email(1)], "", NOW),
+      createHousehold(db, "B", [email(2)], "", NOW),
     ]);
     expect([a.outcome, b.outcome]).toEqual(["created", "created"]);
     expect(await countHouseholds(db)).toBe(2);
@@ -1077,7 +1747,7 @@ async function snapshotOfEmpty() {
 
 describe("deleteHouseholdRows", () => {
   async function seed() {
-    await createHousehold(db, "First", [email("o1")], NOW);
+    await createHousehold(db, "First", [email("o1")], "", NOW);
     await addMemberUser("o1", email("o1"), FIRST_HOUSEHOLD_ID, "owner");
     await addMemberUser("m1", email("m1"), FIRST_HOUSEHOLD_ID);
     await addHousehold("h2", "Other");
@@ -1197,12 +1867,40 @@ describe("ensureFirstHousehold", () => {
     });
   });
 
-  test("the first listed address with no account: its invitation carries owner and no member is owner", async () => {
+  test("the first listed address has no account but the second does: the second is owner and the first is invited as a member", async () => {
     await addFullUser("u-second", email("second"));
-    expect(await ensureFirstHousehold(db, `${email("first")},${email("second")}`, NOW)).toBe(true);
-    expect(await all("SELECT role FROM member")).toEqual([{ role: "member" }]);
+    await addFullUser("u-third", email("third"));
+    expect(
+      await ensureFirstHousehold(db, `${email("first")},${email("second")},${email("third")}`, NOW),
+    ).toBe(true);
+    expect(await all("SELECT user_id, role FROM member ORDER BY user_id")).toEqual([
+      { user_id: "u-second", role: "owner" },
+      { user_id: "u-third", role: "member" },
+    ]);
     expect(await all("SELECT email, role FROM invite")).toEqual([
+      { email: email("first"), role: "member" },
+    ]);
+  });
+
+  test("nobody listed has an account: the first invitable address gets the owner invitation and the rest member ones", async () => {
+    expect(
+      await ensureFirstHousehold(db, `bad address,${email("first")},${email("second")}`, NOW),
+    ).toBe(true);
+    expect(await count("member")).toBe(0);
+    expect(await all("SELECT email, role FROM invite ORDER BY email")).toEqual([
       { email: email("first"), role: "owner" },
+      { email: email("second"), role: "member" },
+    ]);
+  });
+
+  test("the first listed address has an account: it is owner, and every invitation is a member one", async () => {
+    await addFullUser("u-first", email("first"));
+    await ensureFirstHousehold(db, `${email("first")},${email("second")}`, NOW);
+    expect(await all("SELECT user_id, role FROM member")).toEqual([
+      { user_id: "u-first", role: "owner" },
+    ]);
+    expect(await all("SELECT email, role FROM invite")).toEqual([
+      { email: email("second"), role: "member" },
     ]);
   });
 
@@ -1288,12 +1986,12 @@ describe("ensureFirstHousehold", () => {
   });
 
   test("after another household was created first it does not run and prunes nobody", async () => {
-    const made = await createHousehold(db, "Made First", [email("owner")], NOW);
+    const made = await createHousehold(db, "Made First", [email("owner")], "", NOW);
     if (made.outcome !== "created") throw new Error("setup");
     expect(made.id).toBe(FIRST_HOUSEHOLD_ID);
     await db.prepare('DELETE FROM "household"').run();
     await db.prepare('DELETE FROM "invite"').run();
-    await createHousehold(db, "Second", [email("other")], NOW + 1);
+    await createHousehold(db, "Second", [email("other")], "", NOW + 1);
     await addFullUser("unlisted", email("unlisted"));
     const before = await snapshot();
     expect(await ensureFirstHousehold(db, email("listed"), NOW + 2)).toBe(false);

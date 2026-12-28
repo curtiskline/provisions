@@ -8,6 +8,8 @@ export const MAX_PENDING_INVITES_PER_HOUSEHOLD = 10;
 export const MAX_INVITES_PER_HOUSEHOLD_PER_DAY = 10;
 export const MAX_INVITES_PER_DEPLOYMENT_PER_DAY = 100;
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a used, cancelled or expired invitation row is kept (the limits only look back 24 hours). */
+export const INVITE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_HOUSEHOLD_NAME_LENGTH = 40;
 /** The id of the first household a deployment ever makes (the one the single-household Worker used). */
 export const FIRST_HOUSEHOLD_ID = "household";
@@ -29,9 +31,13 @@ export function cleanHouseholdName(raw: unknown): string | null {
   return NAME_CHARACTERS.test(name) ? name : null;
 }
 
-/** Trim and lower-case: exactly what `normalizeEmail` in worker/allowlist.ts does. */
-export function normalizeAddress(raw: string): string {
-  return raw.trim().toLowerCase();
+/**
+ * Trim and lower-case: exactly what `normalizeEmail` in worker/allowlist.ts does for a string. Anything
+ * that is not a string becomes "", which is not an invitable address, so a caller that passes
+ * untrusted input gets a refusal and never an exception.
+ */
+export function normalizeAddress(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
 }
 
 const LOCAL_PART = /^[a-z0-9._+-]{1,64}$/;

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   cleanHouseholdName,
+  INVITE_RETENTION_MS,
   INVITE_TTL_MS,
   isHouseholdId,
   isInvitableAddress,
@@ -128,6 +129,14 @@ test("a household id is the app's plain id", () => {
   expect(isHouseholdId("x".repeat(65))).toBe(false);
 });
 
-test("an invitation lives seven days", () => {
+test("an invitation lives seven days and its row is kept thirty", () => {
   expect(INVITE_TTL_MS).toBe(7 * 24 * 3600 * 1000);
+  expect(INVITE_RETENTION_MS).toBe(30 * 24 * 3600 * 1000);
+});
+
+test("something that is not a string normalises to an address that is not invitable", () => {
+  for (const value of [undefined, null, 5, {}, ["a@example.com"]]) {
+    expect(normalizeAddress(value)).toBe("");
+    expect(isInvitableAddress(normalizeAddress(value))).toBe(false);
+  }
 });
