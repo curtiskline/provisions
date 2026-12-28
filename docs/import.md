@@ -253,7 +253,8 @@ node scripts/admin.ts import <path-to-csv> --wipe
 ```
 
 Before it deletes anything the tool takes an export of the current data and stops if that export
-would not restore. The wipe discards changes that phones have made but not yet sent, so do it when
+would not restore. The wipe removes the household's stores too (a CSV carries none), and the export
+is how to get them back with `restore`. The wipe discards changes that phones have made but not yet sent, so do it when
 the phones have synced.
 
 If an import or a wipe is interrupted, run the same command again. It carries on. If you changed

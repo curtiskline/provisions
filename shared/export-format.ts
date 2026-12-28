@@ -3,9 +3,9 @@
 //
 // ONE batch shape serves both the CSV import and a restore:
 //
-//   ImportBatch = { items?, pointers?, adds?, purchases?, ops? }
+//   ImportBatch = { stores?, items?, pointers?, adds?, purchases?, ops? }
 //
-// `items`, `pointers`, `adds` and `purchases` are full stored rows (what an export holds), written
+// `stores`, `items`, `pointers`, `adds` and `purchases` are full stored rows (what an export holds), written
 // as they are. `ops` are `add` operations applied through the reducer and logged (what a CSV import
 // uses for tasks that are still open). A batch carries at most MAX_BATCH_ROWS rows in all.
 //
@@ -31,6 +31,15 @@
 //               OLDER matching rules is re-keyed (shared/rekey.ts) on the way in, before these
 //               checks run, so it meets the rule above
 //   text        names: no control characters; notes: none except newline and tab
+//   store       a plain ID; a name that is already clean (cleanStoreName leaves it as it is); a name stamp,
+//               or "" on the row of a built-in store that only records its removal; a removal stamp or
+//               null; the default store never removed. These are `storeRowKinds` in invariants.ts, the
+//               same function the data check runs, so the file and the check cannot disagree. Across
+//               the whole file (`validateRows`): no two live stores share a name key, at most
+//               MAX_CUSTOM_STORE_ROWS rows of custom stores and MAX_LIVE_STORES live stores
+//               (`storeSetKinds`). A store row counts no match keys toward a batch's key budget.
+//               An item may name a store that is removed or not in the file: it reads as the default
+//               store, so that is not an error here
 //   references  a pointer leads straight to an item; adds, purchases and operations name an item or a
 //               pointer; every key belongs to exactly one item; an ID is an item or a pointer
 //
@@ -38,9 +47,10 @@
 // the field only.
 
 import { clampStamp, parseStamp } from "./clock.ts";
+import { storeRowKinds, storeSetKinds } from "./invariants.ts";
 import { cleanName } from "./items.ts";
 import { jsonBytes, MAX_CLOCK_AHEAD_MS, MAX_REQUEST_BYTES } from "./limits.ts";
-import type { AddRow, Check, ItemRow, PointerRow, PurchaseRow } from "./model.ts";
+import type { AddRow, Check, ItemRow, PointerRow, PurchaseRow, StoreRow } from "./model.ts";
 import { MAX_NAME_LENGTH, matchKey, NORMALIZE_VERSION } from "./normalize.ts";
 import type { AddOp } from "./ops.ts";
 import { rekeyItems } from "./rekey.ts";
@@ -56,7 +66,13 @@ import {
 export { ID_PATTERN, isRealDate, isValidId };
 
 export const EXPORT_FORMAT = "provisions-export";
-export const EXPORT_VERSION = 1;
+/**
+ * Version 2 added the `stores` table. Version 1 files (no `stores`) are still read, as a household
+ * with no store rows. A file of any other version is refused.
+ */
+export const EXPORT_VERSION = 2;
+/** The oldest version `parseExportFile` still reads. */
+export const OLDEST_EXPORT_VERSION = 1;
 
 /** Rows in one import batch. Sized so one batch is a few hundred SQL statements at most. */
 export const MAX_BATCH_ROWS = 40;
@@ -75,10 +91,11 @@ export const CHECK_PAGE_ROWS = 100;
 /** Rows in a whole export file or CSV plan. Far above a household's history. */
 export const MAX_FILE_ROWS = 500_000;
 
-export const EXPORT_TABLES = ["items", "pointers", "adds", "purchases"] as const;
+export const EXPORT_TABLES = ["items", "pointers", "adds", "purchases", "stores"] as const;
 export type ExportTable = (typeof EXPORT_TABLES)[number];
 
 export interface ImportBatch {
+  stores?: StoreRow[];
   items?: ItemRow[];
   pointers?: PointerRow[];
   adds?: AddRow[];
@@ -91,6 +108,7 @@ export interface ExportRows {
   pointers: PointerRow[];
   adds: AddRow[];
   purchases: PurchaseRow[];
+  stores: StoreRow[];
 }
 
 /** Everything a restore or an import sends, before it is cut into batches. */
@@ -254,6 +272,40 @@ export function checkItem(value: unknown, where: string, ctx: CheckContext): Ite
   };
 }
 
+/** Lookups for `storeRowKinds` that see no other rows: the checks that need them are skipped. */
+const NO_OTHER_ROWS = {
+  item: () => undefined,
+  pointerTarget: () => undefined,
+  keyOwner: () => undefined,
+};
+
+/**
+ * One store row. The field types and stamps are read here (so a stamp too far ahead is clamped or
+ * refused like any other); whether the row is well formed is `storeRowKinds`, the function the data
+ * check also runs. The rules that need other rows are checked over the whole file in `validateRows`.
+ */
+export function checkStore(value: unknown, where: string, ctx: CheckContext): StoreRow {
+  need(isRecord(value), where);
+  const row = value as Record<string, unknown>;
+  need(isValidId(row.id), `${where}.id`);
+  need(typeof row.name === "string", `${where}.name`);
+  need(typeof row.nameStamp === "string", `${where}.nameStamp`);
+  const nameStamp = optionalStamp(row.nameStamp, `${where}.nameStamp`, ctx);
+  need(row.removedStamp === null || typeof row.removedStamp === "string", `${where}.removedStamp`);
+  const removedStamp =
+    row.removedStamp === null ? null : stampOf(row.removedStamp, `${where}.removedStamp`, ctx);
+  const checked: StoreRow = {
+    id: row.id as string,
+    name: row.name as string,
+    nameStamp,
+    removedStamp,
+  };
+  const kinds = storeRowKinds(checked, NO_OTHER_ROWS);
+  need(!kinds.includes("store-malformed"), `${where}.name`);
+  need(!kinds.includes("store-default-removed"), `${where}.removedStamp`);
+  return checked;
+}
+
 export function checkPointer(value: unknown, where: string): PointerRow {
   need(isRecord(value), where);
   const row = value as Record<string, unknown>;
@@ -385,6 +437,7 @@ function uniqueIds(rows: { id: string }[], where: string): void {
 function checkLocal(rows: Partial<ImportRows>, where: string): void {
   const items = rows.items ?? [];
   const pointers = rows.pointers ?? [];
+  uniqueIds(rows.stores ?? [], `${where}.stores`);
   uniqueIds(items, `${where}.items`);
   uniqueIds(pointers, `${where}.pointers`);
   uniqueIds(rows.adds ?? [], `${where}.adds`);
@@ -429,6 +482,7 @@ function checkReferences(rows: ImportRows, where: string): void {
 
 export function batchSize(batch: ImportBatch): number {
   return (
+    (batch.stores?.length ?? 0) +
     (batch.items?.length ?? 0) +
     (batch.pointers?.length ?? 0) +
     (batch.adds?.length ?? 0) +
@@ -437,7 +491,7 @@ export function batchSize(batch: ImportBatch): number {
   );
 }
 
-/** Match keys the batch writes: each item's key and extra keys. */
+/** Match keys the batch writes: each item's key and extra keys. (A store row writes no key.) */
 export function batchKeys(batch: ImportBatch): number {
   return (batch.items ?? []).reduce((total, item) => total + 1 + item.extraKeys.length, 0);
 }
@@ -452,9 +506,20 @@ export function parseImportBatch(value: unknown, ctx: CheckContext): Parsed<Impo
     need(isRecord(value), "batch");
     const input = value as Record<string, unknown>;
     for (const name of Object.keys(input)) {
-      need(["items", "pointers", "adds", "purchases", "ops"].includes(name), `batch.${name}`);
+      need(
+        ["stores", "items", "pointers", "adds", "purchases", "ops"].includes(name),
+        `batch.${name}`,
+      );
     }
     const batch: ImportBatch = {};
+    if (input.stores !== undefined) {
+      batch.stores = checkList(
+        input.stores,
+        "stores",
+        (entry, where) => checkStore(entry, where, ctx),
+        MAX_BATCH_ROWS,
+      );
+    }
     if (input.items !== undefined) {
       batch.items = checkList(
         input.items,
@@ -506,11 +571,11 @@ export interface BatchLimits {
   maxBytes?: number;
 }
 
-const ORDER = ["items", "pointers", "purchases", "adds", "ops"] as const;
+const ORDER = ["stores", "items", "pointers", "purchases", "adds", "ops"] as const;
 
 /**
- * Cuts rows into batches in the order they must be applied: items, then pointers, purchases and
- * adds, then operations (everything a later row names comes before it). A batch holds one kind of
+ * Cuts rows into batches in the order they must be applied: stores, items, then pointers, purchases
+ * and adds, then operations (everything a later row names comes before it). A batch holds one kind of
  * row and stays within the row, key and byte limits (the bytes are the request body's, so every
  * batch is accepted by the server's body cap). A single row that cannot fit alone is an error naming
  * its table and ID.
@@ -558,6 +623,24 @@ export function splitIntoBatches(
 // ---- whole files and plans ---------------------------------------------------------------------
 
 /**
+ * The store rules that hold between rows, from the same functions the data check uses: at most
+ * MAX_CUSTOM_STORE_ROWS custom rows and MAX_LIVE_STORES live stores, and no two live stores with
+ * one name key. The error names the table, and the position of the second store of a clash.
+ */
+function checkStoreSet(stores: StoreRow[], where: string): void {
+  const lookups = { ...NO_OTHER_ROWS, stores: () => stores };
+  const set = storeSetKinds(lookups);
+  need(!set.includes("store-row-limit"), `${where}.stores has too many rows`);
+  need(!set.includes("store-live-limit"), `${where}.stores has too many live stores`);
+  stores.forEach((row, i) => {
+    need(
+      !storeRowKinds(row, lookups).includes("store-name-duplicate"),
+      `${where}.stores[${i}].name`,
+    );
+  });
+}
+
+/**
  * Validates every row of a whole file or plan the way the server will, in "reject" mode, and every
  * relation between rows. `where` names the root in error positions ("rows" for a file).
  */
@@ -569,6 +652,13 @@ export function validateRows(
   try {
     const ctx: CheckContext = { now, stamps: "reject" };
     const huge = MAX_FILE_ROWS;
+    const stores = checkList(
+      value.stores,
+      `${where}.stores`,
+      (e, w) => checkStore(e, w, ctx),
+      huge,
+    );
+    checkStoreSet(stores, where);
     const items = checkList(value.items, `${where}.items`, (e, w) => checkItem(e, w, ctx), huge);
     const pointers = checkList(value.pointers, `${where}.pointers`, checkPointer, huge);
     const adds = checkList(value.adds, `${where}.adds`, (e, w) => checkAdd(e, w, ctx), huge);
@@ -583,10 +673,16 @@ export function validateRows(
         ? []
         : checkList(value.ops, `${where}.ops`, (e, w) => checkAddOp(e, w, ctx), huge);
     need(
-      items.length + pointers.length + adds.length + purchases.length + ops.length <= MAX_FILE_ROWS,
+      stores.length +
+        items.length +
+        pointers.length +
+        adds.length +
+        purchases.length +
+        ops.length <=
+        MAX_FILE_ROWS,
       `${where} is over the row limit`,
     );
-    const rows: ImportRows = { items, pointers, adds, purchases, ops };
+    const rows: ImportRows = { items, pointers, adds, purchases, stores, ops };
     checkLocal(rows, where);
     checkReferences(rows, where);
     return { ok: true, value: rows };
@@ -648,13 +744,15 @@ export function parseExportFile(value: unknown, now: number): Parsed<ReadExport>
     need(isRecord(value), "file");
     const file = value as Record<string, unknown>;
     need(file.format === EXPORT_FORMAT, "format");
-    if (file.version !== EXPORT_VERSION) {
-      if (typeof file.version !== "number") need(false, "version");
-      const newer = (file.version as number) > EXPORT_VERSION;
+    // Versions OLDEST_EXPORT_VERSION to EXPORT_VERSION are read; a file is presented as the current one.
+    const fileVersion = file.version;
+    if (fileVersion !== OLDEST_EXPORT_VERSION && fileVersion !== EXPORT_VERSION) {
+      if (typeof fileVersion !== "number") need(false, "version");
+      const newer = (fileVersion as number) > EXPORT_VERSION;
       throw new Invalid(
         newer
-          ? `version ${file.version} is newer than this tool reads (version ${EXPORT_VERSION}); update the tool`
-          : `version ${file.version} is older than this tool reads (version ${EXPORT_VERSION}) and can no longer be restored`,
+          ? `version ${fileVersion} is newer than this tool reads (version ${EXPORT_VERSION}); update the tool`
+          : `version ${fileVersion} is older than this tool reads (version ${OLDEST_EXPORT_VERSION} to ${EXPORT_VERSION}) and can no longer be restored`,
       );
     }
     const normalizeVersion = file.normalizeVersion === undefined ? 1 : file.normalizeVersion;
@@ -680,13 +778,17 @@ export function parseExportFile(value: unknown, now: number): Parsed<ReadExport>
     );
     need(file.sequenceStart === file.sequenceEnd, "sequenceEnd differs from sequenceStart");
     need(isRecord(file.rows), "rows");
+    // A version 1 file has no stores and may not claim any; it reads as a household with none.
+    let fileRows = file.rows as Record<string, unknown>;
+    if (fileVersion === OLDEST_EXPORT_VERSION) {
+      need(!Object.hasOwn(fileRows, "stores"), "rows.stores");
+      fileRows = { ...fileRows, stores: [] };
+    }
     const older = (normalizeVersion as number) < NORMALIZE_VERSION;
-    const rekeyed = older
-      ? rekeyOldItems(file.rows as Record<string, unknown>)
-      : { rows: file.rows, count: 0 };
-    const checked = validateRows(rekeyed.rows as Record<string, unknown>, "rows", now);
+    const rekeyed = older ? rekeyOldItems(fileRows) : { rows: fileRows, count: 0 };
+    const checked = validateRows(rekeyed.rows, "rows", now);
     if (!checked.ok) return checked;
-    const { items, pointers, adds, purchases } = checked.value;
+    const { items, pointers, adds, purchases, stores } = checked.value;
     return {
       ok: true,
       value: {
@@ -699,7 +801,7 @@ export function parseExportFile(value: unknown, now: number): Parsed<ReadExport>
         state: file.state as ExportFile["state"],
         sequenceStart: file.sequenceStart as number,
         sequenceEnd: file.sequenceEnd as number,
-        rows: { items, pointers, adds, purchases },
+        rows: { items, pointers, adds, purchases, stores },
       },
     };
   } catch (error) {

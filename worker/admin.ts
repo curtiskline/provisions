@@ -21,6 +21,7 @@
 //                                                         | 409 conflict | 400
 //   /api/admin/import/finish  {}                       -> { epoch } | 409 not_importing | 409 wipe_incomplete
 //   /api/admin/export         { cursor? }              -> { table, rows, next, state, epoch, sequence }
+//                                                         (tables in order: items, pointers, adds, purchases, stores)
 //   /api/admin/check          { cursor? }              -> { phase, checked, counts, ids, next }
 //   /api/admin/rekey          {}                       -> { checked, changed } | 409 not_ready | 409 wipe_incomplete
 //                                                         | 409 collision { items } | 409 empty_key { items }
@@ -179,6 +180,7 @@ route("/import/batch", "import-batch", async (c, body) => {
       counts.pointers +
       counts.purchases +
       counts.adds +
+      counts.stores +
       counts.ops +
       counts.unchanged +
       counts.repaired,

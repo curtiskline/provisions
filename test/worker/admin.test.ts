@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import TEMPLATE from "../../docs/import-template.csv?raw";
 import { formatStamp } from "../../shared/clock.ts";
-import { MAX_BATCH_ROWS } from "../../shared/export-format.ts";
+import { buildExportFile, MAX_BATCH_ROWS } from "../../shared/export-format.ts";
 import type { AddRow, ItemRow, PointerRow } from "../../shared/model.ts";
 import { gridView, listView, searchView, type ViewInput } from "../../shared/views.ts";
 import { WIPE_ROWS_PER_CALL } from "../../worker/household-admin.ts";
@@ -494,6 +494,17 @@ describe("export and restore", () => {
           op.combine(A, t + 5, "item-oat", milk),
           op.rename(A, t + 6, eggs, "Eggs, dozen"),
           op.dontSuggest(A, t + 7, "item-kale", true),
+          // Stores: two custom ones (one removed again), a renamed and a removed built-in, items in
+          // them, and an item that names a store that was removed.
+          op.storeAdd(A, t + 8, "store-corner", "Corner Shop"),
+          op.storeAdd(A, t + 9, "store-bakery", "Bakery"),
+          op.storeRename(A, t + 10, "builtin-target", "Costco"),
+          op.storeRemove(A, t + 11, "builtin-drugstore"),
+          op.setStore(A, t + 12, milk, "store-corner"),
+          op.setStore(A, t + 13, eggs, "builtin-target"),
+          op.setStore(A, t + 14, "item-kale", "store-bakery"),
+          op.setStore(A, t + 15, "item-oat", "builtin-drugstore"),
+          op.storeRemove(A, t + 16, "store-bakery"),
         ],
       }),
       NOW,
@@ -541,12 +552,23 @@ describe("export and restore", () => {
     const keysBefore = await keyIndex();
     const sequenceBefore = (await statusNow()).sequence;
 
+    // The household really does hold the stores the test is about.
+    expect(before.stores.map((row) => row.id)).toEqual([
+      "builtin-drugstore",
+      "builtin-target",
+      "store-bakery",
+      "store-corner",
+    ]);
+    expect(before.stores.find((row) => row.id === "store-bakery")?.removedStamp).not.toBeNull();
+    expect(before.items.find((row) => row.id === "item-kale")?.storeId).toBe("store-bakery");
+
     const epochAfter = await sendImport(
       {
         items: before.items,
         pointers: before.pointers,
         adds: before.adds,
         purchases: before.purchases,
+        stores: before.stores,
       },
       { wipe: true },
     );
@@ -556,6 +578,27 @@ describe("export and restore", () => {
     expect(after.pointers).toEqual(before.pointers);
     expect(after.adds).toEqual(before.adds);
     expect(after.purchases).toEqual(before.purchases);
+    expect(after.stores).toEqual(before.stores);
+    // The two export files are identical apart from what always differs: when, the epoch (a restore
+    // makes a new one) and the sequence.
+    const written = (all: typeof before, epoch: string, sequence: number) =>
+      JSON.stringify(
+        buildExportFile({
+          exportedAt: "2026-12-24T00:00:00.000Z",
+          epoch,
+          state: "ready",
+          sequenceStart: sequence,
+          sequenceEnd: sequence,
+          rows: {
+            items: all.items,
+            pointers: all.pointers,
+            adds: all.adds,
+            purchases: all.purchases,
+            stores: all.stores,
+          },
+        }),
+      );
+    expect(written(after, "e", 0)).toBe(written(before, "e", 0));
     expect(await keyIndex()).toEqual(keysBefore);
     expect(after.sequence).toBeGreaterThan(sequenceBefore);
     // The checks on the checked add came back with their IDs.
@@ -569,7 +612,11 @@ describe("export and restore", () => {
     const names = pulled.rows.map((r) => `${r.table}:${(r.row as { id: string }).id}`);
     expect(new Set(names).size).toBe(names.length);
     expect(names.length).toBe(
-      before.items.length + before.pointers.length + before.adds.length + before.purchases.length,
+      before.items.length +
+        before.pointers.length +
+        before.adds.length +
+        before.purchases.length +
+        before.stores.length,
     );
   });
 });

@@ -618,7 +618,9 @@ function exportCursor(value: unknown): { table: (typeof EXPORT_TABLES)[number]; 
 async function exportAll(ctx: Context): Promise<ExportFile> {
   const client = ctx.client();
   for (let attempt = 0; attempt < 4; attempt++) {
-    const rows: ExportRows = { items: [], pointers: [], adds: [], purchases: [] };
+    // A server that predates stores has no stores page: the export then ends after purchases and
+    // `stores` stays empty, which is true of that server.
+    const rows: ExportRows = { items: [], pointers: [], adds: [], purchases: [], stores: [] };
     let first: { state: State; epoch: string; sequence: number } | null = null;
     let last = 0;
     let consistent = true;
@@ -680,7 +682,7 @@ async function exportAll(ctx: Context): Promise<ExportFile> {
 }
 
 const countLine = (rows: ExportRows) =>
-  `${rows.items.length} items, ${rows.pointers.length} pointers, ${rows.adds.length} adds, ${rows.purchases.length} purchases`;
+  `${rows.items.length} items, ${rows.pointers.length} pointers, ${rows.adds.length} adds, ${rows.purchases.length} purchases, ${rows.stores.length} stores`;
 
 /** Whether text would pass a restore: the whole file validated, and every batch buildable. */
 function restorable(text: string, now: number): boolean {
@@ -701,6 +703,27 @@ async function exportToFile(
   ctx.say(CLOUD_REMINDER);
   if (!valid) ctx.say("WARNING: this export would not pass restore validation.");
   return { path, valid };
+}
+
+/**
+ * Before any wipe: when the rows to send include a store row, asks the server for its first stores
+ * page. A server from before stores refuses that table (400); then nothing has been changed and the
+ * run stops. Every path that wipes calls this first, and only this function asks.
+ */
+async function requireStoresSupport(ctx: Context, stores: readonly unknown[]): Promise<void> {
+  if (stores.length === 0) return;
+  const reply = await ctx.client().post("/api/admin/export", {
+    cursor: { table: "stores", after: "" },
+  });
+  if (reply.status === 400) {
+    throw new ToolError(
+      "this file holds stores, but the server is older than this tool and cannot hold them; deploy the current version first, then run this again. Nothing was changed.",
+    );
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (reply.body.table !== "stores" || !Array.isArray(reply.body.rows)) {
+    throw new ToolError("unexpected answer to an export page");
+  }
 }
 
 /** The safety export before a wipe. Refuses to go on when the export is not restorable. */
@@ -745,6 +768,7 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
     pointers: [],
     adds: [],
     purchases: plan.purchases,
+    stores: [],
     ops: plan.ops,
   };
   const checked = validateRows(
@@ -785,7 +809,10 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
 
   for (const line of formatCounts(plan.report)) ctx.say(line);
   if (nothing) throw new ToolError("nothing in this file can be imported");
-  if (opts.wipe) await exportBeforeWipe(ctx);
+  if (opts.wipe) {
+    await requireStoresSupport(ctx, rows.stores);
+    await exportBeforeWipe(ctx);
+  }
   await begin(ctx, opts.wipe === true);
   await sendBatches(ctx, split.value);
   await finish(ctx);
@@ -832,6 +859,7 @@ async function cmdRestore(ctx: Context, args: string[]): Promise<number> {
       `The file was written under older matching rules; ${parsed.value.rekeyed} items were re-keyed.`,
     );
   }
+  await requireStoresSupport(ctx, rows.stores);
   await exportBeforeWipe(ctx);
   await begin(ctx, true);
   await sendBatches(ctx, batches);

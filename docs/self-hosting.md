@@ -381,12 +381,19 @@ The file goes to `$XDG_DATA_HOME/provisions`, or `~/.local/share/provisions`, in
 can read, under a timestamped name. The tool never overwrites a file, never writes inside the
 repository, and refuses cloud-synced folders such as iCloud Drive, Dropbox, OneDrive and Google
 Drive. The file is your whole shopping history, so keep it somewhere private. Use `--out <file>` for
-another place. Sign-in data (users, sessions) is not in it and is not needed: people sign in again
+another place. It holds the list, its history and the household's stores (the ones it added, and the
+built-in ones it renamed or removed), and which store each item is in. Sign-in data (users, sessions) is not in it and is not needed: people sign in again
 with a new code after a restore of a new deployment.
 
-A file from an older version: if it was written under older matching rules, the tool re-keys its
-items as it reads the file, and says how many. A file whose format version is older than the tool
-reads is refused ("can no longer be restored"), and so is one that is newer ("update the tool").
+A file from an older version: an export made before stores existed (file format version 1) still
+restores, as a household with no stores of its own, so its items read as being in the default store.
+If a file was written under older matching rules, the tool re-keys its items as it reads the file,
+and says how many. A file whose format version is older than the tool reads is refused ("can no
+longer be restored"), and so is one that is newer ("update the tool"). The other way does not work:
+a file written now (format version 2) cannot be restored by an older copy of the tool, which refuses
+it as newer. Likewise an older copy of the tool cannot export from or restore to a server on the new
+version. Use the tool from the same version as the server (see
+[upgrading past the stores release](upgrading.md#upgrading-past-the-stores-release)).
 
 Restore an export:
 
@@ -394,8 +401,9 @@ Restore an export:
 node scripts/admin.ts restore <export-file>
 ```
 
-Restore replaces what the server holds. It takes an export of the current data first and refuses if
-that export would not restore. Run `node scripts/admin.ts check` afterwards.
+Restore replaces what the server holds, stores included. A file with stores is refused, before anything is changed, by a server that is older than the tool (deploy the current version first). It takes an export of the current data
+first (it prints the number of rows it wrote, stores among them) and refuses if that export would
+not restore. Run `node scripts/admin.ts check` afterwards.
 
 Both `restore` and `import --wipe` replace the data and start a new epoch (a new generation of the
 list). A phone notices on its next sync. It throws away its copy of the rows, keeps its waiting

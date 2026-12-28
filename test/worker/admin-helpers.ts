@@ -4,7 +4,7 @@ import { expect } from "vitest";
 import type { ImportPlan } from "../../scripts/import/tasks-csv.ts";
 import { planImport } from "../../scripts/import/tasks-csv.ts";
 import { type ImportBatch, type ImportRows, splitIntoBatches } from "../../shared/export-format.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { SyncOk, SyncResponse, WireRow } from "../../shared/protocol.ts";
 import { type CallOptions, call, syncRequest } from "./helpers.ts";
 
@@ -77,11 +77,12 @@ export interface AllRows {
   pointers: PointerRow[];
   adds: AddRow[];
   purchases: PurchaseRow[];
+  stores: StoreRow[];
 }
 
 /** Pages the export route to the end. Returns the rows and the state seen on the last page. */
 export async function exportRows(): Promise<AllRows & { epoch: string; sequence: number }> {
-  const rows: AllRows = { items: [], pointers: [], adds: [], purchases: [] };
+  const rows: AllRows = { items: [], pointers: [], adds: [], purchases: [], stores: [] };
   let cursor: unknown = { table: "items", after: "" };
   let last = { epoch: "", sequence: 0 };
   for (let pages = 0; pages < 1000; pages++) {

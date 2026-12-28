@@ -85,16 +85,42 @@ open it again. It checks for a new version every five minutes meanwhile.
 A different screen, "Update the app", appears when the list on the phone was saved by a newer
 version of the app than the one running. Update the app, then try again. Nothing is deleted.
 
+## Upgrading past the stores release
+
+The release that added stores (a store for each item: Grocery Store, Drugstore, Target and any the
+household adds) changes how the household's data is stored. Export first, as in step 1; that
+advice stands for every upgrade, because it protects against other mistakes too. Once the new
+version has run, the data is at a newer layout. A build from before the stores release cannot open
+it: it answers "server problem" and leaves the data alone. The data is not damaged and not lost; it
+is only unreadable to that old build.
+
+An export from before the stores release restores fine with the new tool. It comes back with no
+stores of its own, and every item reads as being in the default store.
+
+Use the admin tool from the same version as the server:
+
+- The old tool cannot export from, or restore to, a server on the new version, and it cannot read a
+  backup made by the new version (file format version 2): it refuses that file as newer.
+- The new tool restores to a server that is still on the old version only if the file has no stores.
+  If the file has stores, it stops before it changes anything and says the server is older than the
+  tool. Deploy the current version first, then run it again.
+
 ## Rolling back
 
-Keep this simple: redeploy the old code, and restore the export if the data changed shape.
+After the stores release has run, do not go back to a version from before it. That old version
+cannot open the data, so the app would show "server problem" and the old tool cannot export from
+it or restore to it either. Restoring an old export is not needed and not a way back. If you did
+this by mistake, deploy the current version again: the data is intact and the app opens as before.
+
+For a rollback to a version that is not from before the stores release, or from a release that
+changed nothing about the stored data:
 
 1. Check out the old version: `git checkout <old-commit-or-tag>`, then `npm install`.
 2. `npm run deploy`.
-3. If the new version changed the stored data and the old version cannot read it, restore the export
-   from step 1: `node scripts/admin.ts restore <export-file> --url https://<your-address>`. A restore
-   discards changes the phones have made since and not yet sent, so do it when they have synced, and
-   tell the household. See [backups](self-hosting.md#backups).
+3. If the data changed shape and that version cannot read it, restore the export from step 1 with
+   the tool from that same version: `node scripts/admin.ts restore <export-file> --url https://<your-address>`.
+   A restore discards changes the phones have made since and not yet sent, so do it when they have
+   synced, and tell the household. See [backups](self-hosting.md#backups).
 
 D1 migrations only add. They are not undone by a rollback, and the old code works with them.
 

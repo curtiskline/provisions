@@ -13,6 +13,7 @@ import type { Op } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION, parseSyncRequest, type SyncRequest } from "../../shared/protocol.ts";
 import { applySync } from "../../shared/server-apply.ts";
 import { status } from "../../shared/status.ts";
+import { DEFAULT_STORE_ID, liveStores, storeIdOf } from "../../shared/stores.ts";
 import exportText from "../fixtures/v1/export.json?raw";
 import operationsText from "../fixtures/v1/operations.json?raw";
 import { MemoryServerStore } from "./memory-server-store.ts";
@@ -51,6 +52,26 @@ describe("version 1 export file", () => {
       "add-milk-again": "open",
       "add-skim": "removed",
     });
+  });
+});
+
+describe("version 1 export file, read by the tool that writes version 2", () => {
+  it("has no stores key, reads as a file with none, and every item reads as in the default store", () => {
+    expect(JSON.parse(exportText).version).toBe(1);
+    expect(Object.hasOwn(JSON.parse(exportText).rows, "stores")).toBe(false);
+    const parsed = parseExportText(exportText, NOW);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.version).toBe(2);
+    expect(parsed.value.rows.stores).toEqual([]);
+    const live = liveStores(parsed.value.rows.stores);
+    expect(live.map((store) => store.name)).toEqual(["Grocery Store", "Drugstore", "Target"]);
+    for (const item of parsed.value.rows.items) {
+      expect(item).not.toHaveProperty("storeId");
+      expect(storeIdOf(item, live)).toBe(DEFAULT_STORE_ID);
+    }
+    // And it can still be sent: the first batch is items, since there are no stores to send.
+    const split = splitIntoBatches(parsed.value.rows);
+    expect(split.ok && Object.keys(split.value[0] ?? {})[0]).toBe("items");
   });
 });
 

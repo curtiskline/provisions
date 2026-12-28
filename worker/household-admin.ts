@@ -36,11 +36,12 @@ import {
   ViolationTally,
 } from "../shared/invariants.ts";
 import { resolveItem } from "../shared/items.ts";
-import { operationLimitProblem } from "../shared/limits.ts";
+import { MAX_CUSTOM_STORE_ROWS, operationLimitProblem } from "../shared/limits.ts";
 import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../shared/model.ts";
 import type { WireTable } from "../shared/protocol.ts";
 import { applyOp, InvalidOperationError } from "../shared/reducer.ts";
 import { rekeyItems } from "../shared/rekey.ts";
+import { isBuiltinStoreId } from "../shared/stores.ts";
 import { type HouseholdStore, parseJson, type SqlLike } from "./household-store.ts";
 
 type Row = Record<string, SqlStorageValue>;
@@ -156,6 +157,7 @@ export class AdminSql {
       const rows: PointerRow[] = found.slice(0, limit).map((r) => ({ id: r.id, target: r.target }));
       return { rows, more: found.length > limit };
     }
+    if (table === "stores") return this.storePage(after, limit);
     if (table === "purchases") {
       const found = this.all<{ id: string; item_id: string; date: string }>(
         "SELECT id, item_id, date FROM purchases WHERE id > ? ORDER BY id LIMIT ?",
@@ -208,7 +210,7 @@ export class AdminSql {
     return this.everyRow("adds", (rows) => rows as AddRow[]);
   }
 
-  /** Store rows after `after`, by ID. (Not part of the export yet: see ExportTable.) */
+  /** Store rows after `after`, by ID (an export page and a data-check page). */
   storePage(after: string, limit: number): { rows: StoreRow[]; more: boolean } {
     const found = this.all<{ id: string; data: string }>(
       "SELECT id, data FROM stores WHERE id > ? ORDER BY id LIMIT ?",
@@ -310,6 +312,7 @@ export type BatchCounts = {
   pointers: number;
   purchases: number;
   adds: number;
+  stores: number;
   ops: number;
   /** Rows already stored exactly as sent AND already in the change index. */
   unchanged: number;
@@ -331,8 +334,8 @@ class Refused extends Error {
 const same = (a: unknown, b: unknown): boolean => stableStringify(a) === stableStringify(b);
 
 /**
- * Writes one import batch in ONE transaction, in this order: items, pointers, purchases, adds,
- * operations. A row identical to the stored one is not rewritten, but it must also have a change
+ * Writes one import batch in ONE transaction, in this order: stores, items, pointers, purchases,
+ * adds, operations. A row identical to the stored one is not rewritten, but it must also have a change
  * entry: a stored row without one (what an interrupted wipe used to leave) is given one under a new
  * sequence number, so no path leaves a row a phone could never pull. Every changed row is recorded
  * with the next sequence number, exactly as sync does. An operation is applied through the reducer
@@ -355,6 +358,7 @@ export function applyImportBatch(
     pointers: 0,
     purchases: 0,
     adds: 0,
+    stores: 0,
     ops: 0,
     unchanged: 0,
     repaired: 0,
@@ -382,6 +386,21 @@ export function applyImportBatch(
     store.getItem(id) !== undefined || store.getPointer(id) !== undefined;
   try {
     store.transaction(() => {
+      for (const row of batch.stores ?? []) {
+        if (alreadyStored("store", row.id, store.getStore(row.id), row)) continue;
+        store.putStore(row);
+        record("store", row.id);
+        counts.stores += 1;
+      }
+      // The row limit only ever grows as rows arrive, so it can be held at every batch; the rules
+      // that a later batch can still satisfy (a live name that clashes, how many are live) are the
+      // tool's whole-file check and the data check.
+      if (
+        (batch.stores?.length ?? 0) > 0 &&
+        store.listStores().filter((row) => !isBuiltinStoreId(row.id)).length > MAX_CUSTOM_STORE_ROWS
+      ) {
+        throw new Refused("conflict");
+      }
       for (const row of batch.items ?? []) {
         if (alreadyStored("item", row.id, store.getItem(row.id), row)) continue;
         if (store.getPointer(row.id) !== undefined) throw new Refused("conflict");

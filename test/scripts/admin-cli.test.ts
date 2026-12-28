@@ -121,13 +121,23 @@ const ROWS: ExportRows = {
   pointers: [{ id: "i3", target: "i1" }],
   adds: [],
   purchases: [{ id: "p1", itemId: "i1", date: "2026-01-02" }],
+  stores: [{ id: "s1", name: "Corner Shop", nameStamp: stamp, removedStamp: null }],
 };
-const TABLES = ["items", "pointers", "adds", "purchases"] as const;
+const TABLES = ["items", "pointers", "adds", "purchases", "stores"] as const;
 
 /** A small fake deployment: every table in one page. */
 function serverFor(
-  options: { hasData?: boolean; sequences?: number[]; wipePages?: number } = {},
+  options: {
+    hasData?: boolean;
+    sequences?: number[];
+    wipePages?: number;
+    /** A server from before stores: its export ends after purchases and has no stores page. */
+    noStoresPage?: boolean;
+  } = {},
 ): Handler {
+  const tables: readonly (typeof TABLES)[number][] = options.noStoresPage
+    ? TABLES.filter((table) => table !== "stores")
+    : TABLES;
   let exportPage = 0;
   let wipeCalls = 0;
   return ({ path, body }) => {
@@ -138,8 +148,10 @@ function serverFor(
         };
       case "/api/admin/export": {
         const cursor = body.cursor as { table: (typeof TABLES)[number] };
-        const index = TABLES.indexOf(cursor.table);
-        const next = TABLES[index + 1];
+        // A server from before stores refuses a table it does not know.
+        if (!tables.includes(cursor.table)) return { status: 400, body: { error: "bad_request" } };
+        const index = tables.indexOf(cursor.table);
+        const next = tables[index + 1];
         const sequence = options.sequences?.[exportPage] ?? 5;
         exportPage += 1;
         return {
@@ -163,6 +175,9 @@ function serverFor(
         return { body: { state: "importing" } };
       }
       case "/api/admin/import/batch":
+        if (options.noStoresPage && "stores" in body) {
+          return { status: 400, body: { error: "invalid_batch" } };
+        }
         return { body: { counts: {} } };
       case "/api/admin/import/finish":
         return { body: { epoch: "e2" } };
@@ -586,7 +601,7 @@ describe("files the tool writes", () => {
     expect(mode(file)).toBe(0o600);
     expect(parseExportText(readFileSync(file, "utf8"), NOW_MS).ok).toBe(true);
     expect(JSON.parse(readFileSync(file, "utf8")).normalizeVersion).toBe(NORMALIZE_VERSION);
-    expect(first.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases to /);
+    expect(first.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases, 1 stores to /);
     expect(first.out).toMatch(/cloud-synced/);
 
     // The same second again: a new file, the first untouched.
@@ -795,7 +810,9 @@ describe("restore", () => {
     const result = await run(["restore", file], { handler: serverFor({ hasData: false }) });
     expect(result.code).toBe(0);
     expect(result.out).toContain("1 items were re-keyed");
-    const sent = result.calls.find((c) => c.path === "/api/admin/import/batch");
+    const sent = result.calls.find(
+      (c) => c.path === "/api/admin/import/batch" && c.body.items !== undefined,
+    );
     const items = (sent?.body.items ?? []) as { key: string }[];
     expect(items.map((row) => row.key)).toEqual([matchKey("Kiwis"), "egg"]);
   });
@@ -837,7 +854,7 @@ describe("restore", () => {
     const batches = result.calls
       .filter((c) => c.path === "/api/admin/import/batch")
       .map((c) => Object.keys(c.body)[0]);
-    expect(batches).toEqual(["items", "pointers", "purchases"]);
+    expect(batches).toEqual(["stores", "items", "pointers", "purchases"]);
     expect(paths.indexOf("/api/admin/import/finish")).toBeGreaterThan(
       paths.lastIndexOf("/api/admin/import/batch"),
     );
@@ -1066,6 +1083,7 @@ function richRows(): ExportRows {
       },
     ],
     purchases: [{ id: "p1", itemId: "i-eggs", date: "2026-01-02" }],
+    stores: [],
   };
 }
 
@@ -2049,5 +2067,274 @@ describe("an interrupted wipe", () => {
     expect(calls).not.toContain("/api/admin/export");
     expect(result.out).toMatch(/earlier wipe did not finish/);
     expect(existsSync(join(root, "data"))).toBe(false);
+  });
+});
+
+// ======================================================================================================
+// Stores in export and restore (export file version 2)
+// ======================================================================================================
+
+describe("stores in the export, the restore and the wipe safety export", () => {
+  const dataDir = () => join(root, "data", "provisions");
+  const writtenExports = () =>
+    existsSync(dataDir())
+      ? readdirSync(dataDir()).map((name) =>
+          JSON.parse(readFileSync(join(dataDir(), name), "utf8")),
+        )
+      : [];
+
+  test("export writes version 2 with the store rows, and prints their count", async () => {
+    const result = await run(["export"]);
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases, 1 stores to /);
+    const [file] = writtenExports();
+    expect(file.version).toBe(2);
+    expect(file.rows.stores).toEqual(ROWS.stores);
+    // The server was asked for every table, the stores page last.
+    const tables = result.calls
+      .filter((c) => c.path === "/api/admin/export")
+      .map((c) => (c.body.cursor as { table: string }).table);
+    expect(tables).toEqual(["items", "pointers", "adds", "purchases", "stores"]);
+  });
+
+  test("an older server with no stores page still exports: the file has no stores and says 0 stores", async () => {
+    const result = await run(["export"], { handler: serverFor({ noStoresPage: true }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases, 0 stores to /);
+    expect(result.out).not.toMatch(/WARNING/);
+    const [file] = writtenExports();
+    expect(file.version).toBe(2);
+    expect(file.rows.stores).toEqual([]);
+    // The file restores.
+    const restored = await run(["restore", join(dataDir(), readdirSync(dataDir())[0] as string)]);
+    expect(restored.code).toBe(0);
+  });
+
+  test("restore prints the store count, sends the stores first, and sends exactly the file's rows", async () => {
+    const file = exportFileIn(root);
+    const result = await run(["restore", file], { handler: serverFor({ hasData: false }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Restoring 2 items, 1 pointers, 0 adds, 1 purchases, 1 stores\./);
+    const batches = result.calls.filter((c) => c.path === "/api/admin/import/batch");
+    expect(Object.keys(batches[0]?.body ?? {})).toEqual(["stores"]);
+    expect(batches[0]?.body.stores).toEqual(ROWS.stores);
+  });
+
+  test("the safety export before a restore's wipe writes the store rows and counts them", async () => {
+    const file = exportFileIn(root);
+    const result = await run(["restore", file], { handler: serverFor({ hasData: true }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(
+      /exporting it before the wipe[\s\S]*Exported 2 items, 1 pointers, 0 adds, 1 purchases, 1 stores to /,
+    );
+    const [safety] = writtenExports();
+    expect(safety.rows.stores).toEqual(ROWS.stores);
+    // The safety export was taken before the first wipe call.
+    const paths = result.calls.map((c) => c.path);
+    expect(paths.indexOf("/api/admin/export")).toBeLessThan(
+      paths.indexOf("/api/admin/import/begin"),
+    );
+  });
+
+  test("the safety export before an import --wipe writes and counts stores too", async () => {
+    const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+      handler: serverFor({ hasData: true }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Exported 2 items, 1 pointers, 0 adds, 1 purchases, 1 stores to /);
+    expect(writtenExports()[0].rows.stores).toEqual(ROWS.stores);
+  });
+
+  test("a wipe is not started when the safety export of stores would not restore", async () => {
+    // The server hands back a store row the file checks refuse (a name that is not clean).
+    const broken = serverFor({ hasData: true });
+    const result = await run(["restore", exportFileIn(root)], {
+      handler: (call, n) => {
+        const answer = broken(call, n) as { body?: { table?: string; rows?: unknown[] } };
+        if (call.path === "/api/admin/export" && answer.body?.table === "stores") {
+          return { body: { ...answer.body, rows: [{ ...ROWS.stores[0], name: " padded " }] } };
+        }
+        return answer;
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.all).toMatch(/not restorable/);
+    expect(result.calls.some((c) => c.path === "/api/admin/import/begin")).toBe(false);
+  });
+
+  test("a file marked version 3 is refused as newer, before any request", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...written, version: 3 }));
+    const result = await run(["restore", file]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toMatch(
+      /version 3 is newer than this tool reads \(version 2\); update the tool/,
+    );
+  });
+
+  describe("a server from before stores", () => {
+    const withoutStores = () => {
+      const file = exportFileIn(root);
+      const written = JSON.parse(readFileSync(file, "utf8"));
+      written.rows.stores = [];
+      writeFileSync(file, JSON.stringify(written));
+      return file;
+    };
+    const beyondProbe = (calls: { path: string }[]) =>
+      calls.filter(
+        (c) => c.path.startsWith("/api/admin/import/") || c.path === "/api/admin/status",
+      );
+
+    test("restore of a file with stores is refused before the safety export, any wipe or any import request", async () => {
+      const result = await run(["restore", exportFileIn(root)], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/server is older than this tool and cannot hold them/);
+      expect(result.err).toMatch(/deploy the current version first/);
+      expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/export"]);
+      expect(result.calls[0]?.body).toEqual({ cursor: { table: "stores", after: "" } });
+      expect(beyondProbe(result.calls)).toEqual([]);
+      expect(existsSync(dataDir())).toBe(false);
+    });
+
+    test("restore of a file without stores works as before and sends no stores batch", async () => {
+      const result = await run(["restore", withoutStores()], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(0);
+      const batches = result.calls
+        .filter((c) => c.path === "/api/admin/import/batch")
+        .map((c) => Object.keys(c.body));
+      expect(batches).toEqual([["items"], ["pointers"], ["purchases"]]);
+      expect(
+        result.calls.some(
+          (c) =>
+            c.path === "/api/admin/export" &&
+            (c.body.cursor as { table: string }).table === "stores",
+        ),
+      ).toBe(false);
+    });
+
+    test("a server that answers the stores probe with something else is not mistaken for an old one", async () => {
+      const result = await run(["restore", exportFileIn(root)], {
+        handler: () => ({ status: 500, body: { error: "boom" } }),
+        deps: { sleep: async () => {} },
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).not.toMatch(/older than this tool/);
+      expect(beyondProbe(result.calls)).toEqual([]);
+    });
+
+    test("import --wipe never carries store rows, so it is not probed and works as before", async () => {
+      const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(0);
+      expect(
+        result.calls
+          .filter((c) => c.path === "/api/admin/import/batch")
+          .every((c) => !("stores" in c.body)),
+      ).toBe(true);
+    });
+  });
+
+  test("restore of a file with stores probes the stores page once, before the wipe, then proceeds", async () => {
+    const result = await run(["restore", exportFileIn(root)], {
+      handler: serverFor({ hasData: false }),
+    });
+    expect(result.code).toBe(0);
+    const paths = result.calls.map((c) => c.path);
+    const probes = result.calls.filter(
+      (c) =>
+        c.path === "/api/admin/export" && (c.body.cursor as { table: string }).table === "stores",
+    );
+    expect(probes).toHaveLength(1);
+    expect(result.calls.indexOf(probes[0] as (typeof result.calls)[number])).toBeLessThan(
+      paths.indexOf("/api/admin/import/begin"),
+    );
+    expect(paths).toContain("/api/admin/import/finish");
+  });
+
+  test("a version 1 file without stores restores (this is what an older tool wrote)", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    written.version = 1;
+    written.rows.stores = undefined;
+    writeFileSync(file, JSON.stringify(written));
+    const result = await run(["restore", file], { handler: serverFor({ hasData: false }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Restoring 2 items, 1 pointers, 0 adds, 1 purchases, 0 stores\./);
+    const batches = result.calls
+      .filter((c) => c.path === "/api/admin/import/batch")
+      .map((c) => Object.keys(c.body)[0]);
+    expect(batches).toEqual(["items", "pointers", "purchases"]);
+  });
+
+  test("a version 1 file that has a stores key, and a version 2 file without one, are refused before any request", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...written, version: 1 }));
+    const v1 = await run(["restore", file]);
+    expect(v1.code).toBe(1);
+    expect(v1.calls).toEqual([]);
+    expect(v1.err).toMatch(/not valid \(rows\.stores\)/);
+
+    written.rows.stores = undefined;
+    writeFileSync(file, JSON.stringify(written));
+    const v2 = await run(["restore", file]);
+    expect(v2.code).toBe(1);
+    expect(v2.calls).toEqual([]);
+    expect(v2.err).toMatch(/not valid \(rows\.stores\)/);
+  });
+
+  test("a restore file with a store name that clashes with another is refused before any request", async () => {
+    const file = exportFileIn(root);
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    written.rows.stores = [ROWS.stores[0], { ...ROWS.stores[0], id: "s2", name: "corner shop" }];
+    writeFileSync(file, JSON.stringify(written));
+    const result = await run(["restore", file]);
+    expect(result.code).toBe(1);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toMatch(/not valid \(rows\.stores\[0\]\.name\)/);
+    expect(result.all).not.toMatch(/corner/i);
+  });
+
+  test("check names store problems by kind and row ID, and follows the stores phase to the end", async () => {
+    const phases = ["items", "keys", "pointers", "adds", "purchases", "stores", "changes"];
+    const result = await run(["check"], {
+      handler: ({ body }) => {
+        const cursor = body.cursor as { phase: string };
+        const at = phases.indexOf(cursor.phase);
+        const next = phases[at + 1];
+        const stores = cursor.phase === "stores";
+        return {
+          body: {
+            phase: cursor.phase,
+            checked: stores ? 3 : 1,
+            counts: stores
+              ? { "store-malformed": 1, "store-name-duplicate": 2, "store-row-limit": 1 }
+              : {},
+            ids: stores
+              ? {
+                  "store-malformed": ["s-bad"],
+                  "store-name-duplicate": ["s-a", "s-b"],
+                  "store-row-limit": ["stores"],
+                }
+              : {},
+            next: next === undefined ? null : { phase: next, after: "" },
+          },
+        };
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/Checked 9 rows: 4 violations/);
+    expect(result.out).toMatch(/store-malformed: 1 \(ids: s-bad\)/);
+    expect(result.out).toMatch(/store-name-duplicate: 2 \(ids: s-a, s-b\)/);
+    expect(result.out).toMatch(/store-row-limit: 1 \(ids: stores\)/);
+    const asked = result.calls.map((c) => (c.body.cursor as { phase: string }).phase);
+    expect(asked).toEqual(phases);
   });
 });
