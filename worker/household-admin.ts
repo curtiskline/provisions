@@ -29,7 +29,9 @@ import {
   keyEntryKinds,
   pointerRowKinds,
   purchaseRowKinds,
+  STORE_TABLE_ID,
   storeRowKinds,
+  storeSetKinds,
   type ViolationKind,
   ViolationTally,
 } from "../shared/invariants.ts";
@@ -644,6 +646,8 @@ export function checkPage(
   } else if (cursor.phase === "stores") {
     const page = admin.storePage(cursor.after, size);
     more = page.more;
+    // The whole-table limits are checked once, on the first page, not once per row.
+    if (cursor.after === "") tally.flagAll(storeSetKinds(lookups), STORE_TABLE_ID);
     for (const row of page.rows) {
       checked += 1;
       last = row.id;

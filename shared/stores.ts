@@ -6,6 +6,7 @@
 // with no store rows has exactly the three, and a phone and the server need no agreement beyond
 // this file.
 
+import { cleanName } from "./items.ts";
 import type { ItemRow, StoreRow } from "./model.ts";
 import { replaceControlCharacters } from "./value-rules.ts";
 import type { ListLine } from "./views.ts";
@@ -34,23 +35,39 @@ export const isBuiltinStoreId = (id: string): boolean => BUILTIN_BY_ID.has(id);
 
 export const builtinStore = (id: string): BuiltinStore | undefined => BUILTIN_BY_ID.get(id);
 
+// Unicode format characters (zero-width spaces, soft hyphens, direction marks...): invisible, so
+// two names that differ only by them would look identical.
+const FORMAT_CHARACTERS = /\p{Cf}/gu;
+// The two joiners are format characters that some scripts and emoji sequences need, so a stored
+// name keeps them (the comparison key does not).
+const FORMAT_CHARACTERS_EXCEPT_JOINERS = /(?![\u200C\u200D])\p{Cf}/gu;
+const HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+
 /**
- * A store name as typed, cleaned: control characters become spaces and whitespace collapses
- * (what item names get). Returns null when it is not a string, is empty once cleaned, or is longer
- * than MAX_STORE_NAME_LENGTH characters once cleaned.
+ * A store name as typed, cleaned the way an item name is (control characters become spaces, then
+ * `cleanName` collapses whitespace and trims), and also without format characters other than the
+ * joiners U+200C and U+200D. Returns null when it is not a string, has no letter or digit once
+ * cleaned (so empty, or only symbols or invisible characters), or is longer than
+ * MAX_STORE_NAME_LENGTH characters once cleaned.
+ *
+ * Unlike an item name, the length limit applies to the cleaned name, not the text as typed.
  */
 export function cleanStoreName(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const name = replaceControlCharacters(value).replace(/\s+/g, " ").trim();
-  if (name === "" || name.length > MAX_STORE_NAME_LENGTH) return null;
+  const name = cleanName(
+    replaceControlCharacters(value.replace(FORMAT_CHARACTERS_EXCEPT_JOINERS, "")),
+  );
+  if (!HAS_LETTER_OR_DIGIT.test(name) || name.length > MAX_STORE_NAME_LENGTH) return null;
   return name;
 }
 
 /**
- * What two store names are compared by: the cleaned name, NFKC-normalised and lower-cased. Not the
- * item match key, which folds plurals ("Targets" and "Target" are different stores).
+ * What two store names are compared by: the name without any format character (joiners too),
+ * NFKC-normalised and lower-cased. Not the item match key, which folds plurals ("Targets" and
+ * "Target" are different stores).
  */
-export const storeNameKey = (name: string): string => name.normalize("NFKC").toLowerCase();
+export const storeNameKey = (name: string): string =>
+  name.replace(FORMAT_CHARACTERS, "").normalize("NFKC").toLowerCase();
 
 /** A store that is live: a built-in under its current name, or a custom store not removed. */
 export interface LiveStore {

@@ -11,7 +11,7 @@
 // per item.
 
 import { resolveId } from "./items.ts";
-import type { AddRow, ItemRow, PointerRow, StoreRow } from "./model.ts";
+import type { AddRow, ItemRow, PointerRow } from "./model.ts";
 import { matchKey } from "./normalize.ts";
 import { parseEntry } from "./parse-entry.ts";
 import { purchase, standingChecks, status } from "./status.ts";
@@ -28,8 +28,6 @@ export interface ViewInput {
   items: ItemRow[];
   pointers: PointerRow[];
   importedPurchases: ImportedPurchase[];
-  /** Store rows (see shared/stores.ts). Optional: only the views that group by store read them. */
-  stores?: StoreRow[];
 }
 
 /**

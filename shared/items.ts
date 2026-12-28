@@ -172,10 +172,7 @@ export function applyCombine(store: Store, op: CombineOp): ApplyResult {
   // The store works the same way (a missing stamp compares as ""): unset loses to set, and if
   // neither has one the survivor has none.
   const sourceStoreStamp = source.storeStamp ?? "";
-  const takeStore =
-    source.storeId !== undefined &&
-    sourceStoreStamp !== "" &&
-    sourceStoreStamp > (target.storeStamp ?? "");
+  const takeStore = source.storeId !== undefined && sourceStoreStamp > (target.storeStamp ?? "");
   const moved = itemKeys(source);
   const merged: ItemRow = {
     ...target,

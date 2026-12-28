@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { checkWholeSet, type InvariantLookups, type Violation } from "../../shared/invariants.ts";
-import { MAX_LIVE_STORES, MAX_STORE_ROWS } from "../../shared/limits.ts";
+import { MAX_CUSTOM_STORE_ROWS, MAX_LIVE_STORES } from "../../shared/limits.ts";
 import type { ItemRow, StoreRow } from "../../shared/model.ts";
 import { matchKey } from "../../shared/normalize.ts";
 import type { Op } from "../../shared/ops.ts";
@@ -157,6 +157,54 @@ describe("the built-in stores and the helpers", () => {
     expect(cleanStoreName(7)).toBeNull();
     // The limit is on the cleaned name, so spaces that collapse do not count.
     expect(cleanStoreName(`${"x".repeat(38)}  \t  y`)).toBe(`${"x".repeat(38)} y`);
+  });
+
+  it("a name of invisible or format characters only has nothing to show and is refused", () => {
+    expect(cleanStoreName("\u200B\u200B")).toBeNull();
+    expect(cleanStoreName("\u200B \u00AD \uFEFF")).toBeNull();
+    expect(cleanStoreName("\u200C\u200D")).toBeNull();
+    // No letter or digit: symbols alone are refused too, but a digit alone is a name.
+    expect(cleanStoreName("!!! --- \u{1F6D2}")).toBeNull();
+    expect(cleanStoreName("7")).toBe("7");
+    expect(cleanStoreName("\u00E9")).toBe("\u00E9");
+  });
+
+  it("drops format characters from the stored name except the two joiners", () => {
+    expect(cleanStoreName("Target\u200B")).toBe("Target");
+    expect(cleanStoreName("Tar\u00ADget")).toBe("Target");
+    expect(cleanStoreName("\uFEFFCorner\u2060 Shop")).toBe("Corner Shop");
+    // Emoji joined by U+200D, with letters, is kept intact; so is U+200C.
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467} Market";
+    expect(cleanStoreName(family)).toBe(family);
+    expect(cleanStoreName("a\u200Cb")).toBe("a\u200Cb");
+    // The limit is measured after cleaning: forty letters plus invisible characters is fine.
+    const padded = `${"x\u200B".repeat(MAX_STORE_NAME_LENGTH)}`;
+    expect(cleanStoreName(padded)).toBe("x".repeat(MAX_STORE_NAME_LENGTH));
+    expect(cleanStoreName(`${padded}x`)).toBeNull();
+    // What the reducer can store cleans to itself.
+    for (const typed of ["Target\u200B", family, "  a\u200Cb  c ", "x\u00AD y"]) {
+      const cleaned = cleanStoreName(typed) as string;
+      expect(cleanStoreName(cleaned)).toBe(cleaned);
+    }
+  });
+
+  it("the name key ignores every format character, joiners included", () => {
+    expect(storeNameKey("Target\u200B")).toBe(storeNameKey("Target"));
+    expect(storeNameKey("Tar\u00ADget")).toBe("target");
+    expect(storeNameKey("a\u200Db\u200Cc")).toBe("abc");
+  });
+
+  it("an add or rename to a name with no letter or digit is invalid, as an empty one is", () => {
+    for (const bad of ["\u200B\u200B", "\u200C", "!!!", ""]) {
+      for (const next of [
+        op.storeAdd(A, at(1), "corner", bad),
+        op.storeRename(A, at(1), TARGET, bad),
+      ]) {
+        const store = new MemoryStore();
+        expect(() => applyOp(store, next), JSON.stringify(bad)).toThrow(InvalidOperationError);
+        expect(store.listStores()).toEqual([]);
+      }
+    }
   });
 
   it("an item with no store, an unknown store and a removed store all read as the default", () => {
@@ -747,6 +795,7 @@ describe("not applied (nothing written)", () => {
     const before = JSON.stringify(store.snapshot());
     expect(notApplied(run(store, op.storeAdd(A, at(90), "one-more", "One More")))).toMatchObject({
       reason: "store-limit",
+      limit: "live",
     });
     expect(JSON.stringify(store.snapshot())).toBe(before);
     run(store, op.storeRemove(A, at(91), "s-0"));
@@ -759,29 +808,62 @@ describe("not applied (nothing written)", () => {
     for (let n = 0; n < MAX_LIVE_STORES - 2; n++)
       run(store, op.storeAdd(A, at(2 + n), `s-${n}`, `Store ${n}`));
     expect(liveStores(store.listStores())).toHaveLength(MAX_LIVE_STORES);
-    expect(notApplied(run(store, op.storeAdd(A, at(90), "x", "X"))).reason).toBe("store-limit");
+    expect(notApplied(run(store, op.storeAdd(A, at(90), "x", "X")))).toMatchObject({
+      reason: "store-limit",
+      limit: "live",
+    });
   });
 
-  it("the row cap counts removed stores, and also stops the first rename or removal of a built-in", () => {
+  it("the row cap counts only custom rows: add/remove cycles fill it, built-ins are never refused, 30 live stores is still 'live'", () => {
     const store = new MemoryStore();
-    for (let n = 0; n < MAX_STORE_ROWS; n++) {
-      run(store, op.storeAdd(A, at(n * 2), `s-${n}`, `Store ${n}`));
-      run(store, op.storeRemove(A, at(n * 2 + 1), `s-${n}`));
+    // Built-in rows exist before the cycles, and must not use up any of the custom rows.
+    run(store, op.storeRename(A, at(0), GROCERY, "Supermarket"));
+    run(store, op.storeRemove(A, at(1), DRUGSTORE));
+    for (let n = 0; n < MAX_CUSTOM_STORE_ROWS; n++) {
+      const added = run(store, op.storeAdd(A, at(10 + n * 2), `s-${n}`, `Store ${n}`));
+      expect(added.outcome, `add ${n}`).toBe("applied");
+      run(store, op.storeRemove(A, at(11 + n * 2), `s-${n}`));
     }
-    expect(store.listStores()).toHaveLength(MAX_STORE_ROWS);
-    expect(liveStores(store.listStores())).toHaveLength(3);
+    expect(store.listStores()).toHaveLength(MAX_CUSTOM_STORE_ROWS + 2);
+    expect(names(store)).toEqual(["Supermarket", "Target"]);
+    const base = 10 + MAX_CUSTOM_STORE_ROWS * 2;
     const before = JSON.stringify(store.snapshot());
-    for (const next of [
-      op.storeAdd(A, at(900), "fresh", "Fresh"),
-      op.storeRename(A, at(901), TARGET, "Costco"),
-      op.storeRemove(A, at(902), DRUGSTORE),
-    ]) {
-      expect(notApplied(run(store, next)).reason).toBe("store-limit");
-    }
+    expect(notApplied(run(store, op.storeAdd(A, at(base), "fresh", "Fresh")))).toMatchObject({
+      reason: "store-limit",
+      limit: "rows",
+    });
     expect(JSON.stringify(store.snapshot())).toBe(before);
-    // Rows that already exist can still change: no new row is needed.
-    expect(run(store, op.storeRename(A, at(903), "s-0", "Renamed")).outcome).toBe("applied");
-    expect(store.listStores()).toHaveLength(MAX_STORE_ROWS);
+    // At the cap, the default store can still be renamed and a built-in removed.
+    expect(run(store, op.storeRename(A, at(base + 1), GROCERY, "Market")).outcome).toBe("applied");
+    expect(run(store, op.storeRemove(A, at(base + 2), TARGET)).outcome).toBe("applied");
+    expect(names(store)).toEqual(["Market"]);
+    expect(store.listStores()).toHaveLength(MAX_CUSTOM_STORE_ROWS + 3);
+    // A row that already exists can still change, and the cap still refuses a new custom row.
+    expect(run(store, op.storeRename(A, at(base + 3), "s-0", "Renamed")).outcome).toBe("applied");
+    expect(notApplied(run(store, op.storeAdd(A, at(base + 4), "again", "Again")))).toMatchObject({
+      limit: "rows",
+    });
+  });
+
+  it("a household at 30 live stores is refused with limit live, even with room in the rows", () => {
+    const store = new MemoryStore();
+    for (let n = 0; n < MAX_LIVE_STORES - 3; n++)
+      run(store, op.storeAdd(A, at(n), `s-${n}`, `S ${n}`));
+    expect(notApplied(run(store, op.storeAdd(A, at(90), "more", "More")))).toMatchObject({
+      reason: "store-limit",
+      limit: "live",
+    });
+  });
+
+  it("a name that looks like another store's by invisible characters alone is the same store name", () => {
+    for (const lookalike of ["Target\u200B", "Tar\u00ADget", "TAR\u200DGET"]) {
+      const store = new MemoryStore();
+      expect(notApplied(run(store, op.storeAdd(A, at(1), "t", lookalike)))).toMatchObject({
+        reason: "store-name-taken",
+        ownerStoreId: TARGET,
+      });
+      expect(store.getStore("t")).toBeUndefined();
+    }
   });
 
   it("is repeatable: the same refused operation is refused again with the same reason", () => {
@@ -1050,15 +1132,21 @@ describe("the data invariants about stores", () => {
     expect(problems([], [good, free])).toEqual([]);
   });
 
-  it("the row cap counts removed stores, and the live cap counts the built-ins", () => {
-    const removed = Array.from({ length: MAX_STORE_ROWS + 1 }, (_, n) =>
+  it("the row cap counts removed custom stores, not built-in rows, and the live cap counts the built-ins; each is reported once", () => {
+    const removed = Array.from({ length: MAX_CUSTOM_STORE_ROWS + 1 }, (_, n) =>
       row(`r-${n}`, `Removed ${n}`, { nameStamp: stamp(1), removedStamp: stamp(2) }),
     );
-    expect(new Set(kinds(problems([], removed)))).toEqual(new Set(["store-row-limit"]));
+    // One violation for the whole table, not one per row.
+    expect(kinds(problems([], removed))).toEqual(["store-row-limit"]);
+    expect(problems([], removed)[0]?.ids).toEqual(["stores"]);
+    const builtinRows = BUILTIN_STORES.map((b) =>
+      row(b.id, b.name, { nameStamp: "", removedStamp: stamp(2) }),
+    );
+    expect(problems([], [...removed.slice(1), ...builtinRows.slice(1)])).toEqual([]);
     const live = Array.from({ length: MAX_LIVE_STORES - 2 }, (_, n) =>
       row(`l-${n}`, `Live ${n}`, { nameStamp: stamp(1) }),
     );
-    expect(new Set(kinds(problems([], live)))).toEqual(new Set(["store-live-limit"]));
+    expect(kinds(problems([], live))).toEqual(["store-live-limit"]);
     expect(problems([], live.slice(1))).toEqual([]);
   });
 

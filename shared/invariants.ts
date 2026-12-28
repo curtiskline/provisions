@@ -11,11 +11,17 @@
 // print. This file has no test-runner and no platform imports.
 
 import { itemKeys, resolveId } from "./items.ts";
-import { MAX_LIVE_STORES, MAX_STORE_ROWS } from "./limits.ts";
+import { MAX_CUSTOM_STORE_ROWS, MAX_LIVE_STORES } from "./limits.ts";
 import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "./model.ts";
 import { matchKey } from "./normalize.ts";
 import type { WireTable } from "./protocol.ts";
-import { builtinStore, cleanStoreName, DEFAULT_STORE_ID, liveStores } from "./stores.ts";
+import {
+  builtinStore,
+  cleanStoreName,
+  DEFAULT_STORE_ID,
+  isBuiltinStoreId,
+  liveStores,
+} from "./stores.ts";
 import { isValidId, isValidStamp } from "./value-rules.ts";
 
 export type ViolationKind =
@@ -68,7 +74,7 @@ export interface InvariantLookups {
   pointerTarget(id: string): string | undefined;
   /** The item that owns a match key in the key index. */
   keyOwner(key: string): string | undefined;
-  /** Every store row (the table is at most MAX_STORE_ROWS rows). Leave out to skip the checks that need the whole set. */
+  /** Every store row (the table is at most MAX_CUSTOM_STORE_ROWS plus the built-ins). Leave out to skip the checks that need the whole set. */
   stores?(): StoreRow[];
   /** Whether the change index holds an entry for this row. Leave out to skip those checks. */
   hasChange?(table: WireTable, id: string): boolean;
@@ -112,8 +118,8 @@ export function itemRowKinds(item: ItemRow, l: InvariantLookups): ViolationKind[
 }
 
 /**
- * A store row: well formed, the default store never removed, no other live store with the same name
- * key, and the row and live-store limits. The last three need every row (`l.stores`).
+ * A store row: well formed, the default store never removed, and no other live store with the same
+ * name key (which needs every row, `l.stores`). The household-wide limits are `storeSetKinds`.
  */
 export function storeRowKinds(row: StoreRow, l: InvariantLookups): ViolationKind[] {
   const kinds: ViolationKind[] = [];
@@ -138,12 +144,29 @@ export function storeRowKinds(row: StoreRow, l: InvariantLookups): ViolationKind
     if (mine !== undefined && live.some((s) => s.id !== row.id && s.nameKey === mine.nameKey)) {
       kinds.push("store-name-duplicate");
     }
-    if (all.length > MAX_STORE_ROWS) kinds.push("store-row-limit");
-    if (live.length > MAX_LIVE_STORES) kinds.push("store-live-limit");
   }
   if (noChange("store", l, row.id)) kinds.push("store-no-change-entry");
   return kinds;
 }
+
+/**
+ * The violations of the store table as a whole: too many custom rows (built-in stores' rows do not
+ * count) or too many live stores. They belong to no one row, so the caller asks ONCE per check and
+ * flags the result under one ID, not once per row. Empty when `l.stores` is left out.
+ */
+export function storeSetKinds(l: InvariantLookups): ViolationKind[] {
+  const all = l.stores?.();
+  if (all === undefined) return [];
+  const kinds: ViolationKind[] = [];
+  if (all.filter((row) => !isBuiltinStoreId(row.id)).length > MAX_CUSTOM_STORE_ROWS) {
+    kinds.push("store-row-limit");
+  }
+  if (liveStores(all).length > MAX_LIVE_STORES) kinds.push("store-live-limit");
+  return kinds;
+}
+
+/** The ID the whole-table store violations are reported under. */
+export const STORE_TABLE_ID = "stores";
 
 /** A key-index entry: the item it names must exist and list the key. */
 export function keyEntryKinds(
@@ -246,6 +269,7 @@ export function checkWholeSet(
   const stores = set.stores;
   const lookups: InvariantLookups =
     stores !== undefined && l.stores === undefined ? { ...l, stores: () => [...stores] } : l;
+  if (stores !== undefined) tally.flagAll(storeSetKinds(lookups), STORE_TABLE_ID);
   for (const row of stores ?? []) tally.flagAll(storeRowKinds(row, lookups), row.id);
   for (const item of set.items) tally.flagAll(itemRowKinds(item, l), item.id);
   for (const entry of set.keyEntries ?? []) tally.flagAll(keyEntryKinds(entry, l), entry.itemId);

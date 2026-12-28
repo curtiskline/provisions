@@ -177,7 +177,7 @@ export class HouseholdStore implements ServerStore {
     );
   }
 
-  /** Every store row. The reducer keeps the table at MAX_STORE_ROWS, so this is a small read. */
+  /** Every store row. The reducer keeps the table at MAX_CUSTOM_STORE_ROWS plus the built-ins, so this is a small read. */
   listStores(): StoreRow[] {
     return this.all<{ data: string }>("SELECT data FROM stores ORDER BY id").map((row) =>
       parseJson<StoreRow>(row.data, "store"),

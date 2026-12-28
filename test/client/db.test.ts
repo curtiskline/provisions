@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildRequest } from "../../shared/client-merge.ts";
 import { formatStamp } from "../../shared/clock.ts";
 import type { Op } from "../../shared/ops.ts";
+import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
 import { openDisk, SCHEMA_VERSION, StoreError } from "../../src/data/db.ts";
 import { requestPersistence } from "../../src/data/device.ts";
 import { LocalStore } from "../../src/data/store.ts";
@@ -349,6 +351,11 @@ describe("upgrading from version 1 (before stores)", () => {
         .items.map((item) => item.name)
         .sort(),
     ).toEqual(["Eggs", "Milk"]);
+    // The upgraded phone's next sync carries the queued operation, under the current protocol.
+    const request = buildRequest(store, { deviceId: store.getDeviceId() });
+    expect(request.operations.map((sent) => sent.id)).toEqual([queued.id]);
+    expect(request.protocol).toBe(PROTOCOL_VERSION);
+    expect(request.cursor).toBe(7);
     await store.close();
 
     const db = await rawOpen(name);

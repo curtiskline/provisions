@@ -5,7 +5,7 @@ import type { AddRow, ItemRow, PointerRow, StoreRow } from "./model.ts";
  * Durable Object uses indexed SQL, the phone an in-memory map. The reducer
  * never needs the whole data set: every method is a lookup by ID or key, the
  * one indexed reverse lookup `pointersTo`, or `listStores` (a table of at most
- * MAX_STORE_ROWS rows).
+ * MAX_CUSTOM_STORE_ROWS rows plus the built-ins).
  * Implementations must return values the caller may not mutate in place
  * (or copies); the reducer never mutates what it reads.
  */
@@ -41,7 +41,7 @@ export interface Store {
   getStore(id: string): StoreRow | undefined;
   putStore(row: StoreRow): void;
   /**
-   * Every store row. The table is at most MAX_STORE_ROWS rows, so a full list is fine; the
+   * Every store row. The table is at most MAX_CUSTOM_STORE_ROWS rows plus the built-ins, so a full list is fine; the
    * name and limit checks read it.
    */
   listStores(): StoreRow[];

@@ -8,13 +8,17 @@
 //  1. Two phones add or rename stores to the same name key: the first to arrive keeps it and the
 //     other is "not applied" (store-name-taken).
 //  2. A name freed by a removal and then taken: whichever arrives first decides.
-//  3. The limits (MAX_LIVE_STORES, MAX_STORE_ROWS) refuse whichever operation arrives past them.
-// A rename of a store that has been removed is still stored (so remove-then-rename and
-// rename-then-remove leave the same row) but it is not live, so it can neither collide nor be
-// refused for a limit.
+//  3. The limits (MAX_LIVE_STORES, MAX_CUSTOM_STORE_ROWS) refuse whichever store-add arrives past
+//     them. Renaming or removing a store never adds a live store, and a built-in store's row never
+//     counts toward the row limit, so those are never refused for a limit.
+// A rename of a store that has been removed is stored without a name-taken check, because a removed
+// store is not live and its name is never shown. So remove-then-rename always stores the new name,
+// while rename-then-remove can have the rename refused (name taken, while the store was still
+// live) and the final row then keeps the old name. That is fine: the server applies operations in
+// arrival order and is the only authority.
 
 import { resolveItem } from "./items.ts";
-import { MAX_LIVE_STORES, MAX_STORE_ROWS } from "./limits.ts";
+import { MAX_CUSTOM_STORE_ROWS, MAX_LIVE_STORES } from "./limits.ts";
 import type { ItemRow, StoreRow } from "./model.ts";
 import type { SetStoreOp, StoreAddOp, StoreRemoveOp, StoreRenameOp } from "./ops.ts";
 import { type ApplyResult, fail, isString, result } from "./result.ts";
@@ -69,8 +73,11 @@ export function applyStoreAdd(store: Store, op: StoreAddOp): ApplyResult {
       ownerStoreId: owner.id,
     };
   }
-  if (live.length >= MAX_LIVE_STORES || rows.length >= MAX_STORE_ROWS) {
-    return { outcome: "not-applied", changed: [], reason: "store-limit" };
+  if (live.length >= MAX_LIVE_STORES) {
+    return { outcome: "not-applied", changed: [], reason: "store-limit", limit: "live" };
+  }
+  if (rows.filter((row) => !isBuiltinStoreId(row.id)).length >= MAX_CUSTOM_STORE_ROWS) {
+    return { outcome: "not-applied", changed: [], reason: "store-limit", limit: "rows" };
   }
   store.putStore({ id: storeId, name, nameStamp: op.stamp, removedStamp: null });
   return result([{ table: "store", id: storeId }]);
@@ -104,9 +111,6 @@ export function applyStoreRename(store: Store, op: StoreRenameOp): ApplyResult {
         ownerStoreId: owner.id,
       };
     }
-    if (stored === undefined && rows.length >= MAX_STORE_ROWS) {
-      return { outcome: "not-applied", changed: [], reason: "store-limit" };
-    }
   }
   store.putStore({ ...current, name, nameStamp: op.stamp });
   return result([{ table: "store", id: storeId }]);
@@ -119,9 +123,6 @@ export function applyStoreRemove(store: Store, op: StoreRemoveOp): ApplyResult {
   const builtin = builtinStore(storeId);
   if (stored === undefined) {
     if (builtin === undefined) return result([]);
-    if (store.listStores().length >= MAX_STORE_ROWS) {
-      return { outcome: "not-applied", changed: [], reason: "store-limit" };
-    }
     store.putStore({ id: storeId, name: builtin.name, nameStamp: "", removedStamp: op.stamp });
     return result([{ table: "store", id: storeId }]);
   }

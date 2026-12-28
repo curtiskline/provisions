@@ -686,4 +686,22 @@ describe("logging", () => {
     expect(line.device).toBe("device-w");
     expect(JSON.stringify(line)).not.toContain("Secret");
   });
+
+  test("the four store operations are logged under their own type, not as other", () => {
+    const request = syncRequest("epoch", {
+      operations: [
+        op.setStore(A, NOW, "i", "s"),
+        op.storeAdd(A, NOW, "s", "Corner Shop"),
+        op.storeRename(A, NOW, "s", "Corner Market"),
+        op.storeRemove(A, NOW, "s"),
+      ],
+    });
+    const line = syncLogLine(request, { kind: "server-problem", reason: "importing" });
+    expect(line.types).toEqual({
+      "set-store": 1,
+      "store-add": 1,
+      "store-rename": 1,
+      "store-remove": 1,
+    });
+  });
 });

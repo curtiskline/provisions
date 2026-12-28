@@ -146,8 +146,9 @@ export class Phone {
   }
 
   viewRows(): Rows {
-    const { adds, items, pointers, stores } = this.view().input();
-    return { adds, items, pointers, stores };
+    const view = this.view();
+    const { adds, items, pointers } = view.input();
+    return { adds, items, pointers, stores: view.store.listStores() };
   }
 
   line(name: string): Line | undefined {

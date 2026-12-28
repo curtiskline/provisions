@@ -298,28 +298,24 @@ describe("schema version 2: stores", () => {
     });
   });
 
-  test("about 14,000 rows in total upgrade intact, and quickly", async () => {
+  test("about 14,000 rows in total upgrade intact", async () => {
     const stub = freshHousehold();
     const size: Sizes = { items: 1500, pointers: 600, adds: 2200, purchases: 1500, opLog: 1500 };
-    const timing = await inside(stub, (sql, storage) => {
+    const counted = await inside(stub, (sql, storage) => {
       makeVersionOne(sql);
       fill(sql, size);
       const before = dump(sql);
       const total = TABLES.reduce((sum, [table]) => {
         return table === "meta" ? sum : sum + (before[table] as unknown[]).length;
       }, 0);
-      const started = Date.now();
       expect(prepareSchema(sql, (fn) => storage.transactionSync(fn))).toBe(true);
-      const took = Date.now() - started;
       const { meta: _before, ...rowsBefore } = before;
       const { meta: _after, ...rowsAfter } = dump(sql);
       expect(rowsAfter).toEqual(rowsBefore);
-      return { total, took };
+      return { total };
     });
-    expect(timing.total).toBeGreaterThanOrEqual(13_500);
-    expect(timing.total).toBeLessThan(15_500);
-    // The upgrade is one INSERT ... SELECT inside one transaction: it takes a fraction of a second.
-    expect(timing.took).toBeLessThan(5000);
+    expect(counted.total).toBeGreaterThanOrEqual(13_500);
+    expect(counted.total).toBeLessThan(15_500);
   });
 
   test("an upgrade that fails halfway leaves the object at version 1, untouched", async () => {

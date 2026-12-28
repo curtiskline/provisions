@@ -152,7 +152,7 @@ function storedOutcome(result: ApplyResult): StoredOutcome {
       case "store-name-taken":
         return { status: "not-applied", reason: result.reason, ownerStoreId: result.ownerStoreId };
       case "store-limit":
-        return { status: "not-applied", reason: result.reason };
+        return { status: "not-applied", reason: result.reason, limit: result.limit };
     }
   }
   return { status: "applied" };

@@ -652,7 +652,8 @@ describe("replay over rows that already hold the operation's effect (applied but
       stores: byId(state.listStores()),
     });
     state.enqueue(replayed);
-    const input = buildView(state).input();
+    const built = buildView(state);
+    const input = { ...built.input(), stores: built.store.listStores() };
     const view = JSON.stringify({
       adds: byId(input.adds),
       items: byId(input.items),
@@ -747,8 +748,13 @@ describe("stores in the phone's merge and view", () => {
     expect(state.getStore("corner")).toMatchObject({ name: "Corner Shop", removedStamp: null });
     state.enqueue(op.storeRename(A, at(5), "corner", "Corner Market"));
     state.enqueue(op.storeRename(A, at(6), "builtin-target", "Costco"));
-    const view = buildView(state).input();
-    expect(view.stores.map((r) => [r.id, r.name]).sort()).toEqual([
+    const view = buildView(state).store;
+    expect(
+      view
+        .listStores()
+        .map((r) => [r.id, r.name])
+        .sort(),
+    ).toEqual([
       ["builtin-target", "Costco"],
       ["corner", "Corner Market"],
     ]);
@@ -825,7 +831,44 @@ describe("stores in the phone's merge and view", () => {
     const { response } = round();
     expect(ok(response).outcomes[0]).toMatchObject({ status: "already-applied" });
     expect(state.getMarks()).toHaveLength(1);
-    expect(state.getMarks()[0]).toMatchObject({ outcome: "not-applied", reason: "store-limit" });
+    expect(state.getMarks()[0]).toMatchObject({
+      outcome: "not-applied",
+      reason: "store-limit",
+      limit: "live",
+    });
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("a store-limit refusal is understood whatever its limit says, and the mark carries it", () => {
+    const { state, server } = rig();
+    const queued = op.storeAdd(A, at(1), "one", "One");
+    state.enqueue(queued);
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const future = {
+      opId: queued.id,
+      status: "not-applied",
+      reason: "store-limit",
+      limit: "something-new",
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [future] })).toMatchObject({ kind: "ok" });
+    expect(state.getMarks()[0]).toMatchObject({ reason: "store-limit", limit: "something-new" });
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("a not-applied outcome with no reason is an item name-taken refusal, as it was before reasons", () => {
+    const { state, server } = rig();
+    const queued = op.rename(A, at(1), "item-milk", "Oat milk");
+    state.enqueue(queued);
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const old = {
+      opId: queued.id,
+      status: "not-applied",
+      ownerItemId: "item-oat",
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [old] })).toMatchObject({ kind: "ok" });
+    expect(state.getMarks()).toEqual([
+      { opId: queued.id, op: queued, outcome: "not-applied", ownerItemId: "item-oat" },
+    ]);
     expect(state.getQueue()).toEqual([]);
   });
 
@@ -851,6 +894,30 @@ describe("stores in the phone's merge and view", () => {
     expect(mergeResponse(state, { ...real, outcomes: [wrapped] })).toEqual({
       kind: "update-required",
     });
+  });
+
+  it("an outcome of a status this version does not know, direct or wrapped, changes nothing", () => {
+    const { state, server } = rig();
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const queuedId = state.getQueue()[0]?.id as string;
+    const direct = { opId: queuedId, status: "some-future-status" };
+    const wrapped = {
+      opId: queuedId,
+      status: "already-applied",
+      original: { status: "some-future-status" },
+    };
+    for (const outcome of [direct, wrapped]) {
+      expect(
+        mergeResponse(state, {
+          ...real,
+          outcomes: [outcome as unknown as SyncOk["outcomes"][number]],
+        }),
+      ).toEqual({ kind: "update-required" });
+      expect(state.getStatus()).toBe("update-required");
+      expect(state.getQueue()).toHaveLength(1);
+      expect(state.getCursor()).toBe(0);
+    }
   });
 });
 

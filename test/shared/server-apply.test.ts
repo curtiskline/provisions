@@ -364,11 +364,12 @@ describe("deduplication by operation ID", () => {
       opId: over.id,
       status: "not-applied",
       reason: "store-limit",
+      limit: "live",
     });
     expect(serve(store, [over]).outcomes[0]).toEqual({
       opId: over.id,
       status: "already-applied",
-      original: { status: "not-applied", reason: "store-limit" },
+      original: { status: "not-applied", reason: "store-limit", limit: "live" },
     });
   });
 
