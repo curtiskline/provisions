@@ -15,6 +15,7 @@ import V2_EXPORT from "../fixtures/v2/export.json?raw";
 import {
   admin,
   adminJson,
+  batchesOf,
   exportRows,
   inHousehold,
   pullEverything,
@@ -170,6 +171,108 @@ describe("store rows in an import batch", () => {
     // Exactly the limit is fine.
     await adminJson("/import/batch", { stores: rest.slice(0, rest.length - 1) });
     expect(await tableCount(theHousehold(), "stores")).toBe(MAX_CUSTOM_STORE_ROWS + 1);
+  });
+});
+
+describe("resuming a restore that has stores", () => {
+  const storeChanges = (id: string) =>
+    inHousehold(
+      theHousehold(),
+      (sql) =>
+        sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM changes WHERE table_name = 'store' AND row_id = ?",
+            id,
+          )
+          .one().n,
+    );
+
+  test("a store stored without its change entry is repaired when the batch is sent again, and a phone gets it once", async () => {
+    await adminJson("/import/begin");
+    const stores = [storeOf("s-corner", "Corner Shop"), storeOf("builtin-target", "Costco")];
+    await adminJson("/import/batch", { stores });
+    // The planted fault: the row is there, its change entry is not.
+    await inHousehold(theHousehold(), (sql) => {
+      sql.exec("DELETE FROM changes WHERE table_name = 'store' AND row_id = 's-corner'");
+    });
+    expect(await runCheck()).toMatchObject({ "store-no-change-entry": 1 });
+    const before = await storeRows();
+    const again = await adminJson<{
+      counts: { stores: number; unchanged: number; repaired: number };
+    }>("/import/batch", { stores });
+    expect(again.counts).toMatchObject({ stores: 0, unchanged: 1, repaired: 1 });
+    // The row is as it was, and now has exactly one entry.
+    expect(await storeRows()).toEqual(before);
+    expect(await storeChanges("s-corner")).toBe(1);
+    expect(await storeChanges("builtin-target")).toBe(1);
+    expect(await runCheck()).toEqual({});
+    await adminJson("/import/finish");
+    const pulled = await pullEverything(await signIn(plunk));
+    const ids = pulled.rows
+      .filter((r) => r.table === "store")
+      .map((r) => (r.row as { id: string }).id);
+    expect(ids.sort()).toEqual(["builtin-target", "s-corner"]);
+  });
+
+  test("a restore cut off after the stores batches, run again from the start without a second wipe, ends equal to the file with one change entry per store", async () => {
+    const rows = {
+      items: [
+        itemOf("i1", "milk", { storeId: "s-corner", storeStamp: stamp() }),
+        itemOf("i2", "eggs"),
+      ],
+      stores: [storeOf("s-corner", "Corner Shop"), storeOf("builtin-target", "Costco", true)],
+    };
+    const batches = batchesOf(rows);
+    expect(Object.keys(batches[0] ?? {})).toEqual(["stores"]);
+    // First run: the wipe, then the stores batches only.
+    for (let n = 0; n < 1000; n++) {
+      const answer = await adminJson<{ more?: boolean }>("/import/begin", { wipe: true });
+      if (!answer.more) break;
+    }
+    for (const batch of batches.filter((b) => b.stores !== undefined)) {
+      await adminJson("/import/batch", batch);
+    }
+    expect(await tableCount(theHousehold(), "items")).toBe(0);
+    // Second run: no wipe, the whole file again.
+    await adminJson("/import/begin");
+    for (const batch of batches) await adminJson("/import/batch", batch);
+    await adminJson("/import/finish");
+    const after = await exportRows();
+    expect(after.stores).toEqual([...rows.stores].sort((a, b) => a.id.localeCompare(b.id)));
+    expect(after.items.map((item) => item.id).sort()).toEqual(["i1", "i2"]);
+    expect(await storeChanges("s-corner")).toBe(1);
+    expect(await storeChanges("builtin-target")).toBe(1);
+    expect(await runCheck()).toEqual({});
+  });
+
+  test("a resumed restore with exactly the row limit of custom stores is accepted again; one more is refused and writes nothing of its batch", async () => {
+    const custom = Array.from({ length: MAX_CUSTOM_STORE_ROWS }, (_, n) =>
+      storeOf(`s-${String(n).padStart(4, "0")}`, `Shop ${n}`, true),
+    );
+    const file = [storeOf("builtin-target", "Target", true), ...custom];
+    const batches = batchesOf({ stores: file });
+    await adminJson("/import/begin");
+    for (const batch of batches) await adminJson("/import/batch", batch);
+    expect(await tableCount(theHousehold(), "stores")).toBe(MAX_CUSTOM_STORE_ROWS + 1);
+    // The same file again: rows already stored do not count twice.
+    for (const batch of batches) {
+      const answer = await adminJson<{ counts: { stores: number; unchanged: number } }>(
+        "/import/batch",
+        batch,
+      );
+      expect(answer.counts.stores).toBe(0);
+    }
+    expect(await tableCount(theHousehold(), "stores")).toBe(MAX_CUSTOM_STORE_ROWS + 1);
+    // One more custom row is refused, and the batch it was in leaves nothing behind.
+    const extra = storeOf("s-extra", "One too many", true);
+    const refused = await admin("/import/batch", {
+      stores: [extra, storeOf("builtin-drugstore", "Drugstore", true)],
+    });
+    expect(refused.status).toBe(409);
+    expect(await tableCount(theHousehold(), "stores")).toBe(MAX_CUSTOM_STORE_ROWS + 1);
+    expect(await storeChanges("s-extra")).toBe(0);
+    expect(await storeChanges("builtin-drugstore")).toBe(0);
+    expect((await storeRows()).map((r) => r.id)).not.toContain("s-extra");
   });
 });
 

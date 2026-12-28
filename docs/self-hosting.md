@@ -391,7 +391,9 @@ If a file was written under older matching rules, the tool re-keys its items as 
 and says how many. A file whose format version is older than the tool reads is refused ("can no
 longer be restored"), and so is one that is newer ("update the tool"). The other way does not work:
 a file written now (format version 2) cannot be restored by an older copy of the tool, which refuses
-it as newer.
+it as newer. Likewise an older copy of the tool cannot export from or restore to a server on the new
+version. Use the tool from the same version as the server (see
+[upgrading past the stores release](upgrading.md#upgrading-past-the-stores-release)).
 
 Restore an export:
 
@@ -399,7 +401,7 @@ Restore an export:
 node scripts/admin.ts restore <export-file>
 ```
 
-Restore replaces what the server holds, stores included. It takes an export of the current data
+Restore replaces what the server holds, stores included. A file with stores is refused, before anything is changed, by a server that is older than the tool (deploy the current version first). It takes an export of the current data
 first (it prints the number of rows it wrote, stores among them) and refuses if that export would
 not restore. Run `node scripts/admin.ts check` afterwards.
 

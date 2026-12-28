@@ -148,6 +148,8 @@ function serverFor(
         };
       case "/api/admin/export": {
         const cursor = body.cursor as { table: (typeof TABLES)[number] };
+        // A server from before stores refuses a table it does not know.
+        if (!tables.includes(cursor.table)) return { status: 400, body: { error: "bad_request" } };
         const index = tables.indexOf(cursor.table);
         const next = tables[index + 1];
         const sequence = options.sequences?.[exportPage] ?? 5;
@@ -173,6 +175,9 @@ function serverFor(
         return { body: { state: "importing" } };
       }
       case "/api/admin/import/batch":
+        if (options.noStoresPage && "stores" in body) {
+          return { status: 400, body: { error: "invalid_batch" } };
+        }
         return { body: { counts: {} } };
       case "/api/admin/import/finish":
         return { body: { epoch: "e2" } };
@@ -2167,6 +2172,90 @@ describe("stores in the export, the restore and the wipe safety export", () => {
     expect(result.err).toMatch(
       /version 3 is newer than this tool reads \(version 2\); update the tool/,
     );
+  });
+
+  describe("a server from before stores", () => {
+    const withoutStores = () => {
+      const file = exportFileIn(root);
+      const written = JSON.parse(readFileSync(file, "utf8"));
+      written.rows.stores = [];
+      writeFileSync(file, JSON.stringify(written));
+      return file;
+    };
+    const beyondProbe = (calls: { path: string }[]) =>
+      calls.filter(
+        (c) => c.path.startsWith("/api/admin/import/") || c.path === "/api/admin/status",
+      );
+
+    test("restore of a file with stores is refused before the safety export, any wipe or any import request", async () => {
+      const result = await run(["restore", exportFileIn(root)], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/server is older than this tool and cannot hold them/);
+      expect(result.err).toMatch(/deploy the current version first/);
+      expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/export"]);
+      expect(result.calls[0]?.body).toEqual({ cursor: { table: "stores", after: "" } });
+      expect(beyondProbe(result.calls)).toEqual([]);
+      expect(existsSync(dataDir())).toBe(false);
+    });
+
+    test("restore of a file without stores works as before and sends no stores batch", async () => {
+      const result = await run(["restore", withoutStores()], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(0);
+      const batches = result.calls
+        .filter((c) => c.path === "/api/admin/import/batch")
+        .map((c) => Object.keys(c.body));
+      expect(batches).toEqual([["items"], ["pointers"], ["purchases"]]);
+      expect(
+        result.calls.some(
+          (c) =>
+            c.path === "/api/admin/export" &&
+            (c.body.cursor as { table: string }).table === "stores",
+        ),
+      ).toBe(false);
+    });
+
+    test("a server that answers the stores probe with something else is not mistaken for an old one", async () => {
+      const result = await run(["restore", exportFileIn(root)], {
+        handler: () => ({ status: 500, body: { error: "boom" } }),
+        deps: { sleep: async () => {} },
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).not.toMatch(/older than this tool/);
+      expect(beyondProbe(result.calls)).toEqual([]);
+    });
+
+    test("import --wipe never carries store rows, so it is not probed and works as before", async () => {
+      const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+        handler: serverFor({ hasData: true, noStoresPage: true }),
+      });
+      expect(result.code).toBe(0);
+      expect(
+        result.calls
+          .filter((c) => c.path === "/api/admin/import/batch")
+          .every((c) => !("stores" in c.body)),
+      ).toBe(true);
+    });
+  });
+
+  test("restore of a file with stores probes the stores page once, before the wipe, then proceeds", async () => {
+    const result = await run(["restore", exportFileIn(root)], {
+      handler: serverFor({ hasData: false }),
+    });
+    expect(result.code).toBe(0);
+    const paths = result.calls.map((c) => c.path);
+    const probes = result.calls.filter(
+      (c) =>
+        c.path === "/api/admin/export" && (c.body.cursor as { table: string }).table === "stores",
+    );
+    expect(probes).toHaveLength(1);
+    expect(result.calls.indexOf(probes[0] as (typeof result.calls)[number])).toBeLessThan(
+      paths.indexOf("/api/admin/import/begin"),
+    );
+    expect(paths).toContain("/api/admin/import/finish");
   });
 
   test("a version 1 file without stores restores (this is what an older tool wrote)", async () => {

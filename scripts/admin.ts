@@ -705,6 +705,27 @@ async function exportToFile(
   return { path, valid };
 }
 
+/**
+ * Before any wipe: when the rows to send include a store row, asks the server for its first stores
+ * page. A server from before stores refuses that table (400); then nothing has been changed and the
+ * run stops. Every path that wipes calls this first, and only this function asks.
+ */
+async function requireStoresSupport(ctx: Context, stores: readonly unknown[]): Promise<void> {
+  if (stores.length === 0) return;
+  const reply = await ctx.client().post("/api/admin/export", {
+    cursor: { table: "stores", after: "" },
+  });
+  if (reply.status === 400) {
+    throw new ToolError(
+      "this file holds stores, but the server is older than this tool and cannot hold them; deploy the current version first, then run this again. Nothing was changed.",
+    );
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (reply.body.table !== "stores" || !Array.isArray(reply.body.rows)) {
+    throw new ToolError("unexpected answer to an export page");
+  }
+}
+
 /** The safety export before a wipe. Refuses to go on when the export is not restorable. */
 async function exportBeforeWipe(ctx: Context): Promise<void> {
   const { hasData, wiping } = await status(ctx);
@@ -788,7 +809,10 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
 
   for (const line of formatCounts(plan.report)) ctx.say(line);
   if (nothing) throw new ToolError("nothing in this file can be imported");
-  if (opts.wipe) await exportBeforeWipe(ctx);
+  if (opts.wipe) {
+    await requireStoresSupport(ctx, rows.stores);
+    await exportBeforeWipe(ctx);
+  }
   await begin(ctx, opts.wipe === true);
   await sendBatches(ctx, split.value);
   await finish(ctx);
@@ -835,6 +859,7 @@ async function cmdRestore(ctx: Context, args: string[]): Promise<number> {
       `The file was written under older matching rules; ${parsed.value.rekeyed} items were re-keyed.`,
     );
   }
+  await requireStoresSupport(ctx, rows.stores);
   await exportBeforeWipe(ctx);
   await begin(ctx, true);
   await sendBatches(ctx, batches);
