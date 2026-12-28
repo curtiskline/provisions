@@ -618,7 +618,9 @@ function exportCursor(value: unknown): { table: (typeof EXPORT_TABLES)[number]; 
 async function exportAll(ctx: Context): Promise<ExportFile> {
   const client = ctx.client();
   for (let attempt = 0; attempt < 4; attempt++) {
-    const rows: ExportRows = { items: [], pointers: [], adds: [], purchases: [] };
+    // A server that predates stores has no stores page: the export then ends after purchases and
+    // `stores` stays empty, which is true of that server.
+    const rows: ExportRows = { items: [], pointers: [], adds: [], purchases: [], stores: [] };
     let first: { state: State; epoch: string; sequence: number } | null = null;
     let last = 0;
     let consistent = true;
@@ -680,7 +682,7 @@ async function exportAll(ctx: Context): Promise<ExportFile> {
 }
 
 const countLine = (rows: ExportRows) =>
-  `${rows.items.length} items, ${rows.pointers.length} pointers, ${rows.adds.length} adds, ${rows.purchases.length} purchases`;
+  `${rows.items.length} items, ${rows.pointers.length} pointers, ${rows.adds.length} adds, ${rows.purchases.length} purchases, ${rows.stores.length} stores`;
 
 /** Whether text would pass a restore: the whole file validated, and every batch buildable. */
 function restorable(text: string, now: number): boolean {
@@ -745,6 +747,7 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
     pointers: [],
     adds: [],
     purchases: plan.purchases,
+    stores: [],
     ops: plan.ops,
   };
   const checked = validateRows(

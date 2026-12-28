@@ -330,7 +330,14 @@ describe("dates the server would refuse", () => {
   test("the planned rows then pass the server's own check, so the dry run no longer warns", async () => {
     const p = await planAt("item,bought\nmilk,2099-01-01\neggs,2026-12-24\n", NOW);
     const checked = validateRows(
-      { items: p.items, pointers: [], adds: [], purchases: p.purchases, ops: p.ops } as never,
+      {
+        items: p.items,
+        pointers: [],
+        adds: [],
+        purchases: p.purchases,
+        stores: [],
+        ops: p.ops,
+      } as never,
       "plan",
       NOW,
     );
@@ -509,7 +516,14 @@ describe("the plan is what the server will accept", () => {
   test("every row passes validateRows, as the tool checks a plan before it sends anything", async () => {
     const p = await plan(TEMPLATE);
     const checked = validateRows(
-      { items: p.items, pointers: [], adds: [], purchases: p.purchases, ops: p.ops } as never,
+      {
+        items: p.items,
+        pointers: [],
+        adds: [],
+        purchases: p.purchases,
+        stores: [],
+        ops: p.ops,
+      } as never,
       "plan",
       Date.parse("2026-12-24T00:00:00Z"),
     );
@@ -520,7 +534,14 @@ describe("the plan is what the server will accept", () => {
     const p = await plan("item,bought\nmilk,2099-01-01\n");
     expect(p.purchases).toHaveLength(1);
     const checked = validateRows(
-      { items: p.items, pointers: [], adds: [], purchases: p.purchases, ops: p.ops } as never,
+      {
+        items: p.items,
+        pointers: [],
+        adds: [],
+        purchases: p.purchases,
+        stores: [],
+        ops: p.ops,
+      } as never,
       "plan",
       Date.parse("2026-12-24T00:00:00Z"),
     );

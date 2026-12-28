@@ -1,0 +1,189 @@
+{
+  "format": "provisions-export",
+  "version": 2,
+  "normalizeVersion": 2,
+  "exportedAt": "2026-12-25T09:00:00.000Z",
+  "epoch": "epoch-1",
+  "state": "ready",
+  "sequenceStart": 30,
+  "sequenceEnd": 30,
+  "rows": {
+    "items": [
+      {
+        "id": "item-batteries",
+        "name": "Batteries",
+        "nameStamp": "001798106408000.000000000000.device-a",
+        "key": "battery",
+        "extraKeys": [],
+        "dontSuggest": false,
+        "dontSuggestStamp": "",
+        "storeId": "builtin-target",
+        "storeStamp": "001798106410000.000000000000.device-a"
+      },
+      {
+        "id": "item-bread",
+        "name": "Bread",
+        "nameStamp": "001798106406000.000000000000.device-a",
+        "key": "bread",
+        "extraKeys": [],
+        "dontSuggest": false,
+        "dontSuggestStamp": "",
+        "storeId": "store-bakery",
+        "storeStamp": "001798106406000.000000000000.device-a"
+      },
+      {
+        "id": "item-flour",
+        "name": "Plain flour",
+        "nameStamp": "001798106416000.000000000000.device-a",
+        "key": "plain flour",
+        "extraKeys": [],
+        "dontSuggest": true,
+        "dontSuggestStamp": "001798106417000.000000000000.device-a"
+      },
+      {
+        "id": "item-milk",
+        "name": "Milk",
+        "nameStamp": "001798106405000.000000000000.device-a",
+        "key": "milk",
+        "extraKeys": ["skim milk"],
+        "dontSuggest": false,
+        "dontSuggestStamp": "",
+        "storeId": "store-corner",
+        "storeStamp": "001798106405000.000000000000.device-a"
+      }
+    ],
+    "pointers": [
+      {
+        "id": "item-skim",
+        "target": "item-milk"
+      }
+    ],
+    "adds": [
+      {
+        "id": "add-batteries",
+        "itemId": "item-batteries",
+        "note": "",
+        "urgent": false,
+        "stamp": "001798106408000.000000000000.device-a",
+        "deviceTime": 1798106408000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106408000.000000000000.device-a",
+        "urgentStamp": "001798106408000.000000000000.device-a"
+      },
+      {
+        "id": "add-bread",
+        "itemId": "item-bread",
+        "note": "",
+        "urgent": true,
+        "stamp": "001798106406000.000000000000.device-a",
+        "deviceTime": 1798106406000,
+        "checks": [
+          {
+            "id": "op-14",
+            "stamp": "001798106414000.000000000000.device-a",
+            "deviceTime": 1798106414000,
+            "date": "2026-12-23"
+          }
+        ],
+        "cancelled": ["op-14"],
+        "removedStamp": null,
+        "noteStamp": "001798106406000.000000000000.device-a",
+        "urgentStamp": "001798106406000.000000000000.device-a"
+      },
+      {
+        "id": "add-flour",
+        "itemId": "item-flour",
+        "note": "1 kg",
+        "urgent": false,
+        "stamp": "001798106407000.000000000000.device-a",
+        "deviceTime": 1798106407000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106412000.000000000000.device-a",
+        "urgentStamp": "001798106412000.000000000000.device-a"
+      },
+      {
+        "id": "add-milk",
+        "itemId": "item-milk",
+        "note": "2",
+        "urgent": false,
+        "stamp": "001798106405000.000000000000.device-a",
+        "deviceTime": 1798106405000,
+        "checks": [
+          {
+            "id": "op-13",
+            "stamp": "001798106413000.000000000000.device-a",
+            "deviceTime": 1798106413000,
+            "date": "2026-12-24"
+          }
+        ],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106405000.000000000000.device-a",
+        "urgentStamp": "001798106405000.000000000000.device-a"
+      },
+      {
+        "id": "add-milk-again",
+        "itemId": "item-milk",
+        "note": "",
+        "urgent": false,
+        "stamp": "001798106420000.000000000000.device-a",
+        "deviceTime": 1798106420000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": null,
+        "noteStamp": "001798106420000.000000000000.device-a",
+        "urgentStamp": "001798106420000.000000000000.device-a"
+      },
+      {
+        "id": "add-skim",
+        "itemId": "item-skim",
+        "note": "",
+        "urgent": false,
+        "stamp": "001798106409000.000000000000.device-a",
+        "deviceTime": 1798106409000,
+        "checks": [],
+        "cancelled": [],
+        "removedStamp": "001798106419000.000000000000.device-a",
+        "noteStamp": "001798106409000.000000000000.device-a",
+        "urgentStamp": "001798106409000.000000000000.device-a"
+      }
+    ],
+    "purchases": [
+      {
+        "id": "p_flour_1",
+        "itemId": "item-flour",
+        "date": "2026-12-01"
+      }
+    ],
+    "stores": [
+      {
+        "id": "builtin-drugstore",
+        "name": "Drugstore",
+        "nameStamp": "",
+        "removedStamp": "001798106404000.000000000000.device-a"
+      },
+      {
+        "id": "builtin-target",
+        "name": "Costco",
+        "nameStamp": "001798106403000.000000000000.device-a",
+        "removedStamp": null
+      },
+      {
+        "id": "store-bakery",
+        "name": "Bakery",
+        "nameStamp": "001798106402000.000000000000.device-a",
+        "removedStamp": "001798106411000.000000000000.device-a"
+      },
+      {
+        "id": "store-corner",
+        "name": "Corner Shop",
+        "nameStamp": "001798106401000.000000000000.device-a",
+        "removedStamp": null
+      }
+    ]
+  }
+}

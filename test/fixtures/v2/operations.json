@@ -1,0 +1,223 @@
+[
+  {
+    "id": "op-01",
+    "deviceId": "device-a",
+    "stamp": "001798106401000.000000000000.device-a",
+    "deviceTime": 1798106401000,
+    "protocol": 3,
+    "type": "store-add",
+    "storeId": "store-corner",
+    "name": "Corner Shop"
+  },
+  {
+    "id": "op-02",
+    "deviceId": "device-a",
+    "stamp": "001798106402000.000000000000.device-a",
+    "deviceTime": 1798106402000,
+    "protocol": 3,
+    "type": "store-add",
+    "storeId": "store-bakery",
+    "name": "Bakery"
+  },
+  {
+    "id": "op-03",
+    "deviceId": "device-a",
+    "stamp": "001798106403000.000000000000.device-a",
+    "deviceTime": 1798106403000,
+    "protocol": 3,
+    "type": "store-rename",
+    "storeId": "builtin-target",
+    "name": "Costco"
+  },
+  {
+    "id": "op-04",
+    "deviceId": "device-a",
+    "stamp": "001798106404000.000000000000.device-a",
+    "deviceTime": 1798106404000,
+    "protocol": 3,
+    "type": "store-remove",
+    "storeId": "builtin-drugstore"
+  },
+  {
+    "id": "op-05",
+    "deviceId": "device-a",
+    "stamp": "001798106405000.000000000000.device-a",
+    "deviceTime": 1798106405000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-milk",
+    "itemId": "item-milk",
+    "name": "Milk",
+    "note": "2",
+    "urgent": false,
+    "storeId": "store-corner"
+  },
+  {
+    "id": "op-06",
+    "deviceId": "device-a",
+    "stamp": "001798106406000.000000000000.device-a",
+    "deviceTime": 1798106406000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-bread",
+    "itemId": "item-bread",
+    "name": "Bread",
+    "note": "",
+    "urgent": true,
+    "storeId": "store-bakery"
+  },
+  {
+    "id": "op-07",
+    "deviceId": "device-a",
+    "stamp": "001798106407000.000000000000.device-a",
+    "deviceTime": 1798106407000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-flour",
+    "itemId": "item-flour",
+    "name": "Flour",
+    "note": "",
+    "urgent": false
+  },
+  {
+    "id": "op-08",
+    "deviceId": "device-a",
+    "stamp": "001798106408000.000000000000.device-a",
+    "deviceTime": 1798106408000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-batteries",
+    "itemId": "item-batteries",
+    "name": "Batteries",
+    "note": "",
+    "urgent": false
+  },
+  {
+    "id": "op-09",
+    "deviceId": "device-a",
+    "stamp": "001798106409000.000000000000.device-a",
+    "deviceTime": 1798106409000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-skim",
+    "itemId": "item-skim",
+    "name": "Skim milk",
+    "note": "",
+    "urgent": false
+  },
+  {
+    "id": "op-10",
+    "deviceId": "device-a",
+    "stamp": "001798106410000.000000000000.device-a",
+    "deviceTime": 1798106410000,
+    "protocol": 3,
+    "type": "set-store",
+    "itemId": "item-batteries",
+    "storeId": "builtin-target"
+  },
+  {
+    "id": "op-11",
+    "deviceId": "device-a",
+    "stamp": "001798106411000.000000000000.device-a",
+    "deviceTime": 1798106411000,
+    "protocol": 3,
+    "type": "store-remove",
+    "storeId": "store-bakery"
+  },
+  {
+    "id": "op-12",
+    "deviceId": "device-a",
+    "stamp": "001798106412000.000000000000.device-a",
+    "deviceTime": 1798106412000,
+    "protocol": 3,
+    "type": "edit",
+    "addIds": ["add-flour"],
+    "note": "1 kg",
+    "urgent": false
+  },
+  {
+    "id": "op-13",
+    "deviceId": "device-a",
+    "stamp": "001798106413000.000000000000.device-a",
+    "deviceTime": 1798106413000,
+    "protocol": 3,
+    "type": "check",
+    "addIds": ["add-milk"],
+    "date": "2026-12-24"
+  },
+  {
+    "id": "op-14",
+    "deviceId": "device-a",
+    "stamp": "001798106414000.000000000000.device-a",
+    "deviceTime": 1798106414000,
+    "protocol": 3,
+    "type": "check",
+    "addIds": ["add-bread"],
+    "date": "2026-12-23"
+  },
+  {
+    "id": "op-15",
+    "deviceId": "device-a",
+    "stamp": "001798106415000.000000000000.device-a",
+    "deviceTime": 1798106415000,
+    "protocol": 3,
+    "type": "uncheck",
+    "targets": [
+      {
+        "addId": "add-bread",
+        "checks": ["op-14"]
+      }
+    ]
+  },
+  {
+    "id": "op-16",
+    "deviceId": "device-a",
+    "stamp": "001798106416000.000000000000.device-a",
+    "deviceTime": 1798106416000,
+    "protocol": 3,
+    "type": "rename",
+    "itemId": "item-flour",
+    "name": "Plain flour"
+  },
+  {
+    "id": "op-17",
+    "deviceId": "device-a",
+    "stamp": "001798106417000.000000000000.device-a",
+    "deviceTime": 1798106417000,
+    "protocol": 3,
+    "type": "dont-suggest",
+    "itemId": "item-flour",
+    "value": true
+  },
+  {
+    "id": "op-18",
+    "deviceId": "device-a",
+    "stamp": "001798106418000.000000000000.device-a",
+    "deviceTime": 1798106418000,
+    "protocol": 3,
+    "type": "combine",
+    "sourceId": "item-skim",
+    "targetId": "item-milk"
+  },
+  {
+    "id": "op-19",
+    "deviceId": "device-a",
+    "stamp": "001798106419000.000000000000.device-a",
+    "deviceTime": 1798106419000,
+    "protocol": 3,
+    "type": "remove",
+    "addIds": ["add-skim"]
+  },
+  {
+    "id": "op-20",
+    "deviceId": "device-a",
+    "stamp": "001798106420000.000000000000.device-a",
+    "deviceTime": 1798106420000,
+    "protocol": 3,
+    "type": "add",
+    "addId": "add-milk-again",
+    "itemId": "item-milk",
+    "note": "",
+    "urgent": false
+  }
+]

@@ -3,12 +3,13 @@
 // with. One odd value that sync kept but the export refused would make every later backup fail.
 
 import { describe, expect, it } from "vitest";
-import { validateRows } from "../../shared/export-format.ts";
-import type { ItemRow } from "../../shared/model.ts";
+import { checkStore, validateRows } from "../../shared/export-format.ts";
+import type { ItemRow, StoreRow } from "../../shared/model.ts";
 import { MAX_NAME_LENGTH, MAX_NOTE_LENGTH } from "../../shared/normalize.ts";
 import type { Op } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION, type SyncOk } from "../../shared/protocol.ts";
 import { applySync } from "../../shared/server-apply.ts";
+import { MAX_STORE_NAME_LENGTH } from "../../shared/stores.ts";
 import { MemoryServerStore } from "./memory-server-store.ts";
 import { op } from "./op-helpers.ts";
 
@@ -28,8 +29,8 @@ function send(store: MemoryServerStore, ops: Op[]): SyncOk {
 
 /** The export's verdict on what the server holds: null when the rows pass, else the error. */
 function exportProblem(store: MemoryServerStore): string | null {
-  const { items, pointers, adds } = store.snapshot();
-  const checked = validateRows({ items, pointers, adds, purchases: [] }, "rows", NOW);
+  const { items, pointers, adds, stores } = store.snapshot();
+  const checked = validateRows({ items, pointers, adds, purchases: [], stores }, "rows", NOW);
   return checked.ok ? null : checked.error;
 }
 
@@ -167,8 +168,8 @@ describe("what sync accepts, a backup holds (every operation type, awkward but v
       op.addTyped(A, at(2), "a2", "item-bandages", "Bandages", { storeId: "builtin-drugstore" }),
       op.setStore(A, at(3), "item-milk", "builtin-target"),
     ]);
-    const { items, pointers, adds } = store.snapshot();
-    const checked = validateRows({ items, pointers, adds, purchases: [] }, "rows", NOW);
+    const { items, pointers, adds, stores } = store.snapshot();
+    const checked = validateRows({ items, pointers, adds, purchases: [], stores }, "rows", NOW);
     if (!checked.ok) throw new Error(checked.error);
     expect(checked.value.items).toEqual(items);
     expect(JSON.stringify(checked.value.items)).toBe(JSON.stringify(items));
@@ -177,7 +178,7 @@ describe("what sync accepts, a backup holds (every operation type, awkward but v
     delete plain.storeId;
     delete plain.storeStamp;
     const again = validateRows(
-      { items: [plain], pointers: [], adds: [], purchases: [] },
+      { items: [plain], pointers: [], adds: [], purchases: [], stores: [] },
       "rows",
       NOW,
     );
@@ -199,11 +200,104 @@ describe("what sync accepts, a backup holds (every operation type, awkward but v
       { ...item, storeStamp: "" },
     ]) {
       const checked = validateRows(
-        { items: [bad], pointers: [], adds: [], purchases: [] },
+        { items: [bad], pointers: [], adds: [], purchases: [], stores: [] },
         "rows",
         NOW,
       );
       expect(checked.ok, JSON.stringify(bad)).toBe(false);
     }
+  });
+});
+
+describe("store rows: what the reducer stores, a backup holds unchanged", () => {
+  // Names that clean differently from how they were typed, and some that are only just allowed.
+  const typed: [string, string][] = [
+    ["plain", "Corner Shop"],
+    ["padded and spaced", "  Alpha \t  Shop  "],
+    ["a control character", "Bravo\u0085\u0007Shop"],
+    ["a zero-width space", "Charlie\u200bShop"],
+    ["a soft hyphen", "Delta\u00adShop"],
+    ["a direction mark", "\u202eEcho Shop"],
+    ["joiners kept (an emoji sequence)", "Family \ud83d\udc69\u200d\ud83d\udc67 Mart"],
+    ["a non-joiner kept", "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"],
+    ["accents", "Caf\u00e9 d\u2019Or"],
+    ["full-width letters", "\uff21\uff22\uff23 Market"],
+    ["only digits", "7"],
+    ["the longest name", "n".repeat(MAX_STORE_NAME_LENGTH)],
+    ["longest after cleaning", `${"m".repeat(MAX_STORE_NAME_LENGTH)}\u200b\u200b   `],
+  ];
+
+  function checkAll(rows: StoreRow[]): void {
+    for (const row of rows) {
+      const checked = checkStore(row, "stores", { now: NOW, stamps: "reject" });
+      expect(checked, row.id).toEqual(row);
+      expect(JSON.stringify(checked), row.id).toBe(JSON.stringify(row));
+    }
+  }
+
+  it("every kind of name, added and renamed, passes the store checks unchanged", () => {
+    const store = new MemoryServerStore();
+    const ops: Op[] = [];
+    typed.forEach(([, name], n) => {
+      const id = `store-${n}`;
+      ops.push(op.storeAdd(A, at(n + 1), id, name));
+    });
+    const response = send(store, ops);
+    for (const outcome of response.outcomes) expect(outcome.status).toBe("applied");
+    const rows = store.snapshot().stores;
+    expect(rows).toHaveLength(typed.length);
+    checkAll(rows);
+    expect(exportProblem(store)).toBeNull();
+    // Renaming every one of them keeps them exportable too.
+    const renames = typed.map(([, name], n) => op.storeRename(A, at(100 + n), `store-${n}`, name));
+    send(store, renames);
+    checkAll(store.snapshot().stores);
+    expect(exportProblem(store)).toBeNull();
+  });
+
+  it("built-in stores renamed or removed, a removed custom store, and the order of arrival, all pass", () => {
+    const store = new MemoryServerStore();
+    send(store, [
+      op.storeRename(A, at(1), "builtin-target", "  Costco  "),
+      op.storeRemove(A, at(2), "builtin-drugstore"),
+      op.storeRename(A, at(3), "builtin-grocery", "Groceries"),
+      op.storeAdd(A, at(4), "store-corner", "Corner Shop"),
+      op.storeRemove(A, at(5), "store-corner"),
+      // A removed custom store may still be renamed (it is stored without a name-taken check).
+      op.storeRename(A, at(6), "store-corner", "Costco"),
+      // Removed before it was renamed, and the removal row of a built-in with no name stamp.
+      op.storeRemove(A, at(7), "builtin-target"),
+    ]);
+    const rows = store.snapshot().stores;
+    expect(rows.map((row) => row.id)).toEqual([
+      "builtin-drugstore",
+      "builtin-grocery",
+      "builtin-target",
+      "store-corner",
+    ]);
+    // The removal row of a built-in with no other write has no name stamp: the file allows it.
+    expect(rows.find((row) => row.id === "builtin-drugstore")?.nameStamp).toBe("");
+    checkAll(rows);
+    expect(exportProblem(store)).toBeNull();
+  });
+
+  it("a stamp the server pulled back from the future is a stamp the file accepts", () => {
+    const store = new MemoryServerStore();
+    const far = op.storeAdd(A, at(60 * 60 * 24), "store-late", "Late Shop");
+    send(store, [far]);
+    checkAll(store.snapshot().stores);
+    expect(exportProblem(store)).toBeNull();
+  });
+
+  it("the limits the reducer enforces are the limits the file enforces", () => {
+    const store = new MemoryServerStore();
+    const adds: Op[] = Array.from({ length: 60 }, (_, n) =>
+      op.storeAdd(A, at(n + 1), `store-${n}`, `Shop ${n}`),
+    );
+    const response = send(store, adds);
+    const applied = response.outcomes.filter((o) => o.status === "applied").length;
+    // 3 built-ins live, so 27 more fit; the rest are set aside by the live limit.
+    expect(applied).toBe(27);
+    expect(exportProblem(store)).toBeNull();
   });
 });

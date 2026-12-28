@@ -85,6 +85,19 @@ open it again. It checks for a new version every five minutes meanwhile.
 A different screen, "Update the app", appears when the list on the phone was saved by a newer
 version of the app than the one running. Update the app, then try again. Nothing is deleted.
 
+## Upgrading past the stores release
+
+The release that added stores (a store for each item: Grocery Store, Drugstore, Target and any the
+household adds) changes how the household's data is stored. Take the export in step 1 BEFORE you
+deploy it. Once the new version has run, the household's data is at a newer layout, and an older
+build refuses to open it: it answers "server problem" and leaves the data alone. So rolling back the
+code is not a way back. The export you took before deploying is what keeps your list safe: the new
+tool restores it. An export from before the stores release restores fine with the new tool; it comes
+back with no stores of its own, and every item reads as being in the default store.
+
+The other direction does not work. A backup made by the new version is a newer file format
+(version 2), and the old tool refuses it as newer, so it cannot be restored with the old tool.
+
 ## Rolling back
 
 Keep this simple: redeploy the old code, and restore the export if the data changed shape.
@@ -92,7 +105,8 @@ Keep this simple: redeploy the old code, and restore the export if the data chan
 1. Check out the old version: `git checkout <old-commit-or-tag>`, then `npm install`.
 2. `npm run deploy`.
 3. If the new version changed the stored data and the old version cannot read it, restore the export
-   from step 1: `node scripts/admin.ts restore <export-file> --url https://<your-address>`. A restore
+   from step 1 (not after the stores release: see above, the old build will not open that data, and the
+   old tool will not read a newer export): `node scripts/admin.ts restore <export-file> --url https://<your-address>`. A restore
    discards changes the phones have made since and not yet sent, so do it when they have synced, and
    tell the household. See [backups](self-hosting.md#backups).
 

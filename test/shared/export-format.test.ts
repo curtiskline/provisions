@@ -3,6 +3,7 @@ import { clampStamp, formatStamp, parseStamp } from "../../shared/clock.ts";
 import {
   buildExportFile,
   type CheckContext,
+  checkStore,
   EXPORT_VERSION,
   type ExportFile,
   ID_PATTERN,
@@ -12,6 +13,7 @@ import {
   MAX_BATCH_KEYS,
   MAX_BATCH_ROWS,
   MAX_EXTRA_KEYS_PER_ITEM,
+  OLDEST_EXPORT_VERSION,
   parseExportFile,
   parseExportText,
   parseImportBatch,
@@ -19,8 +21,13 @@ import {
   stableStringify,
   validateRows,
 } from "../../shared/export-format.ts";
-import { MAX_CLOCK_AHEAD_MS, MAX_REQUEST_BYTES } from "../../shared/limits.ts";
-import type { AddRow, ItemRow } from "../../shared/model.ts";
+import {
+  MAX_CLOCK_AHEAD_MS,
+  MAX_CUSTOM_STORE_ROWS,
+  MAX_LIVE_STORES,
+  MAX_REQUEST_BYTES,
+} from "../../shared/limits.ts";
+import type { AddRow, ItemRow, StoreRow } from "../../shared/model.ts";
 import {
   MAX_NAME_LENGTH,
   MAX_NOTE_LENGTH,
@@ -71,6 +78,7 @@ const file = () =>
       pointers: [{ id: "i3", target: "i1" }],
       adds: [add("a1", "i1")],
       purchases: [{ id: "p1", itemId: "i1", date: "2026-01-02" }],
+      stores: [],
     },
   });
 
@@ -87,8 +95,8 @@ describe("the export file", () => {
   test("an unknown format version is rejected, and the message says which way it is wrong", () => {
     const newer = parseFile({ ...file(), version: EXPORT_VERSION + 1 });
     expect(newer.ok).toBe(false);
-    expect(newer.ok ? "" : newer.error).toMatch(/version 2 is newer than this tool reads.*update/);
-    const older = parseFile({ ...file(), version: EXPORT_VERSION - 1 });
+    expect(newer.ok ? "" : newer.error).toMatch(/version 3 is newer than this tool reads.*update/);
+    const older = parseFile({ ...file(), version: OLDEST_EXPORT_VERSION - 1 });
     expect(older.ok ? "" : older.error).toMatch(/version 0 is older than this tool reads/);
     expect(parseFile({ ...file(), version: "1" })).toEqual({ ok: false, error: "version" });
     expect(parseFile({ ...file(), format: "something-else" }).ok).toBe(false);
@@ -577,6 +585,7 @@ describe("validating a whole plan the way the server will", () => {
     pointers: [],
     adds: [],
     purchases: [{ id: "p1", itemId: "i1", date: "2026-01-02" }],
+    stores: [],
     ops: [opRow()],
   });
 
@@ -602,7 +611,7 @@ describe("an export file written under older matching rules", () => {
   const oldFile = (items: ItemRow[], extra: Partial<ExportFile> = {}): Record<string, unknown> => ({
     ...clone(file()),
     normalizeVersion: 1,
-    rows: { items, pointers: [], adds: [], purchases: [] },
+    rows: { items, pointers: [], adds: [], purchases: [], stores: [] },
     ...extra,
   });
 
@@ -665,5 +674,283 @@ describe("an export file written under older matching rules", () => {
     const parsed = parseFile(oldFile([oldItem("i1", "Basis")]));
     expect(parsed.ok && parsed.value.rows.items[0]?.key).toBe(matchKey("basis"));
     expect(parsed.ok && splitIntoBatches(parsed.value.rows).ok).toBe(true);
+  });
+});
+
+// ---- stores (export version 2) -----------------------------------------------------------------
+
+const store = (id: string, name: string, extra: Partial<StoreRow> = {}): StoreRow => ({
+  id,
+  name,
+  nameStamp: stamp,
+  removedStamp: null,
+  ...extra,
+});
+
+/** A version 2 file with these store rows (and nothing else of interest). */
+const fileWith = (stores: StoreRow[]) => {
+  const f = file();
+  return { ...f, rows: { ...f.rows, stores } };
+};
+
+const failure = (result: { ok: boolean; error?: string }) => (result.ok ? "" : result.error);
+
+describe("export versions", () => {
+  test("the tool writes version 2, and a file carries its stores", () => {
+    expect(EXPORT_VERSION).toBe(2);
+    const stores = [store("builtin-target", "Costco"), store("s-corner", "Corner Shop")];
+    const parsed = parseFile(JSON.parse(JSON.stringify(fileWith(stores))));
+    expect(parsed.ok && parsed.value.rows.stores).toEqual(stores);
+    expect(parsed.ok && parsed.value.version).toBe(2);
+  });
+
+  test("a version 1 file (no stores) is read as a household with none, and is presented as version 2", () => {
+    const old = clone(file()) as unknown as { version: number; rows: Record<string, unknown> };
+    old.version = 1;
+    old.rows.stores = undefined;
+    const parsed = parseFile(JSON.parse(JSON.stringify(old)));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.version).toBe(EXPORT_VERSION);
+    expect(parsed.value.rows.stores).toEqual([]);
+    expect(splitIntoBatches(parsed.value.rows).ok).toBe(true);
+  });
+
+  test("a version 1 file that carries a stores key is malformed, even an empty one", () => {
+    for (const stores of [[], [store("s1", "Corner Shop")]]) {
+      const bad = { ...fileWith(stores), version: 1 };
+      expect(parseFile(JSON.parse(JSON.stringify(bad)))).toEqual({
+        ok: false,
+        error: "rows.stores",
+      });
+    }
+  });
+
+  test("a version 2 file without stores is refused, and so is one whose stores are not a list", () => {
+    const missing = clone(file()) as unknown as { rows: Record<string, unknown> };
+    missing.rows.stores = undefined;
+    expect(failure(parseFile(JSON.parse(JSON.stringify(missing))))).toBe("rows.stores");
+    expect(failure(parseFile({ ...file(), rows: { ...file().rows, stores: {} } }))).toBe(
+      "rows.stores",
+    );
+  });
+
+  test("version 3 is refused as newer and version 0 as older, before anything else is read", () => {
+    const newer = parseFile({ ...fileWith([]), version: 3, rows: "not even rows" });
+    expect(failure(newer)).toBe(
+      "version 3 is newer than this tool reads (version 2); update the tool",
+    );
+    const older = parseFile({ ...fileWith([]), version: 0 });
+    expect(failure(older)).toMatch(/version 0 is older than this tool reads/);
+  });
+});
+
+describe("checkStore", () => {
+  const ok = (row: unknown) => checkStore(row, "stores[0]", reject);
+  const refused = (row: unknown) => {
+    try {
+      ok(row);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return null;
+  };
+
+  test("a good row comes back as it went in, with its keys in one order", () => {
+    const row = store("s-corner", "Corner Shop");
+    expect(
+      Object.keys(ok({ removedStamp: null, nameStamp: stamp, name: row.name, id: row.id })),
+    ).toEqual(["id", "name", "nameStamp", "removedStamp"]);
+    expect(ok({ ...row, removedStamp: stamp })).toEqual({ ...row, removedStamp: stamp });
+    // A built-in's row that only records its removal has no name stamp and its constant name.
+    const removal = { id: "builtin-target", name: "Target", nameStamp: "", removedStamp: stamp };
+    expect(ok(removal)).toEqual(removal);
+  });
+
+  test("each rule has a failing example, naming the position and field", () => {
+    const good = store("s-corner", "Corner Shop");
+    expect(refused({ ...good, id: "has space" })).toBe("stores[0].id");
+    expect(refused({ ...good, id: "x".repeat(65) })).toBe("stores[0].id");
+    expect(refused({ ...good, name: " Corner Shop" })).toBe("stores[0].name");
+    expect(refused({ ...good, name: "Corner  Shop" })).toBe("stores[0].name");
+    expect(refused({ ...good, name: "Corner\u200bShop" })).toBe("stores[0].name");
+    expect(refused({ ...good, name: "!!!" })).toBe("stores[0].name");
+    expect(refused({ ...good, name: "x".repeat(41) })).toBe("stores[0].name");
+    expect(refused({ ...good, name: 7 })).toBe("stores[0].name");
+    expect(refused({ ...good, nameStamp: "junk" })).toBe("stores[0].nameStamp");
+    expect(refused({ ...good, nameStamp: 7 })).toBe("stores[0].nameStamp");
+    expect(refused({ ...good, removedStamp: "junk" })).toBe("stores[0].removedStamp");
+    expect(refused({ ...good, removedStamp: undefined })).toBe("stores[0].removedStamp");
+    expect(refused("a string")).toBe("stores[0]");
+    expect(refused(null)).toBe("stores[0]");
+  });
+
+  test("an empty name stamp is only for a built-in store's removal row, under its own name", () => {
+    expect(
+      refused({ id: "s-corner", name: "Corner Shop", nameStamp: "", removedStamp: stamp }),
+    ).toBe("stores[0].name");
+    // Not removed, or under another name: it records nothing.
+    expect(
+      refused({ id: "builtin-target", name: "Target", nameStamp: "", removedStamp: null }),
+    ).toBe("stores[0].name");
+    expect(
+      refused({ id: "builtin-target", name: "Costco", nameStamp: "", removedStamp: stamp }),
+    ).toBe("stores[0].name");
+  });
+
+  test("the default store is never removed", () => {
+    expect(refused(store("builtin-grocery", "Grocery Store", { removedStamp: stamp }))).toBe(
+      "stores[0].removedStamp",
+    );
+    expect(refused(store("builtin-grocery", "Groceries"))).toBeNull();
+  });
+
+  test("a stamp too far ahead is refused by the tool and pulled back by the server", () => {
+    const future = formatStamp(NOW + MAX_CLOCK_AHEAD_MS + 60_000, 0, "device-a");
+    const row = store("s-corner", "Corner Shop", { nameStamp: future, removedStamp: future });
+    expect(refused(row)).toBe("stores[0].nameStamp");
+    const clamped = checkStore(row, "stores[0]", clamp);
+    expect(clamped.nameStamp < future).toBe(true);
+    expect(clamped.removedStamp).toBe(clamped.nameStamp);
+  });
+});
+
+describe("validateRows and the store rules across a whole file", () => {
+  const rows = (stores: StoreRow[]) => ({ ...file().rows, stores });
+  const validate = (stores: StoreRow[]) => validateRows(rows(stores), "rows", NOW);
+  const custom = (n: number, extra: Partial<StoreRow> = {}) => store(`s-${n}`, `Shop ${n}`, extra);
+
+  test("a sound set passes, and a store an item names need not be in it", () => {
+    expect(validate([store("builtin-target", "Costco"), custom(1)]).ok).toBe(true);
+    const named = {
+      ...file().rows,
+      items: [{ ...item("i1"), storeId: "gone", storeStamp: stamp }],
+    };
+    expect(validateRows({ ...named, stores: [] }, "rows", NOW).ok).toBe(true);
+    const removed = [custom(1, { removedStamp: stamp })];
+    const toRemoved = {
+      ...file().rows,
+      items: [{ ...item("i1"), storeId: "s-1", storeStamp: stamp }],
+    };
+    expect(validateRows({ ...toRemoved, stores: removed }, "rows", NOW).ok).toBe(true);
+  });
+
+  test("a bad row is refused with its position; a repeated ID is refused", () => {
+    expect(failure(validate([custom(1), { ...custom(2), id: "has space" }]))).toBe(
+      "rows.stores[1].id",
+    );
+    expect(failure(validate([custom(1), custom(1)]))).toBe("rows.stores has a repeated id");
+  });
+
+  test("two live stores with the same name key are refused, naming the later one; a removed one is fine", () => {
+    expect(failure(validate([store("s-a", "Corner Shop"), store("s-b", "corner shop")]))).toBe(
+      "rows.stores[0].name",
+    );
+    // A custom store against a built-in one, by its current name.
+    expect(failure(validate([store("s-a", "drugstore")]))).toBe("rows.stores[0].name");
+    // A built-in renamed away frees its name; a removed built-in frees it too.
+    expect(validate([store("s-a", "Drugstore"), store("builtin-drugstore", "Pharmacy")]).ok).toBe(
+      true,
+    );
+    expect(
+      validate([
+        store("s-a", "Drugstore"),
+        { id: "builtin-drugstore", name: "Drugstore", nameStamp: "", removedStamp: stamp },
+      ]).ok,
+    ).toBe(true);
+    expect(validate([store("s-a", "Shop", { removedStamp: stamp }), store("s-b", "shop")]).ok).toBe(
+      true,
+    );
+    // Plurals are different stores (the key is not the item match key).
+    expect(validate([store("s-a", "Targets")]).ok).toBe(true);
+  });
+
+  test("one custom row over MAX_CUSTOM_STORE_ROWS is refused; built-in rows never count", () => {
+    // Removed stores hold no live place, so only the row limit is in play.
+    const removed = (n: number) => custom(n, { removedStamp: stamp });
+    const atLimit = Array.from({ length: MAX_CUSTOM_STORE_ROWS }, (_, n) => removed(n));
+    const builtins = [
+      store("builtin-drugstore", "Pharmacy"),
+      store("builtin-target", "Costco"),
+      store("builtin-grocery", "Groceries"),
+    ];
+    expect(validate([...atLimit, ...builtins]).ok).toBe(true);
+    expect(failure(validate([...atLimit, removed(MAX_CUSTOM_STORE_ROWS)]))).toBe(
+      "rows.stores has too many rows",
+    );
+  });
+
+  test("31 live stores are refused, 30 are not; removed ones and built-ins' removals are not live", () => {
+    const live = (n: number) => Array.from({ length: n }, (_, i) => custom(i));
+    // 3 built-ins are live, so 27 custom stores make 30.
+    expect(validate(live(MAX_LIVE_STORES - 3)).ok).toBe(true);
+    expect(failure(validate(live(MAX_LIVE_STORES - 2)))).toBe(
+      "rows.stores has too many live stores",
+    );
+    // Removing a built-in makes room for one more.
+    const removal: StoreRow = {
+      id: "builtin-target",
+      name: "Target",
+      nameStamp: "",
+      removedStamp: stamp,
+    };
+    expect(validate([...live(MAX_LIVE_STORES - 2), removal]).ok).toBe(true);
+  });
+
+  test("a file that is over the limit is refused whole by parseExportFile, with no row content", () => {
+    const stores = Array.from({ length: MAX_LIVE_STORES }, (_, i) => custom(i));
+    const result = parseFile(JSON.parse(JSON.stringify(fileWith(stores))));
+    expect(failure(result)).toBe("rows.stores has too many live stores");
+  });
+});
+
+describe("store rows in import batches", () => {
+  test("a batch of store rows is accepted, counted in the row limit, and rebuilt in canonical form", () => {
+    const stores = [store("s-a", "Corner Shop"), store("s-b", "Bakery", { removedStamp: stamp })];
+    const parsed = parseImportBatch({ stores }, clamp);
+    expect(parsed).toEqual({ ok: true, value: { stores } });
+    const many = Array.from({ length: MAX_BATCH_ROWS + 1 }, (_, i) => store(`s-${i}`, `Shop ${i}`));
+    expect(parseImportBatch({ stores: many }, clamp).ok).toBe(false);
+    // A store row counts toward the row limit shared with the other kinds.
+    const mixed = parseImportBatch(
+      {
+        stores: many.slice(0, MAX_BATCH_ROWS),
+        items: [item("i1")],
+      },
+      clamp,
+    );
+    expect(failure(mixed)).toBe("batch is over the row limit");
+  });
+
+  test("a batch with one bad store row is refused whole, and a store row costs no match keys", () => {
+    const good = store("s-a", "Corner Shop");
+    const bad = { ...store("s-b", "Bakery"), name: " Bakery" };
+    expect(parseImportBatch({ stores: [good, bad] }, clamp)).toEqual({
+      ok: false,
+      error: "stores[1].name",
+    });
+    expect(parseImportBatch({ stores: [good, good] }, clamp).ok).toBe(false);
+  });
+
+  test("splitting puts stores first and cuts them at the batch size, losing and repeating none", () => {
+    const stores = Array.from({ length: MAX_BATCH_ROWS * 2 + 5 }, (_, i) =>
+      store(`s-${String(i).padStart(3, "0")}`, `Shop ${i}`, { removedStamp: stamp }),
+    );
+    const split = splitIntoBatches({ ...file().rows, stores });
+    expect(split.ok).toBe(true);
+    if (!split.ok) return;
+    expect(split.value.map((b) => Object.keys(b)[0])).toEqual([
+      "stores",
+      "stores",
+      "stores",
+      "items",
+      "pointers",
+      "purchases",
+      "adds",
+    ]);
+    const sizes = split.value.slice(0, 3).map((b) => b.stores?.length);
+    expect(sizes).toEqual([MAX_BATCH_ROWS, MAX_BATCH_ROWS, 5]);
+    expect(split.value.flatMap((b) => b.stores ?? [])).toEqual(stores);
+    for (const batch of split.value) expect(parseImportBatch(batch, clamp).ok).toBe(true);
   });
 });
