@@ -128,9 +128,19 @@ export function installFakePlunk(): FakePlunk {
 export function resetDatabase() {
   beforeEach(async () => {
     await env.DB.batch(
-      ["session", "account", "verification", "user", "rateLimit", "code_request"].map((t) =>
-        env.DB.prepare(`DELETE FROM "${t}"`),
-      ),
+      [
+        "session",
+        "account",
+        "verification",
+        "user",
+        "rateLimit",
+        "code_request",
+        "connector_key",
+        "household",
+        "member",
+        "invite",
+        "deployment_state",
+      ].map((t) => env.DB.prepare(`DELETE FROM "${t}"`)),
     );
   });
 }
