@@ -57,9 +57,10 @@ describe("the protocol version", () => {
       NORMALIZE_VERSION,
       "A change to the matching rules needs a decision about PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL and re-keying stored items.",
     ).toBe(2);
-    expect(PROTOCOL_VERSION).toBe(2);
-    // A phone on the version 1 rules keys some names differently, so it must update.
-    expect(MIN_SUPPORTED_PROTOCOL).toBe(2);
+    // Version 3 added stores. A phone on version 2 cannot show or keep store rows, so it must update
+    // (and keeps its queue). Version 2 itself was the matching rules change.
+    expect(PROTOCOL_VERSION).toBe(3);
+    expect(MIN_SUPPORTED_PROTOCOL).toBe(3);
     expect(MIN_SUPPORTED_PROTOCOL).toBeLessThanOrEqual(PROTOCOL_VERSION);
   });
 });
@@ -77,6 +78,13 @@ describe("refusing a request (nothing applied)", () => {
       },
     );
     expect(response).toEqual({ kind: "update-required", minProtocol: MIN_SUPPORTED_PROTOCOL });
+    expectNothingApplied(store);
+  });
+
+  it("a protocol 2 request gets update-required and nothing it sent is applied or logged", () => {
+    const store = new MemoryServerStore();
+    const response = applySync(store, request([first()], { protocol: 2 }), { now: NOW });
+    expect(response).toEqual({ kind: "update-required", minProtocol: 3 });
     expectNothingApplied(store);
   });
 
@@ -311,6 +319,78 @@ describe("deduplication by operation ID", () => {
       original: { status: "not-applied", reason: "name-taken", ownerItemId: "item-oat" },
     });
     expect((store.getItem("item-milk") as ItemRow).name).toBe("Milk");
+  });
+
+  it("operations queued under protocol 2 and sent inside a protocol 3 request are applied (the gate is per request)", () => {
+    const store = new MemoryServerStore();
+    const queued = [
+      { ...op.addTyped(A, at(1), "a1", "item-milk", "Milk"), protocol: 2 },
+      { ...op.rename(A, at(2), "item-milk", "Whole milk"), protocol: 2 },
+      { ...op.dontSuggest(A, at(3), "item-milk", true), protocol: 2 },
+    ] as Op[];
+    const response = serve(store, queued, { protocol: 3 });
+    expect(response.outcomes.map((o) => o.status)).toEqual(["applied", "applied", "applied"]);
+    expect(store.getItem("item-milk")).toMatchObject({ name: "Whole milk", dontSuggest: true });
+    expect(store.logEntries().map((entry) => entry.op?.protocol)).toEqual([2, 2, 2]);
+  });
+
+  it("a retried store-add that was not applied is answered with the original reason, and logs one entry", () => {
+    const store = new MemoryServerStore();
+    serve(store, [op.storeAdd(A, at(1), "corner", "Corner Shop")]);
+    const clash = op.storeAdd(B, at(2), "other", "corner shop");
+    const first = serve(store, [clash]);
+    expect(first.outcomes[0]).toEqual({
+      opId: clash.id,
+      status: "not-applied",
+      reason: "store-name-taken",
+      ownerStoreId: "corner",
+    });
+    expect(first.rows.map((r) => r.table)).toEqual(["store"]);
+    const retry = serve(store, [clash]);
+    expect(retry.outcomes[0]).toEqual({
+      opId: clash.id,
+      status: "already-applied",
+      original: { status: "not-applied", reason: "store-name-taken", ownerStoreId: "corner" },
+    });
+    expect(store.getStore("other")).toBeUndefined();
+    expect(store.logEntries().filter((e) => e.opId === clash.id)).toHaveLength(1);
+  });
+
+  it("a store-limit refusal is logged and retried the same way", () => {
+    const store = new MemoryServerStore();
+    for (let n = 0; n < 27; n++) serve(store, [op.storeAdd(A, at(n), `s-${n}`, `Store ${n}`)]);
+    const over = op.storeAdd(A, at(50), "one-more", "One More");
+    expect(serve(store, [over]).outcomes[0]).toEqual({
+      opId: over.id,
+      status: "not-applied",
+      reason: "store-limit",
+      limit: "live",
+    });
+    expect(serve(store, [over]).outcomes[0]).toEqual({
+      opId: over.id,
+      status: "already-applied",
+      original: { status: "not-applied", reason: "store-limit", limit: "live" },
+    });
+  });
+
+  it("store operations are reduced, logged and pulled like the others; an invalid one is quarantined", () => {
+    const store = new MemoryServerStore();
+    const bad = op.storeRemove(A, at(3), "builtin-grocery");
+    const response = serve(store, [
+      op.storeAdd(A, at(1), "corner", "Corner Shop"),
+      op.addTyped(A, at(2), "a1", "item-milk", "Milk", { storeId: "corner" }),
+      bad,
+      op.setStore(A, at(4), "item-milk", "builtin-target"),
+    ]);
+    expect(response.outcomes.map((o) => o.status)).toEqual([
+      "applied",
+      "applied",
+      "quarantined",
+      "applied",
+    ]);
+    expect(store.getLogEntry(bad.id)?.outcome).toEqual({ status: "quarantined", code: "invalid" });
+    expect(response.rows.map((r) => r.table).sort()).toEqual(["add", "item", "store"]);
+    expect(store.getItem("item-milk")?.storeId).toBe("builtin-target");
   });
 
   it("a rename that was not applied is not tried again later, even after the owner moves on", () => {

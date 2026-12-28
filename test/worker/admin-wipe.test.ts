@@ -6,9 +6,11 @@ import { describe, expect, test } from "vitest";
 import { formatStamp } from "../../shared/clock.ts";
 import type { ItemRow } from "../../shared/model.ts";
 import { matchKey } from "../../shared/normalize.ts";
+import type { Op } from "../../shared/ops.ts";
 import type { SyncOk, SyncResponse, WireRow } from "../../shared/protocol.ts";
 import { WIPE_ROWS_PER_CALL } from "../../worker/household-admin.ts";
 import SAMPLE from "../fixtures/sample-history.csv?raw";
+import { op } from "../shared/op-helpers.ts";
 import {
   admin,
   adminJson,
@@ -17,6 +19,7 @@ import {
   inHousehold,
   planSample,
   runCheck,
+  runCheckIds,
   sendImport,
   tableCount,
 } from "./admin-helpers.ts";
@@ -58,7 +61,16 @@ async function bigRows() {
 
 type Status = { state: string; epoch: string; sequence: number; hasData: boolean; wiping: boolean };
 const statusNow = () => adminJson<Status>("/status");
-const TABLES = ["items", "item_keys", "pointers", "adds", "purchases", "op_log", "changes"];
+const TABLES = [
+  "items",
+  "item_keys",
+  "pointers",
+  "adds",
+  "purchases",
+  "stores",
+  "op_log",
+  "changes",
+];
 
 /** What a fresh phone gets from the object: every row of every page, by table and ID. */
 async function pullAll(epoch: string): Promise<string[]> {
@@ -190,7 +202,7 @@ describe("an interrupted wipe is remembered in the object", () => {
   test("the change index outlives the rows at every step of a wipe: an interruption can never leave a row the index does not list", async () => {
     await sendImport(await bigRows());
     const stub = theHousehold();
-    const others = ["items", "item_keys", "pointers", "adds", "purchases"];
+    const others = ["items", "item_keys", "pointers", "adds", "purchases", "stores"];
     for (let calls = 0; calls < 30; calls++) {
       const answer = await adminJson<{ more: boolean }>("/import/begin", { wipe: true });
       const rowsLeft = (await Promise.all(others.map((t) => tableCount(stub, t)))).reduce(
@@ -206,6 +218,53 @@ describe("an interrupted wipe is remembered in the object", () => {
       if (!answer.more) return;
     }
     throw new Error("the wipe did not finish");
+  });
+
+  test("the wipe empties the store rows too, before the change index, and a household of only store rows counts as data", async () => {
+    // A household that holds nothing but a store row is not empty.
+    const stub = theHousehold();
+    await inHousehold(stub, (sql) => {
+      sql.exec(
+        'INSERT INTO stores (id, data) VALUES (\'s-stray\', \'{"id":"s-stray","name":"Stray","nameStamp":"","removedStamp":null}\')',
+      );
+    });
+    expect((await statusNow()).hasData).toBe(true);
+    const refused = await admin("/import/begin", {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: "has_data" });
+    await inHousehold(stub, (sql) => sql.exec("DELETE FROM stores"));
+
+    // A ready household with real store rows, written through sync.
+    const epoch = await sendImport(await bigRows());
+    const sent = await stub.sync(
+      syncRequest(epoch, {
+        operations: [
+          op.storeAdd("device-s", NOW, "store-corner", "Corner Shop"),
+          op.storeRename("device-s", NOW + 1, "builtin-target", "Costco"),
+          op.storeRemove("device-s", NOW + 2, "builtin-drugstore"),
+        ],
+      }),
+      NOW,
+      10,
+    );
+    expect(sent.kind === "ok" && sent.outcomes.map((o) => o.status)).toEqual([
+      "applied",
+      "applied",
+      "applied",
+    ]);
+    expect(await tableCount(stub, "stores")).toBe(3);
+    expect(await runCheck()).toEqual({});
+    for (let calls = 0; calls < 30; calls++) {
+      const answer = await adminJson<{ more: boolean }>("/import/begin", { wipe: true });
+      const storesLeft = await tableCount(stub, "stores");
+      // Index entries outlive the rows they name, store rows included.
+      if (storesLeft > 0) expect(await tableCount(stub, "changes")).toBeGreaterThan(0);
+      if (!answer.more) break;
+      expect(calls).toBeLessThan(29);
+    }
+    expect(await tableCount(stub, "stores")).toBe(0);
+    expect(await tableCount(stub, "changes")).toBe(0);
+    expect((await statusNow()).hasData).toBe(false);
   });
 
   test("the wipe empties the operation log too (seeded operations)", async () => {
@@ -356,5 +415,60 @@ describe("the data check also reads the change index and the key index", () => {
     expect(
       (await admin("/check", { cursor: { phase: "changes", after: "x".repeat(401) } })).status,
     ).toBe(400);
+  });
+});
+
+describe("store rows reach phones and the data check", () => {
+  const send = async (operations: Op[]) => {
+    const epoch = await sendImport(await bigRows());
+    const answer = await theHousehold().sync(syncRequest(epoch, { operations }), NOW, 10);
+    if (answer.kind !== "ok") throw new Error(`expected ok, got ${answer.kind}`);
+    return { epoch, answer };
+  };
+
+  test("a store row and an item's store reach a phone that pulls everything, once each", async () => {
+    const { answer } = await send([
+      op.storeAdd("device-s", NOW, "store-corner", "Corner Shop"),
+      op.storeRename("device-s", NOW + 1, "builtin-target", "Costco"),
+      op.storeRename("device-s", NOW + 2, "store-corner", "Corner Market"),
+    ]);
+    expect(answer.outcomes.map((o) => o.status)).toEqual(["applied", "applied", "applied"]);
+    const rows: WireRow[] = [];
+    let cursor = 0;
+    for (let pages = 0; pages < 100; pages++) {
+      const page = await theHousehold().sync(
+        syncRequest(answer.epoch, { deviceId: "fresh-phone", cursor, pageSize: 100 }),
+        NOW,
+        10,
+      );
+      if (page.kind !== "ok") throw new Error(`expected ok, got ${page.kind}`);
+      rows.push(...page.rows);
+      cursor = page.cursor;
+      if (!page.more) break;
+    }
+    const pulled = { rows };
+    const stores = pulled.rows.flatMap((wire) => (wire.table === "store" ? [wire.row] : []));
+    expect(stores.map((row) => [row.id, row.name]).sort()).toEqual([
+      ["builtin-target", "Costco"],
+      ["store-corner", "Corner Market"],
+    ]);
+  });
+
+  test("the data check reports a store row with no change entry, a bad row, and a change entry with no row", async () => {
+    await send([op.storeAdd("device-s", NOW, "store-corner", "Corner Shop")]);
+    expect(await runCheck()).toEqual({});
+    await inHousehold(theHousehold(), (sql) => {
+      sql.exec("DELETE FROM changes WHERE table_name = 'store'");
+      sql.exec(
+        'INSERT INTO stores (id, data) VALUES (\'store-bad\', \'{"id":"store-bad","name":" ","nameStamp":"junk","removedStamp":null}\')',
+      );
+      sql.exec(
+        "INSERT INTO changes (table_name, row_id, sequence) VALUES ('store', 'ghost', 99999)",
+      );
+    });
+    const found = await runCheckIds();
+    expect(found["store-no-change-entry"]).toEqual(["store-bad", "store-corner"]);
+    expect(found["store-malformed"]).toEqual(["store-bad"]);
+    expect(found["change-entry-orphan"]).toEqual(["ghost"]);
   });
 });

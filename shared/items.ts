@@ -1,5 +1,5 @@
 // Item rules: creation by typed name, match keys, rename, combine, "don't
-// suggest" and pointer resolution.
+// suggest" and pointer resolution. (Stores and an item's store: store-rules.ts.)
 //
 // Pointers are resolved when an item is READ, and adds keep the item ID the
 // phone named. Rewriting the adds of a combined-away item would make the
@@ -129,6 +129,8 @@ export function routeProposal(
     extraKeys: [],
     dontSuggest: false,
     dontSuggestStamp: "",
+    // The store is only ever set by the add that creates the item (it was checked by applyAdd).
+    ...(op.storeId === undefined ? {} : { storeId: op.storeId, storeStamp: op.stamp }),
   });
   changed.push({ table: "item", id });
 }
@@ -167,12 +169,17 @@ export function applyCombine(store: Store, op: CombineOp): ApplyResult {
   // flag is last-writer-wins across both, so a toggle aimed at the source
   // before or after the combine gives the same flag.
   const takeFlag = source.dontSuggestStamp > target.dontSuggestStamp;
+  // The store works the same way (a missing stamp compares as ""): unset loses to set, and if
+  // neither has one the survivor has none.
+  const sourceStoreStamp = source.storeStamp ?? "";
+  const takeStore = source.storeId !== undefined && sourceStoreStamp > (target.storeStamp ?? "");
   const moved = itemKeys(source);
   const merged: ItemRow = {
     ...target,
     extraKeys: sortedUnique([...target.extraKeys, ...moved].filter((k) => k !== target.key)),
     dontSuggest: takeFlag ? source.dontSuggest : target.dontSuggest,
     dontSuggestStamp: takeFlag ? source.dontSuggestStamp : target.dontSuggestStamp,
+    ...(takeStore ? { storeId: source.storeId, storeStamp: sourceStoreStamp } : {}),
   };
   // Order matters: put the survivor first so it claims the source's keys (a put
   // wins the index entry), then remove the source, which drops only keys it

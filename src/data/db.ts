@@ -1,9 +1,11 @@
 // IndexedDB, raw: opening, schema, versioning, one read of everything and one atomic write.
 // No wrapper library; a few promise helpers over the platform API.
 //
-// Schema version 1 (the IndexedDB database version IS the stored schema version; it is also
+// Schema version 2 (the IndexedDB database version IS the stored schema version; it is also
 // written to the "meta" store so a mismatch is visible in the data):
-//   adds, items, pointers, purchases, marks   keyPath "id" / "opId" (marks)
+//   adds, items, pointers, purchases, stores, marks
+//                                             keyPath "id" / "opId" (marks); `stores` came in
+//                                             version 2 (store rows, see shared/stores.ts)
 //   queue                                     keyPath "key": `${stamp}|${seq}|${opId}` so the
 //                                             queue reads back in the order it was made
 //   meta                                      out-of-line keys: schemaVersion, deviceId, epoch,
@@ -14,13 +16,14 @@
 // explicit destroy() calls.
 
 import type { Mark } from "../../shared/client-merge.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { Op } from "../../shared/ops.ts";
 
 export const DB_NAME = "provisions";
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
-export type StoreName = "adds" | "items" | "pointers" | "purchases" | "queue" | "marks" | "meta";
+export type StoreName =
+  "adds" | "items" | "pointers" | "purchases" | "stores" | "queue" | "marks" | "meta";
 export type MetaKey =
   "schemaVersion" | "deviceId" | "epoch" | "cursor" | "initialised" | "clock" | "status";
 
@@ -29,10 +32,13 @@ const KEY_PATHS: Record<Exclude<StoreName, "meta">, string> = {
   items: "id",
   pointers: "id",
   purchases: "id",
+  stores: "id",
   queue: "key",
   marks: "opId",
 };
 const ALL_STORES: StoreName[] = [...(Object.keys(KEY_PATHS) as StoreName[]), "meta"];
+/** The object stores version 1 created. Version 1 is frozen: new ones go in their own step. */
+const VERSION_1_STORES: StoreName[] = ["adds", "items", "pointers", "purchases", "queue", "marks"];
 
 /** A queued operation as stored. `key` orders the queue. */
 export interface QueueRecord {
@@ -53,6 +59,7 @@ export interface DiskSnapshot {
   items: ItemRow[];
   pointers: PointerRow[];
   purchases: PurchaseRow[];
+  stores: StoreRow[];
   queue: QueueRecord[];
   marks: Mark[];
   meta: Partial<Record<MetaKey, unknown>>;
@@ -117,11 +124,13 @@ function transactionDone(tx: IDBTransaction): Promise<void> {
 /** Create the stores for a database that is new, or step an older one forward. Never removes data. */
 function upgrade(db: IDBDatabase, oldVersion: number, tx: IDBTransaction): void {
   if (oldVersion < 1) {
-    for (const name of ALL_STORES) {
-      if (name === "meta") db.createObjectStore("meta");
-      else db.createObjectStore(name, { keyPath: KEY_PATHS[name] });
+    for (const name of VERSION_1_STORES) {
+      db.createObjectStore(name, { keyPath: KEY_PATHS[name as Exclude<StoreName, "meta">] });
     }
+    db.createObjectStore("meta");
   }
+  // Version 2: store rows. Only adds an object store; every row and the queue stay as they are.
+  if (oldVersion < 2) db.createObjectStore("stores", { keyPath: KEY_PATHS.stores });
   // Later versions add steps here, each guarded by `oldVersion < n`, and only ever add.
 
   // After every step, whatever the starting point: the stored version always follows the database
@@ -164,16 +173,18 @@ async function readSnapshot(db: IDBDatabase): Promise<DiskSnapshot> {
   const done = transactionDone(tx);
   const get = (name: StoreName) => request(tx.objectStore(name).getAll());
   const metaStore = tx.objectStore("meta");
-  const [adds, items, pointers, purchases, queue, marks, metaKeys, metaValues] = await Promise.all([
-    get("adds"),
-    get("items"),
-    get("pointers"),
-    get("purchases"),
-    get("queue"),
-    get("marks"),
-    request(metaStore.getAllKeys()),
-    request(metaStore.getAll()),
-  ]);
+  const [adds, items, pointers, purchases, stores, queue, marks, metaKeys, metaValues] =
+    await Promise.all([
+      get("adds"),
+      get("items"),
+      get("pointers"),
+      get("purchases"),
+      get("stores"),
+      get("queue"),
+      get("marks"),
+      request(metaStore.getAllKeys()),
+      request(metaStore.getAll()),
+    ]);
   await done;
   const meta: Partial<Record<MetaKey, unknown>> = {};
   (metaKeys as string[]).forEach((key, index) => {
@@ -184,6 +195,7 @@ async function readSnapshot(db: IDBDatabase): Promise<DiskSnapshot> {
     items: items as ItemRow[],
     pointers: pointers as PointerRow[],
     purchases: purchases as PurchaseRow[],
+    stores: stores as StoreRow[],
     queue: queue as QueueRecord[],
     marks: marks as Mark[],
     meta,

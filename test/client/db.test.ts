@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildRequest } from "../../shared/client-merge.ts";
 import { formatStamp } from "../../shared/clock.ts";
+import type { Op } from "../../shared/ops.ts";
+import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
 import { openDisk, SCHEMA_VERSION, StoreError } from "../../src/data/db.ts";
 import { requestPersistence } from "../../src/data/device.ts";
 import { LocalStore } from "../../src/data/store.ts";
@@ -33,7 +36,7 @@ describe("opening", () => {
     expect(store.getDeviceId()).toMatch(/^[0-9a-f-]{36}$/);
     const db = await rawOpen(name);
     expect([...db.objectStoreNames].sort()).toEqual(
-      ["adds", "items", "marks", "meta", "pointers", "purchases", "queue"].sort(),
+      ["adds", "items", "marks", "meta", "pointers", "purchases", "queue", "stores"].sort(),
     );
     expect(db.version).toBe(SCHEMA_VERSION);
     db.close();
@@ -275,6 +278,129 @@ describe("writes", () => {
     const snapshot = await disk.readAll();
     expect(snapshot.items).toEqual([]);
     expect(snapshot.adds).toEqual([]);
+    disk.close();
+  });
+});
+
+describe("upgrading from version 1 (before stores)", () => {
+  /** A database exactly as version 1 left it: the six stores and meta, no `stores`, rows and a queue. */
+  async function makeVersionOne(name: string): Promise<{ queued: Op }> {
+    const queued: Op = {
+      id: "dev-1-op-1",
+      deviceId: "dev-1",
+      stamp: formatStamp(START, 0, "dev-1"),
+      deviceTime: START,
+      protocol: 2,
+      type: "add",
+      addId: "add-2",
+      itemId: "item-eggs",
+      name: "Eggs",
+      note: "",
+      urgent: false,
+    };
+    const db = await rawOpen(name, 1, (d) => {
+      for (const [store, keyPath] of [
+        ["adds", "id"],
+        ["items", "id"],
+        ["pointers", "id"],
+        ["purchases", "id"],
+        ["queue", "key"],
+        ["marks", "opId"],
+      ] as const) {
+        d.createObjectStore(store, { keyPath });
+      }
+      d.createObjectStore("meta");
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(["adds", "items", "queue", "meta"], "readwrite");
+      tx.objectStore("items").put(itemRow("item-milk", "Milk"));
+      tx.objectStore("adds").put(addRow("add-1", "item-milk"));
+      tx.objectStore("queue").put({ key: `${queued.stamp}|000000001|${queued.id}`, op: queued });
+      const meta = tx.objectStore("meta");
+      meta.put(1, "schemaVersion");
+      meta.put("dev-1", "deviceId");
+      meta.put("epoch-1", "epoch");
+      meta.put(7, "cursor");
+      meta.put(true, "initialised");
+      meta.put({ ms: START, counter: 1 }, "clock");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return { queued };
+  }
+
+  it("keeps every row, the queue, the cursor and the device, and adds an empty stores store", async () => {
+    const name = dbName();
+    const { queued } = await makeVersionOne(name);
+    const store = await openStore(name);
+    expect(store.phase).not.toBe("error");
+    expect(store.getSnapshot().error).toBeNull();
+    expect(store.listItems().map((row) => row.name)).toEqual(["Milk"]);
+    expect(store.listAdds().map((row) => row.id)).toEqual(["add-1"]);
+    expect(store.listStores()).toEqual([]);
+    expect(store.getQueue().map((op) => op.id)).toEqual([queued.id]);
+    expect(store.getDeviceId()).toBe("dev-1");
+    expect(store.getEpoch()).toBe("epoch-1");
+    expect(store.getCursor()).toBe(7);
+    // The unsent operation is still replayed into what the phone shows.
+    expect(
+      store
+        .getView()
+        .input()
+        .items.map((item) => item.name)
+        .sort(),
+    ).toEqual(["Eggs", "Milk"]);
+    // The upgraded phone's next sync carries the queued operation, under the current protocol.
+    const request = buildRequest(store, { deviceId: store.getDeviceId() });
+    expect(request.operations.map((sent) => sent.id)).toEqual([queued.id]);
+    expect(request.protocol).toBe(PROTOCOL_VERSION);
+    expect(request.cursor).toBe(7);
+    await store.close();
+
+    const db = await rawOpen(name);
+    expect(db.version).toBe(2);
+    expect([...db.objectStoreNames].sort()).toEqual(
+      ["adds", "items", "marks", "meta", "pointers", "purchases", "queue", "stores"].sort(),
+    );
+    const version = await new Promise((resolve) => {
+      const req = db.transaction("meta").objectStore("meta").get("schemaVersion");
+      req.onsuccess = () => resolve(req.result);
+    });
+    expect(version).toBe(2);
+    db.close();
+  });
+
+  it("store rows written after the upgrade are there after a reopen, and the queue is unchanged", async () => {
+    const name = dbName();
+    await makeVersionOne(name);
+    const disk = await openDisk(name, handlers);
+    const row = { id: "store-corner", name: "Corner Shop", nameStamp: "s", removedStamp: null };
+    await disk.commit([{ kind: "put", store: "stores", value: row }]);
+    disk.close();
+    const again = await openDisk(name, handlers);
+    const snapshot = await again.readAll();
+    expect(snapshot.stores).toEqual([row]);
+    expect(snapshot.queue).toHaveLength(1);
+    expect(snapshot.items).toHaveLength(1);
+    again.close();
+    const store = await openStore(name);
+    expect(store.listStores()).toEqual([row]);
+    expect(store.getQueue()).toHaveLength(1);
+  });
+
+  it("a store row clears with the rest when the phone starts over", async () => {
+    const name = dbName();
+    const disk = await openDisk(name, handlers);
+    await disk.commit([
+      {
+        kind: "put",
+        store: "stores",
+        value: { id: "s1", name: "A", nameStamp: "s", removedStamp: null },
+      },
+    ]);
+    await disk.commit([{ kind: "clear", store: "stores" }]);
+    expect((await disk.readAll()).stores).toEqual([]);
     disk.close();
   });
 });

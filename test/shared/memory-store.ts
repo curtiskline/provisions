@@ -1,10 +1,11 @@
-import type { AddRow, ItemRow, PointerRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, StoreRow } from "../../shared/model.ts";
 import type { Store } from "../../shared/store.ts";
 
 export interface Snapshot {
   adds: AddRow[];
   items: ItemRow[];
   pointers: PointerRow[];
+  stores: StoreRow[];
   /** The key index as [key, owning item ID], sorted by key. */
   keys: [string, string][];
 }
@@ -14,6 +15,7 @@ export class MemoryStore implements Store {
   private adds = new Map<string, AddRow>();
   private items = new Map<string, ItemRow>();
   private pointers = new Map<string, PointerRow>();
+  private stores = new Map<string, StoreRow>();
   private keys = new Map<string, string>();
 
   getAdd(id: string): AddRow | undefined {
@@ -68,11 +70,25 @@ export class MemoryStore implements Store {
     return this.keys.get(key);
   }
 
+  getStore(id: string): StoreRow | undefined {
+    const row = this.stores.get(id);
+    return row === undefined ? undefined : structuredClone(row);
+  }
+
+  putStore(row: StoreRow): void {
+    this.stores.set(row.id, structuredClone(row));
+  }
+
+  listStores(): StoreRow[] {
+    return [...this.stores.values()].map((row) => structuredClone(row));
+  }
+
   /** Replace everything with a snapshot taken earlier (transaction rollback in tests). */
   restore(snapshot: Snapshot): void {
     this.adds = new Map(snapshot.adds.map((row) => [row.id, structuredClone(row)]));
     this.items = new Map(snapshot.items.map((row) => [row.id, structuredClone(row)]));
     this.pointers = new Map(snapshot.pointers.map((row) => [row.id, structuredClone(row)]));
+    this.stores = new Map(snapshot.stores.map((row) => [row.id, structuredClone(row)]));
     this.keys = new Map(snapshot.keys);
   }
 
@@ -83,6 +99,7 @@ export class MemoryStore implements Store {
       adds: [...this.adds.values()].map((row) => structuredClone(row)).sort(byId),
       items: [...this.items.values()].map((row) => structuredClone(row)).sort(byId),
       pointers: [...this.pointers.values()].map((row) => structuredClone(row)).sort(byId),
+      stores: [...this.stores.values()].map((row) => structuredClone(row)).sort(byId),
       keys: [...this.keys.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
     };
   }

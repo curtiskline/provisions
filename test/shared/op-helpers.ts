@@ -37,7 +37,7 @@ export const op = {
     ms: number,
     addId: string,
     itemId = "item-milk",
-    extra: { note?: string; urgent?: boolean } = {},
+    extra: { note?: string; urgent?: boolean; storeId?: string } = {},
   ): Op {
     return {
       ...base(deviceId, ms),
@@ -46,6 +46,7 @@ export const op = {
       itemId,
       note: extra.note ?? "",
       urgent: extra.urgent ?? false,
+      ...(extra.storeId === undefined ? {} : { storeId: extra.storeId }),
     };
   },
   /** Typed text that matched no local item: `itemId` is a PROPOSED new item ID. */
@@ -55,7 +56,7 @@ export const op = {
     addId: string,
     proposedItemId: string,
     name: string,
-    extra: { note?: string; urgent?: boolean } = {},
+    extra: { note?: string; urgent?: boolean; storeId?: string } = {},
   ): Op {
     return {
       ...base(deviceId, ms),
@@ -65,6 +66,7 @@ export const op = {
       name,
       note: extra.note ?? "",
       urgent: extra.urgent ?? false,
+      ...(extra.storeId === undefined ? {} : { storeId: extra.storeId }),
     };
   },
   rename(deviceId: string, ms: number, itemId: string, name: string): Op {
@@ -75,6 +77,18 @@ export const op = {
   },
   dontSuggest(deviceId: string, ms: number, itemId: string, value: boolean): Op {
     return { ...base(deviceId, ms), type: "dont-suggest", itemId, value };
+  },
+  setStore(deviceId: string, ms: number, itemId: string, storeId: string): Op {
+    return { ...base(deviceId, ms), type: "set-store", itemId, storeId };
+  },
+  storeAdd(deviceId: string, ms: number, storeId: string, name: string): Op {
+    return { ...base(deviceId, ms), type: "store-add", storeId, name };
+  },
+  storeRename(deviceId: string, ms: number, storeId: string, name: string): Op {
+    return { ...base(deviceId, ms), type: "store-rename", storeId, name };
+  },
+  storeRemove(deviceId: string, ms: number, storeId: string): Op {
+    return { ...base(deviceId, ms), type: "store-remove", storeId };
   },
   edit(
     deviceId: string,

@@ -1,10 +1,11 @@
-import type { AddRow, ItemRow, PointerRow } from "./model.ts";
+import type { AddRow, ItemRow, PointerRow, StoreRow } from "./model.ts";
 
 /**
  * What the reducer reads and writes through. Synchronous on purpose: the
  * Durable Object uses indexed SQL, the phone an in-memory map. The reducer
- * never needs the whole data set: every method is a lookup by ID or key, or
- * the one indexed reverse lookup `pointersTo`.
+ * never needs the whole data set: every method is a lookup by ID or key, the
+ * one indexed reverse lookup `pointersTo`, or `listStores` (a table of at most
+ * MAX_CUSTOM_STORE_ROWS rows plus the built-ins).
  * Implementations must return values the caller may not mutate in place
  * (or copies); the reducer never mutates what it reads.
  */
@@ -35,6 +36,15 @@ export interface Store {
   putPointer(row: PointerRow): void;
   /** IDs of every pointer whose target is `target`. */
   pointersTo(target: string): string[];
+
+  /** A store row by ID. Built-in stores have a row only once renamed or removed. */
+  getStore(id: string): StoreRow | undefined;
+  putStore(row: StoreRow): void;
+  /**
+   * Every store row. The table is at most MAX_CUSTOM_STORE_ROWS rows plus the built-ins, so a full list is fine; the
+   * name and limit checks read it.
+   */
+  listStores(): StoreRow[];
 
   /** The live item that owns a match key (the derived unique-key index). */
   getKeyOwner(key: string): string | undefined;

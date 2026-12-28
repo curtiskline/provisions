@@ -751,3 +751,117 @@ describe("sync simulation: R20, both phones offline when they act", () => {
     );
   });
 });
+
+describe("sync simulation: stores", () => {
+  const storeOf = (sim: Sim, name: string) =>
+    sim.server.snapshot().items.find((item) => item.name === name)?.storeId;
+
+  it("two phones set different stores offline: the later stamp wins on both, whichever syncs first", () => {
+    for (const [first, second, winner] of [
+      ["builtin-drugstore", "builtin-target", "builtin-target"],
+      ["builtin-target", "builtin-drugstore", "builtin-drugstore"],
+    ] as const) {
+      eachSyncOrder(
+        () => seeded(),
+        (sim) => {
+          sim.A.setStore("Milk", first);
+          sim.advance(10_000); // clearly later than phone B's 3 s of clock skew
+          sim.B.setStore("Milk", second);
+        },
+        (sim) => {
+          expect(storeOf(sim, "Milk")).toBe(winner);
+          for (const phone of [sim.A, sim.B]) {
+            const milk = phone.viewRows().items.find((item) => item.name === "Milk");
+            expect(milk?.storeId).toBe(winner);
+          }
+          expect(sim.server.snapshot().items.find((i) => i.name === "Eggs")).not.toHaveProperty(
+            "storeId",
+          );
+        },
+      );
+    }
+  });
+
+  it("a store added on one phone shows on the other, with an item moved into it, and a rename follows", () => {
+    const sim = seeded();
+    const { storeId } = sim.A.addStore("Corner Shop");
+    sim.A.setStore("Milk", storeId);
+    sim.settle();
+    expect(sim.B.stores().map((row) => row.name)).toEqual(["Corner Shop"]);
+    expect(sim.B.viewRows().items.find((i) => i.name === "Milk")?.storeId).toBe(storeId);
+    sim.advance(MINUTE);
+    sim.B.renameStore(storeId, "Corner Market");
+    sim.settle();
+    expect(sim.A.stores().map((row) => row.name)).toEqual(["Corner Market"]);
+    expect(quietProblems(sim)).toEqual([]);
+  });
+
+  it("remove on one phone and rename on another converge on a removed store, whichever syncs first", () => {
+    eachSyncOrder(
+      () => {
+        const sim = seeded();
+        sim.A.addStore("Corner Shop");
+        sim.settle();
+        return sim;
+      },
+      (sim) => {
+        const id = sim.A.stores()[0]?.id as string;
+        sim.A.removeStore(id);
+        sim.advance(10_000);
+        sim.B.renameStore(id, "Corner Market");
+      },
+      (sim) => {
+        const rows = sim.server.snapshot().stores;
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.removedStamp).not.toBeNull();
+        expect(rows[0]?.name).toBe("Corner Market");
+      },
+    );
+  });
+
+  it("two phones add a store of the same name: the first to arrive keeps it, the other gets a mark and its items read as the default", () => {
+    const sim = seeded();
+    const a = sim.A.addStore("Corner Shop");
+    sim.A.setStore("Milk", a.storeId);
+    const b = sim.B.addStore("corner shop");
+    sim.B.setStore("Eggs", b.storeId);
+    sim.A.syncToEnd();
+    sim.B.syncToEnd();
+    sim.settle();
+    expect(sim.server.snapshot().stores.map((row) => row.id)).toEqual([a.storeId]);
+    // B's phone dropped the refused operation from its queue and was told who owns the name.
+    expect(sim.B.state.getMarks()).toHaveLength(1);
+    expect(sim.B.state.getMarks()[0]).toMatchObject({
+      outcome: "not-applied",
+      reason: "store-name-taken",
+      ownerStoreId: a.storeId,
+      op: { type: "store-add" },
+    });
+    expect(sim.B.state.getQueue()).toEqual([]);
+    // Eggs still points at the store that was never created; it reads as the default.
+    expect(storeOf(sim, "Eggs")).toBe(b.storeId);
+    expect(sim.B.stores().map((row) => row.id)).toEqual([a.storeId]);
+    expect(quietProblems(sim)).toEqual([]);
+  });
+
+  it("a phone that adds a store and uses it before syncing sees it at once, and the server agrees after", () => {
+    const sim = seeded();
+    const { storeId } = sim.A.addStore("Corner Shop");
+    sim.A.setStore("Milk", storeId);
+    expect(sim.A.stores().map((row) => row.id)).toEqual([storeId]);
+    expect(sim.A.viewRows().items.find((i) => i.name === "Milk")?.storeId).toBe(storeId);
+    expect(sim.A.state.listStores()).toEqual([]); // the server rows are not touched by the replay
+    sim.settle();
+    expect(sim.server.snapshot().stores.map((row) => row.id)).toEqual([storeId]);
+  });
+
+  it("a typed add with a store, queued on a phone that never meets an existing item of that name, creates the item in the store on both phones", () => {
+    const sim = seeded();
+    sim.A.addText("Bandages", { storeId: "builtin-drugstore" });
+    sim.settle();
+    expect(storeOf(sim, "Bandages")).toBe("builtin-drugstore");
+    expect(sim.B.viewRows().items.find((i) => i.name === "Bandages")?.storeId).toBe(
+      "builtin-drugstore",
+    );
+  });
+});

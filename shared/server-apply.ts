@@ -137,13 +137,23 @@ function watched(store: Store): { store: Store; failed: () => boolean } {
       putPointer: (row) => guard(() => store.putPointer(row)),
       pointersTo: (target) => guard(() => store.pointersTo(target)),
       getKeyOwner: (key) => guard(() => store.getKeyOwner(key)),
+      getStore: (id) => guard(() => store.getStore(id)),
+      putStore: (row) => guard(() => store.putStore(row)),
+      listStores: () => guard(() => store.listStores()),
     },
   };
 }
 
 function storedOutcome(result: ApplyResult): StoredOutcome {
   if (result.outcome === "not-applied") {
-    return { status: "not-applied", reason: result.reason, ownerItemId: result.ownerItemId };
+    switch (result.reason) {
+      case "name-taken":
+        return { status: "not-applied", reason: result.reason, ownerItemId: result.ownerItemId };
+      case "store-name-taken":
+        return { status: "not-applied", reason: result.reason, ownerStoreId: result.ownerStoreId };
+      case "store-limit":
+        return { status: "not-applied", reason: result.reason, limit: result.limit };
+    }
   }
   return { status: "applied" };
 }

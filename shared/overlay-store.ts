@@ -6,7 +6,7 @@
 // the item no longer owns.
 
 import { itemKeys } from "./items.ts";
-import type { AddRow, ItemRow, PointerRow } from "./model.ts";
+import type { AddRow, ItemRow, PointerRow, StoreRow } from "./model.ts";
 import type { Store } from "./store.ts";
 
 /** A Store that can also list what it holds (the phone holds everything in memory). */
@@ -23,6 +23,7 @@ interface Layer {
   pointers: Map<string, PointerRow>;
   /** null: the key is released, whatever the base index says. */
   keys: Map<string, string | null>;
+  stores: Map<string, StoreRow>;
 }
 
 export class OverlayStore implements ListableStore {
@@ -32,6 +33,7 @@ export class OverlayStore implements ListableStore {
     items: new Map(),
     pointers: new Map(),
     keys: new Map(),
+    stores: new Map(),
   };
 
   constructor(base: ListableStore) {
@@ -45,6 +47,7 @@ export class OverlayStore implements ListableStore {
       items: new Map(this.layer.items),
       pointers: new Map(this.layer.pointers),
       keys: new Map(this.layer.keys),
+      stores: new Map(this.layer.stores),
     } satisfies Layer;
   }
 
@@ -105,6 +108,21 @@ export class OverlayStore implements ListableStore {
     }
     for (const row of this.layer.pointers.values()) if (row.target === target) ids.add(row.id);
     return [...ids];
+  }
+
+  getStore(id: string): StoreRow | undefined {
+    const row = this.layer.stores.get(id);
+    return row === undefined ? this.base.getStore(id) : structuredClone(row);
+  }
+
+  putStore(row: StoreRow): void {
+    this.layer.stores.set(row.id, structuredClone(row));
+  }
+
+  listStores(): StoreRow[] {
+    const all = new Map(this.base.listStores().map((row) => [row.id, row]));
+    for (const [id, row] of this.layer.stores) all.set(id, row);
+    return [...all.values()];
   }
 
   getKeyOwner(key: string): string | undefined {

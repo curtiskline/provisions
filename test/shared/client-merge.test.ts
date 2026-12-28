@@ -643,17 +643,22 @@ describe("replay over rows that already hold the operation's effect (applied but
   }
 
   function rowsAndView(state: MemoryClientState, replayed: Op) {
+    const byId = <T extends { id: string }>(rows: T[]) =>
+      [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
     const rows = JSON.stringify({
       adds: state.listAdds(),
       items: state.listItems(),
       pointers: state.listPointers(),
+      stores: byId(state.listStores()),
     });
     state.enqueue(replayed);
-    const input = buildView(state).input();
+    const built = buildView(state);
+    const input = { ...built.input(), stores: built.store.listStores() };
     const view = JSON.stringify({
-      adds: [...input.adds].sort((a, b) => (a.id < b.id ? -1 : 1)),
-      items: [...input.items].sort((a, b) => (a.id < b.id ? -1 : 1)),
-      pointers: [...input.pointers].sort((a, b) => (a.id < b.id ? -1 : 1)),
+      adds: byId(input.adds),
+      items: byId(input.items),
+      pointers: byId(input.pointers),
+      stores: byId(input.stores),
     });
     return { rows, view };
   }
@@ -674,6 +679,25 @@ describe("replay over rows that already hold the operation's effect (applied but
     ["rename", [], op.rename(A, at(5), "item-milk", "Whole milk")],
     ["combine", [], op.combine(A, at(5), "item-oat", "item-milk")],
     ["dont-suggest", [], op.dontSuggest(A, at(5), "item-milk", true)],
+    ["set-store", [], op.setStore(A, at(5), "item-milk", "builtin-target")],
+    ["store-add", [], op.storeAdd(A, at(5), "corner", "Corner Shop")],
+    [
+      "store-rename",
+      [op.storeAdd(B, at(4), "corner", "Corner Shop")],
+      op.storeRename(A, at(5), "corner", "Corner Market"),
+    ],
+    ["store-rename of a built-in", [], op.storeRename(A, at(5), "builtin-target", "Costco")],
+    [
+      "store-remove",
+      [op.storeAdd(B, at(4), "corner", "Corner Shop")],
+      op.storeRemove(A, at(5), "corner"),
+    ],
+    ["store-remove of a built-in", [], op.storeRemove(A, at(5), "builtin-drugstore")],
+    [
+      "add of typed text with a store",
+      [],
+      op.addTyped(A, at(5), "a9", "item-rice", "Rice", { storeId: "builtin-target" }),
+    ],
   ];
 
   for (const [name, setup, queued] of cases) {
@@ -713,6 +737,187 @@ describe("replay over rows that already hold the operation's effect (applied but
     expect(replayed.note).toBe(stored.note);
     expect({ ...replayed, noteStamp: "" }).toEqual({ ...stored, noteStamp: "" });
     expect(replayed.noteStamp).not.toBe(stored.noteStamp);
+  });
+});
+
+describe("stores in the phone's merge and view", () => {
+  it("a pulled store row is stored, and the view carries it with the queue replayed on top", () => {
+    const { state, server, serve, round } = rig();
+    serve([op.storeAdd(B, at(1), "corner", "Corner Shop")]);
+    round();
+    expect(state.getStore("corner")).toMatchObject({ name: "Corner Shop", removedStamp: null });
+    state.enqueue(op.storeRename(A, at(5), "corner", "Corner Market"));
+    state.enqueue(op.storeRename(A, at(6), "builtin-target", "Costco"));
+    const view = buildView(state).store;
+    expect(
+      view
+        .listStores()
+        .map((r) => [r.id, r.name])
+        .sort(),
+    ).toEqual([
+      ["builtin-target", "Costco"],
+      ["corner", "Corner Market"],
+    ]);
+    // The server rows are not touched by the replay.
+    expect(state.getStore("corner")?.name).toBe("Corner Shop");
+    expect(state.getStore("builtin-target")).toBeUndefined();
+    expect(server.getStore("corner")?.name).toBe("Corner Shop");
+  });
+
+  it("a store row's stamps, and an item's store stamp, are folded into the clock", () => {
+    for (const ahead of [
+      [op.storeAdd(B, at(40), "corner", "Corner Shop")],
+      [op.storeRemove(B, at(40), "builtin-target")],
+      [
+        op.addTyped(B, at(1), "a1", "item-milk", "Milk"),
+        op.setStore(B, at(40), "item-milk", "builtin-target"),
+      ],
+    ]) {
+      const { state, server, serve } = rig();
+      serve(ahead);
+      const response = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: at(10) }));
+      mergeResponse(state, response);
+      expect(state.getClock().ms).toBe(at(40));
+    }
+  });
+
+  it("an epoch change drops the store rows with the others and keeps the queue", () => {
+    const { state, server, serve, round } = rig();
+    serve([op.storeAdd(B, at(1), "corner", "Corner Shop")]);
+    round();
+    expect(state.listStores()).toHaveLength(1);
+    state.enqueue(op.storeAdd(A, at(2), "other", "Other Shop"));
+    mergeResponse(state, { kind: "epoch-changed", epoch: "epoch-2" });
+    expect(state.listStores()).toEqual([]);
+    expect(state.getQueue()).toHaveLength(1);
+    expect(server.getEpoch()).toBe("epoch-1");
+  });
+
+  it("a store operation the server did not apply leaves the queue as a mark naming the owner or the limit", () => {
+    const { state, server, serve, round } = rig();
+    serve([op.storeAdd(B, at(1), "corner", "Corner Shop")]);
+    round();
+    const taken = op.storeAdd(A, at(5), "other", "corner shop");
+    const renamed = op.storeRename(A, at(6), "builtin-target", "CORNER SHOP");
+    const fine = op.storeAdd(A, at(7), "fresh", "Fresh Market");
+    for (const next of [taken, renamed, fine]) state.enqueue(next);
+    const { result } = round();
+    expect(result).toMatchObject({ kind: "ok", answered: 3 });
+    expect(state.getQueue()).toEqual([]);
+    const marks = state.getMarks();
+    expect(marks.find((m) => m.opId === taken.id)).toMatchObject({
+      outcome: "not-applied",
+      reason: "store-name-taken",
+      ownerStoreId: "corner",
+    });
+    expect(marks.find((m) => m.opId === renamed.id)).toMatchObject({
+      outcome: "not-applied",
+      reason: "store-name-taken",
+      ownerStoreId: "corner",
+    });
+    expect(marks.find((m) => m.opId === fine.id)).toBeUndefined();
+    expect(state.getStore("fresh")).toBeDefined();
+    expect(server.getStore("other")).toBeUndefined();
+  });
+
+  it("a store-limit refusal is a mark too, including through an 'already applied' answer", () => {
+    const { state, server, serve, round } = rig();
+    for (let n = 0; n < 27; n++) serve([op.storeAdd(B, at(n), `s-${n}`, `Store ${n}`)]);
+    round();
+    const over = op.storeAdd(A, at(50), "one-more", "One More");
+    state.enqueue(over);
+    // The first answer is lost: the server applied it, the phone never heard.
+    applySync(server, buildRequest(state, { deviceId: A }), { now: NOW });
+    const { response } = round();
+    expect(ok(response).outcomes[0]).toMatchObject({ status: "already-applied" });
+    expect(state.getMarks()).toHaveLength(1);
+    expect(state.getMarks()[0]).toMatchObject({
+      outcome: "not-applied",
+      reason: "store-limit",
+      limit: "live",
+    });
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("a store-limit refusal is understood whatever its limit says, and the mark carries it", () => {
+    const { state, server } = rig();
+    const queued = op.storeAdd(A, at(1), "one", "One");
+    state.enqueue(queued);
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const future = {
+      opId: queued.id,
+      status: "not-applied",
+      reason: "store-limit",
+      limit: "something-new",
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [future] })).toMatchObject({ kind: "ok" });
+    expect(state.getMarks()[0]).toMatchObject({ reason: "store-limit", limit: "something-new" });
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("a not-applied outcome with no reason is an item name-taken refusal, as it was before reasons", () => {
+    const { state, server } = rig();
+    const queued = op.rename(A, at(1), "item-milk", "Oat milk");
+    state.enqueue(queued);
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const old = {
+      opId: queued.id,
+      status: "not-applied",
+      ownerItemId: "item-oat",
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [old] })).toMatchObject({ kind: "ok" });
+    expect(state.getMarks()).toEqual([
+      { opId: queued.id, op: queued, outcome: "not-applied", ownerItemId: "item-oat" },
+    ]);
+    expect(state.getQueue()).toEqual([]);
+  });
+
+  it("a refusal for a reason this version does not know changes nothing and asks for an update", () => {
+    const { state, server } = rig();
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const unknown = {
+      opId: "x",
+      status: "not-applied",
+      reason: "something-new",
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [unknown, ...real.outcomes] })).toEqual({
+      kind: "update-required",
+    });
+    expect(state.getStatus()).toBe("update-required");
+    expect(state.getQueue()).toHaveLength(1);
+    const wrapped = {
+      opId: "y",
+      status: "already-applied",
+      original: { status: "not-applied", reason: "something-new" },
+    } as unknown as SyncOk["outcomes"][number];
+    expect(mergeResponse(state, { ...real, outcomes: [wrapped] })).toEqual({
+      kind: "update-required",
+    });
+  });
+
+  it("an outcome of a status this version does not know, direct or wrapped, changes nothing", () => {
+    const { state, server } = rig();
+    state.enqueue(op.addTyped(A, at(1), "a1", "item-milk", "Milk"));
+    const real = ok(applySync(server, buildRequest(state, { deviceId: A }), { now: NOW }));
+    const queuedId = state.getQueue()[0]?.id as string;
+    const direct = { opId: queuedId, status: "some-future-status" };
+    const wrapped = {
+      opId: queuedId,
+      status: "already-applied",
+      original: { status: "some-future-status" },
+    };
+    for (const outcome of [direct, wrapped]) {
+      expect(
+        mergeResponse(state, {
+          ...real,
+          outcomes: [outcome as unknown as SyncOk["outcomes"][number]],
+        }),
+      ).toEqual({ kind: "update-required" });
+      expect(state.getStatus()).toBe("update-required");
+      expect(state.getQueue()).toHaveLength(1);
+      expect(state.getCursor()).toBe(0);
+    }
   });
 });
 
@@ -757,6 +962,28 @@ describe("the overlay store", () => {
     expect(overlay.getKeyOwner("oat milk")).toBeUndefined();
     expect(overlay.getKeyOwner("oat drink")).toBeUndefined();
     expect(state.getKeyOwner("oat milk")).toBe("x");
+  });
+
+  it("store rows read through to the base, a put shadows it, the list merges both, and restore undoes it", () => {
+    const state = base();
+    state.putStore({ id: "corner", name: "Corner Shop", nameStamp: "s1", removedStamp: null });
+    const overlay = new OverlayStore(state);
+    const saved = overlay.save();
+    expect(overlay.getStore("corner")?.name).toBe("Corner Shop");
+    overlay.putStore({ id: "corner", name: "Corner Market", nameStamp: "s2", removedStamp: null });
+    overlay.putStore({ id: "builtin-target", name: "Target", nameStamp: "", removedStamp: "r" });
+    expect(overlay.getStore("corner")?.name).toBe("Corner Market");
+    expect(state.getStore("corner")?.name).toBe("Corner Shop");
+    expect(state.getStore("builtin-target")).toBeUndefined();
+    expect(
+      overlay
+        .listStores()
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual(["builtin-target", "corner"]);
+    overlay.restore(saved);
+    expect(overlay.getStore("corner")?.name).toBe("Corner Shop");
+    expect(overlay.getStore("builtin-target")).toBeUndefined();
   });
 
   it("a removed item hides the base's row and releases its keys; a pointer put for the ID replaces it in the lists", () => {

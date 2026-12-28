@@ -14,11 +14,11 @@
 //  - A change in the shape of stored rows needs a decision about the protocol version, because
 //    phones hold the old shape (see shared/protocol.ts).
 //
-// Tables hold the rows the app stores. Items and adds are stored as one JSON
+// Tables hold the rows the app stores. Items, adds and stores are stored as one JSON
 // text each (the shared row types are plain JSON, arrays in canonical order), keyed by ID. Pointers
 // and purchases have real columns because they are looked up by them.
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * Created before anything else so that the stored version can be read. Frozen layout once released.
@@ -89,6 +89,27 @@ export const MIGRATIONS: readonly (readonly string[])[] = [
       sequence INTEGER NOT NULL,
       PRIMARY KEY (table_name, row_id)
     )`,
+    "CREATE INDEX changes_sequence ON changes (sequence)",
+  ],
+  // 1 -> 2: stores. A new table for the rows, and `changes` rebuilt so its CHECK allows 'store'
+  // (SQLite cannot alter a CHECK). Every `changes` entry is copied as it is, sequence included, so
+  // no phone is sent anything again. No stored row is rewritten, so nothing is re-recorded.
+  [
+    // The shared StoreRow as JSON by ID, like items.
+    `CREATE TABLE stores (
+      id TEXT PRIMARY KEY,
+      data TEXT NOT NULL
+    )`,
+    `CREATE TABLE changes_next (
+      table_name TEXT NOT NULL CHECK (table_name IN ('add', 'item', 'pointer', 'purchase', 'store')),
+      row_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      PRIMARY KEY (table_name, row_id)
+    )`,
+    "INSERT INTO changes_next (table_name, row_id, sequence) SELECT table_name, row_id, sequence FROM changes",
+    // Dropping the table drops its index with it.
+    "DROP TABLE changes",
+    "ALTER TABLE changes_next RENAME TO changes",
     "CREATE INDEX changes_sequence ON changes (sequence)",
   ],
 ];

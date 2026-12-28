@@ -74,6 +74,10 @@ const OP_TYPES = new Set([
   "rename",
   "combine",
   "dont-suggest",
+  "set-store",
+  "store-add",
+  "store-rename",
+  "store-remove",
 ]);
 
 const shorten = (value: unknown): string => (typeof value === "string" ? value.slice(0, 8) : "");

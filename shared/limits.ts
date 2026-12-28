@@ -6,6 +6,14 @@ import { MAX_IDS_PER_OP, type Op } from "./ops.ts";
 
 export { MAX_IDS_PER_OP };
 
+/** Stores a household may have at once (the built-in ones that are still live count). */
+export const MAX_LIVE_STORES = 30;
+/**
+ * Stored rows of custom stores, removed ones included (they are never deleted). A built-in store's
+ * row never counts and is never refused for this limit, so the table holds at most this many rows
+ * plus one per built-in store.
+ */
+export const MAX_CUSTOM_STORE_ROWS = 500;
 /** Bytes in one request body. */
 export const MAX_REQUEST_BYTES = 256 * 1024;
 /** Operations in one request. A longer queue goes in several requests, in order. */

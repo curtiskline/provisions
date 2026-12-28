@@ -29,6 +29,12 @@ export interface AddOp extends OpBase {
   name?: string;
   note: string;
   urgent: boolean;
+  /**
+   * The store a NEW item is bought from. Used only when this add creates the item (typed text that
+   * matched nothing); ignored when the add goes to an existing item, names an item by ID, or was
+   * already applied. A plain ID that need not name a live store.
+   */
+  storeId?: string;
 }
 
 /** Set note and/or urgent on every add seen. */
@@ -80,8 +86,46 @@ export interface DontSuggestOp extends OpBase {
   value: boolean;
 }
 
+/** Set the store an item is bought from. Last writer wins. `storeId` need not name a live store. */
+export interface SetStoreOp extends OpBase {
+  type: "set-store";
+  itemId: string;
+  storeId: string;
+}
+
+/** Add a store under a new ID proposed by the phone. Does nothing if that ID already has a row. */
+export interface StoreAddOp extends OpBase {
+  type: "store-add";
+  storeId: string;
+  name: string;
+}
+
+/** Rename a custom store, or a built-in one (which creates its row). Last writer wins. */
+export interface StoreRenameOp extends OpBase {
+  type: "store-rename";
+  storeId: string;
+  name: string;
+}
+
+/** Remove a store for good (the earliest removal wins). The default store cannot be removed. */
+export interface StoreRemoveOp extends OpBase {
+  type: "store-remove";
+  storeId: string;
+}
+
 export type Op =
-  AddOp | EditOp | CheckOp | UncheckOp | RemoveOp | RenameOp | CombineOp | DontSuggestOp;
+  | AddOp
+  | EditOp
+  | CheckOp
+  | UncheckOp
+  | RemoveOp
+  | RenameOp
+  | CombineOp
+  | DontSuggestOp
+  | SetStoreOp
+  | StoreAddOp
+  | StoreRenameOp
+  | StoreRemoveOp;
 export type OpType = Op["type"];
 
 export const MAX_IDS_PER_OP = 200;

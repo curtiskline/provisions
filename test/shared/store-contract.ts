@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ItemRow } from "../../shared/model.ts";
+import type { ItemRow, StoreRow } from "../../shared/model.ts";
 import type { Store } from "../../shared/store.ts";
 
 function item(id: string, key: string, extraKeys: string[] = []): ItemRow {
@@ -129,6 +129,49 @@ export function describeStoreContract(name: string, makeStore: () => Store): voi
       expect([...store.pointersTo("t2")].sort()).toEqual(["p1", "p3"]);
       expect(store.getPointer("p1")).toEqual({ id: "p1", target: "t2" });
       expect(store.getPointer("zzz")).toBeUndefined();
+    });
+
+    it("keeps store rows by ID: none at first, put replaces, list returns every row", () => {
+      const store = makeStore();
+      const corner: StoreRow = {
+        id: "corner",
+        name: "Corner Shop",
+        nameStamp: "s1",
+        removedStamp: null,
+      };
+      expect(store.getStore("corner")).toBeUndefined();
+      expect(store.listStores()).toEqual([]);
+      store.putStore(corner);
+      store.putStore({ id: "builtin-target", name: "Target", nameStamp: "", removedStamp: "r1" });
+      expect(store.getStore("corner")).toEqual(corner);
+      store.putStore({ ...corner, name: "Corner Market", nameStamp: "s2" });
+      expect(store.getStore("corner")).toEqual({
+        ...corner,
+        name: "Corner Market",
+        nameStamp: "s2",
+      });
+      expect([...store.listStores()].sort((a, b) => (a.id < b.id ? -1 : 1))).toEqual([
+        { id: "builtin-target", name: "Target", nameStamp: "", removedStamp: "r1" },
+        { ...corner, name: "Corner Market", nameStamp: "s2" },
+      ]);
+      expect(store.getStore("nobody")).toBeUndefined();
+    });
+
+    it("returns a store copy the caller cannot use to change the stored row", () => {
+      const store = makeStore();
+      store.putStore({ id: "corner", name: "Corner Shop", nameStamp: "s1", removedStamp: null });
+      const copy = store.getStore("corner") as StoreRow;
+      copy.name = "changed";
+      expect(store.getStore("corner")?.name).toBe("Corner Shop");
+    });
+
+    it("keeps an item's optional store fields exactly as put, and absent when not put", () => {
+      const store = makeStore();
+      store.putItem(item("a", "milk"));
+      store.putItem({ ...item("b", "eggs"), storeId: "corner", storeStamp: "s9" });
+      expect("storeId" in (store.getItem("a") as ItemRow)).toBe(false);
+      expect("storeStamp" in (store.getItem("a") as ItemRow)).toBe(false);
+      expect(store.getItem("b")).toMatchObject({ storeId: "corner", storeStamp: "s9" });
     });
   });
 }

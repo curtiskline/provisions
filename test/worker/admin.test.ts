@@ -603,6 +603,7 @@ function snapshot(): Snapshot {
     items: [item("i1", "milk", ["moo"]), item("i2", "egg")],
     pointers: [{ id: "p1", target: "i1" }],
     adds: [add("a1", "p1"), add("a2", "i2")],
+    stores: [],
     keys: [
       ["egg", "i2"],
       ["milk", "i1"],
@@ -897,7 +898,9 @@ describe("the full local round trip", () => {
       if (wire.table === "add") input.adds.push(wire.row);
       else if (wire.table === "item") input.items.push(wire.row);
       else if (wire.table === "pointer") input.pointers.push(wire.row as PointerRow);
-      else input.importedPurchases.push({ itemId: wire.row.itemId, date: wire.row.date });
+      else if (wire.table === "purchase") {
+        input.importedPurchases.push({ itemId: wire.row.itemId, date: wire.row.date });
+      }
     }
     expect(input.items).toHaveLength(plan.items.length);
     expect(input.importedPurchases).toHaveLength(plan.purchases.length);
@@ -944,7 +947,9 @@ describe("the full local round trip", () => {
       if (wire.table === "add") input.adds.push(wire.row);
       else if (wire.table === "item") input.items.push(wire.row);
       else if (wire.table === "pointer") input.pointers.push(wire.row as PointerRow);
-      else input.importedPurchases.push({ itemId: wire.row.itemId, date: wire.row.date });
+      else if (wire.table === "purchase") {
+        input.importedPurchases.push({ itemId: wire.row.itemId, date: wire.row.date });
+      }
     }
     expect(input.items).toHaveLength(plan.items.length);
     expect(input.importedPurchases).toHaveLength(plan.purchases.length);

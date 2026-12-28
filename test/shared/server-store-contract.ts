@@ -163,5 +163,23 @@ export function describeServerStoreContract(name: string, makeStore: () => Serve
       expect(store.getLogEntry("op-1")).toBeUndefined();
       expect(store.readChanges(0, 10).map((c) => (c.row.row as AddRow).id)).toEqual(["keep"]);
     });
+
+    it("records and pulls a store row like any other, and a rewrite moves it to the later sequence", () => {
+      const store = makeStore();
+      const corner = { id: "corner", name: "Corner Shop", nameStamp: "s1", removedStamp: null };
+      store.putStore(corner);
+      const first = store.nextSequence();
+      store.recordRowChange("store", "corner", first);
+      expect(store.readChanges(0, 10)).toEqual([
+        { sequence: first, row: { table: "store", row: corner } },
+      ]);
+      const renamed = { ...corner, name: "Corner Market", nameStamp: "s2" };
+      store.putStore(renamed);
+      const second = store.nextSequence();
+      store.recordRowChange("store", "corner", second);
+      expect(store.readChanges(0, 10)).toEqual([
+        { sequence: second, row: { table: "store", row: renamed } },
+      ]);
+    });
   });
 }

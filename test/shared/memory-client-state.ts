@@ -1,6 +1,6 @@
 import type { ClientState, Mark, SyncStatus } from "../../shared/client-merge.ts";
 import { type ClockState, INITIAL_CLOCK } from "../../shared/clock.ts";
-import type { AddRow, ItemRow, PointerRow, PurchaseRow } from "../../shared/model.ts";
+import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { Op } from "../../shared/ops.ts";
 import { MemoryStore, type Snapshot } from "./memory-store.ts";
 
@@ -59,6 +59,15 @@ export class MemoryClientState implements ClientState {
   getKeyOwner(key: string): string | undefined {
     return this.rows.getKeyOwner(key);
   }
+  getStore(id: string): StoreRow | undefined {
+    return this.rows.getStore(id);
+  }
+  putStore(row: StoreRow): void {
+    this.rows.putStore(row);
+  }
+  listStores(): StoreRow[] {
+    return this.rows.listStores();
+  }
   listAdds(): AddRow[] {
     return this.rows.snapshot().adds;
   }
@@ -75,7 +84,7 @@ export class MemoryClientState implements ClientState {
     this.purchases.set(row.id, structuredClone(row));
   }
   clearRows(): void {
-    this.rows.restore({ adds: [], items: [], pointers: [], keys: [] });
+    this.rows.restore({ adds: [], items: [], pointers: [], stores: [], keys: [] });
     this.purchases = new Map();
   }
 

@@ -232,6 +232,16 @@ export function checkItem(value: unknown, where: string, ctx: CheckContext): Ite
   need(isSortedUnique(extraKeys) && !extraKeys.includes(key), `${where}.extraKeys`);
   need(typeof row.dontSuggest === "boolean", `${where}.dontSuggest`);
   const dontSuggestStamp = optionalStamp(row.dontSuggestStamp, `${where}.dontSuggestStamp`, ctx);
+  // The item's store is optional and travels as a pair; an item that never had one has neither key.
+  need((row.storeId === undefined) === (row.storeStamp === undefined), `${where}.storeId`);
+  let store: { storeId: string; storeStamp: string } | undefined;
+  if (row.storeId !== undefined) {
+    need(isValidId(row.storeId), `${where}.storeId`);
+    store = {
+      storeId: row.storeId as string,
+      storeStamp: stampOf(row.storeStamp, `${where}.storeStamp`, ctx),
+    };
+  }
   return {
     id: row.id as string,
     name,
@@ -240,6 +250,7 @@ export function checkItem(value: unknown, where: string, ctx: CheckContext): Ite
     extraKeys: [...extraKeys],
     dontSuggest: row.dontSuggest as boolean,
     dontSuggestStamp,
+    ...store,
   };
 }
 

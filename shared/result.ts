@@ -14,7 +14,7 @@ export interface RowRef {
    * "pointer" rows are item pointers. A pointer row appearing for an ID means
    * that ID no longer names a live item: any item row held for it is gone.
    */
-  table: "add" | "item" | "pointer";
+  table: "add" | "item" | "pointer" | "store";
   id: string;
 }
 
@@ -26,15 +26,31 @@ interface Applied {
 }
 
 /**
- * A rename that was not applied because another live item owns the new name's
- * key. Nothing was written. The phone can offer to combine with `ownerItemId`.
+ * An operation that was not applied. Nothing was written. Why:
+ *  - "name-taken": a rename whose new name's key another live item owns; the phone can offer to
+ *    combine with `ownerItemId`;
+ *  - "store-name-taken": a store added or renamed to a name another live store has;
+ *  - "store-limit": adding a store would pass a limit (shared/limits.ts). `limit` says which:
+ *    "live" (too many stores at once) or "rows" (too many custom store rows kept).
  */
-interface NotApplied {
-  outcome: "not-applied";
-  changed: [];
-  reason: "name-taken";
-  ownerItemId: string;
-}
+export type NotAppliedReason =
+  | { reason: "name-taken"; ownerItemId: string }
+  | { reason: "store-name-taken"; ownerStoreId: string }
+  | { reason: "store-limit"; limit: "live" | "rows" };
+
+type NotApplied = { outcome: "not-applied"; changed: [] } & NotAppliedReason;
+
+// A Record over every reason: adding a reason to NotAppliedReason makes this fail to compile until
+// it is listed here.
+const NOT_APPLIED_REASON_SET: Record<NotAppliedReason["reason"], true> = {
+  "name-taken": true,
+  "store-name-taken": true,
+  "store-limit": true,
+};
+
+export const NOT_APPLIED_REASONS = Object.keys(
+  NOT_APPLIED_REASON_SET,
+) as readonly NotAppliedReason["reason"][];
 
 export type ApplyResult = Applied | NotApplied;
 

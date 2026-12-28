@@ -20,6 +20,7 @@ import {
 } from "./ops.ts";
 import { type ApplyResult, fail, isString, type RowRef, result } from "./result.ts";
 import type { Store } from "./store.ts";
+import { applySetStore, applyStoreAdd, applyStoreRemove, applyStoreRename } from "./store-rules.ts";
 import { cleanNoteText, isRealDate, isValidId, isValidStamp } from "./value-rules.ts";
 
 export { type ApplyResult, InvalidOperationError, type RowRef } from "./result.ts";
@@ -71,6 +72,8 @@ function applyAdd(store: Store, op: AddOp, changed: RowRef[]): void {
   if (!isValidId(op.itemId)) fail("itemId is required and must be a plain ID");
   const note = checkNote(op.note);
   if (typeof op.urgent !== "boolean") fail("urgent must be a boolean");
+  // Checked before any write, and whether or not the add ends up creating the item.
+  if (op.storeId !== undefined && !isValidId(op.storeId)) fail("storeId must be a plain ID");
   const proposal = checkProposal(op);
   if (store.getAdd(op.addId) !== undefined) return;
   if (proposal !== null) routeProposal(store, op, proposal, changed);
@@ -183,6 +186,10 @@ export function applyOp(store: Store, op: Op): ApplyResult {
   if (op.type === "rename") return applyRename(store, op);
   if (op.type === "combine") return applyCombine(store, op);
   if (op.type === "dont-suggest") return applyDontSuggest(store, op);
+  if (op.type === "set-store") return applySetStore(store, op);
+  if (op.type === "store-add") return applyStoreAdd(store, op);
+  if (op.type === "store-rename") return applyStoreRename(store, op);
+  if (op.type === "store-remove") return applyStoreRemove(store, op);
   const changed: RowRef[] = [];
   switch (op.type) {
     case "add":
