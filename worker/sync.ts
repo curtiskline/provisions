@@ -1,5 +1,5 @@
-// POST /api/sync. Mounted after requireSession, so the caller is a signed-in, allow-listed person
-// and the Origin and content type were already checked. This reads the body under a hard byte cap,
+// POST /api/sync. Mounted after requireHousehold, so the caller is a signed-in member of a household
+// (c.var.household) and the Origin and content type were already checked. This reads the body under a hard byte cap,
 // checks its envelope and hands it to the household object, which applies it.
 //
 // Every protocol-level answer (ok, epoch-changed, update-required, server-problem, too-large,
@@ -14,7 +14,7 @@ import {
   type TooLarge,
   type UpdateRequired,
 } from "../shared/protocol.ts";
-import { HOUSEHOLD_NAME } from "./household.ts";
+import { householdStub } from "./household-ref.ts";
 import type { AppEnv } from "./session.ts";
 
 type Body = { kind: "bytes"; bytes: Uint8Array } | { kind: "too-large" };
@@ -88,7 +88,7 @@ export async function handleSync(c: Context<AppEnv>): Promise<Response> {
   const request = parseSyncRequest(parsed);
   if (request === null) return badRequest(c);
 
-  const household = c.env.HOUSEHOLD.getByName(HOUSEHOLD_NAME);
+  const household = householdStub(c.env, c.var.household);
   const response = await household.sync(request, Date.now(), body.bytes.byteLength);
   return c.json(response);
 }

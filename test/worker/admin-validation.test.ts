@@ -398,7 +398,8 @@ describe("a corrupt stored row", () => {
     const errors = logs.lines.filter((l) => l.includes("admin.error")).map((l) => JSON.parse(l));
     expect(errors.length).toBeGreaterThanOrEqual(3);
     for (const entry of errors) {
-      expect(Object.keys(entry).sort()).toEqual(["action", "event", "what"]);
+      expect(Object.keys(entry).sort()).toEqual(["action", "event", "household", "what"]);
+      expect(entry.household).toBe("household");
     }
     expect(errors.map((e) => e.what)).toEqual(expect.arrayContaining(["item", "add"]));
   });

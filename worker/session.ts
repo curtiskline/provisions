@@ -1,12 +1,18 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
-import { isAllowed } from "./allowlist.ts";
+import type { HouseholdRole } from "../shared/household-rules.ts";
+import { listPermits } from "./allowlist.ts";
 import { type Auth, createAuth, MIN_SECRET_LENGTH } from "./auth.ts";
 import { claimCodeSlot } from "./code-limit.ts";
 import { sendSignInCode } from "./email/send.ts";
 import type { Env } from "./env.ts";
+import { type HouseholdId, householdIdOfMember } from "./household-ref.ts";
+import { authMembership, membershipOf } from "./membership.ts";
 
-export type AppEnv = { Bindings: Env; Variables: { email: string } };
+export type AppEnv = {
+  Bindings: Env;
+  Variables: { email: string; userId: string; household: HouseholdId; role: HouseholdRole };
+};
 
 const unauthorized = (c: Context<AppEnv>) => c.json({ error: "unauthorized" }, 401);
 
@@ -35,6 +41,7 @@ export function authFor(c: Context<AppEnv>): Auth {
     secret: env.BETTER_AUTH_SECRET,
     origin: new URL(c.req.url).origin,
     allowedEmails: env.ALLOWED_EMAILS,
+    membership: authMembership(env.DB, env.ALLOWED_EMAILS),
     claimCodeSlot: (email) => claimCodeSlot(env.DB, email),
     deliverCode: async (email, code) => {
       await sendSignInCode(env, email, code);
@@ -103,15 +110,24 @@ async function clearSessionCookie(auth: Auth): Promise<string> {
 }
 
 /**
- * Requires a valid session for every /api/ route except health, auth and the reserved admin
- * prefix. The session's email must still be on the allow-list; if it is not, all of the user's
- * session rows are deleted (so re-adding the address later does not revive any) and the request is refused.
+ * Requires a valid session AND a household for every /api/ route except health, auth and the reserved
+ * admin prefix. The gates test the member row, never "has an account": an account without a member
+ * row is nobody. Nothing is cached: every request reads the session and the member row.
+ *
+ *   no valid session                       401
+ *   address not on a non-empty              their sessions are deleted, the cookie is cleared, 401.
+ *   allow-list                              Nothing else is removed: fixing the list restores access
+ *                                          (after a new sign-in)
+ *   no member row (after the               their sessions are deleted, the cookie is cleared, 401.
+ *   first-household step)                  An account is NEVER deleted here
+ *
+ * On success the context carries `email`, `userId`, `household` and `role`.
  *
  * Better Auth renews a session that is used after the update age and answers with new
  * Set-Cookie headers. They are copied onto our response, otherwise the phone's cookie would
  * keep its old expiry while the database row moved on.
  */
-export const requireSession: MiddlewareHandler<AppEnv> = async (c, next) => {
+export const requireHousehold: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (isPublic(rawPathname(c.req.url))) return next();
 
   if (!authConfigured(c.env)) return unauthorized(c);
@@ -124,14 +140,28 @@ export const requireSession: MiddlewareHandler<AppEnv> = async (c, next) => {
     for (const cookie of cookies) c.header("Set-Cookie", cookie, { append: true });
     return unauthorized(c);
   }
-  if (!isAllowed(c.env.ALLOWED_EMAILS, session.user.email)) {
-    // Every session of this user goes, not just the one presented: a delisted address must not
-    // keep a working session on another device.
-    await (await auth.$context).internalAdapter.deleteUserSessions(session.user.id);
+  const { id: userId, email } = session.user;
+  const refuse = async () => {
     c.header("Set-Cookie", await clearSessionCookie(auth), { append: true });
     return unauthorized(c);
+  };
+  if (!listPermits(c.env.ALLOWED_EMAILS, email)) {
+    // While the list is set it is a gate: an address not on it is refused, exactly as for a member
+    // miss, and NOTHING is removed (a list that was mistyped or pasted with the wrong separators
+    // names nobody, and must not cost anyone their account: fix the list and sign in again). Every
+    // session of this user goes, not just the one presented.
+    await (await auth.$context).internalAdapter.deleteUserSessions(userId);
+    return refuse();
+  }
+  const member = await membershipOf(c.env.DB, c.env.ALLOWED_EMAILS, userId);
+  if (member === null) {
+    await (await auth.$context).internalAdapter.deleteUserSessions(userId);
+    return refuse();
   }
   for (const cookie of cookies) c.header("Set-Cookie", cookie, { append: true });
-  c.set("email", session.user.email);
+  c.set("email", email);
+  c.set("userId", userId);
+  c.set("household", householdIdOfMember(member));
+  c.set("role", member.role);
   return next();
 };

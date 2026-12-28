@@ -1,5 +1,6 @@
 // The household Durable Object: the one authority for the shared list. One named object per
-// deployment (HOUSEHOLD_NAME), SQLite-backed. It holds no data in memory between calls: every call
+// household (named by the household's id; the first household's is HOUSEHOLD_NAME), reached only
+// through `householdStub` in worker/household-ref.ts, SQLite-backed. It holds no data in memory between calls: every call
 // reads what it needs from SQL, so an eviction or restart loses nothing and nothing can go stale.
 //
 // Its RPC surface is reachable only through the Durable Object stub from Worker code:
@@ -17,6 +18,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { parseImportBatch } from "../shared/export-format.ts";
+import { FIRST_HOUSEHOLD_ID } from "../shared/household-rules.ts";
 import { MAX_FIND_QUERIES, MAX_ITEMS_PER_ADD } from "../shared/limits.ts";
 import type { SyncRequest, SyncResponse } from "../shared/protocol.ts";
 import { applySync, notReady, type ObjectState } from "../shared/server-apply.ts";
@@ -63,8 +65,11 @@ export type ImportBeginResult =
   | { ok: true; state: "importing"; more?: boolean; deleted?: number }
   | { ok: false; error: "has_data" | "wipe_incomplete" | "unavailable" | "internal" };
 
-/** The fixed name of the one household object. */
-export const HOUSEHOLD_NAME = "household";
+/**
+ * The name of the first household's object (FIRST_HOUSEHOLD_ID, the one the single-household Worker
+ * used). Request code does not use it: it reaches an object through `householdStub`. Tests do.
+ */
+export const HOUSEHOLD_NAME = FIRST_HOUSEHOLD_ID;
 
 const OP_TYPES = new Set([
   "add",
@@ -138,6 +143,11 @@ export class Household extends DurableObject<Env> {
     return this.compatible && this.store.schemaVersion() <= SCHEMA_VERSION;
   }
 
+  /** This object's name, which is its household's id, for log lines (the runtime provides it for an object reached by name). */
+  private householdId(): string | undefined {
+    return this.ctx.id.name;
+  }
+
   /**
    * Serve one sync request. Protocol-level answers (including "server problem") are returned, not
    * thrown; a thrown error is an infrastructure failure and the Worker answers 500.
@@ -152,6 +162,7 @@ export class Household extends DurableObject<Env> {
       console.error(
         JSON.stringify({
           event: "sync.error",
+          household: this.householdId(),
           error: error instanceof Error ? error.name : "unknown",
           ops: request.operations.length,
         }),
@@ -162,7 +173,10 @@ export class Household extends DurableObject<Env> {
     // lines that matter and use up the log quota.
     const idle =
       response.kind === "ok" && request.operations.length === 0 && response.rows.length === 0;
-    if (!idle) console.log(JSON.stringify(syncLogLine(request, response)));
+    if (!idle)
+      console.log(
+        JSON.stringify({ ...syncLogLine(request, response), household: this.householdId() }),
+      );
     return response;
   }
 
@@ -181,6 +195,7 @@ export class Household extends DurableObject<Env> {
       console.error(
         JSON.stringify({
           event: "admin.error",
+          household: this.householdId(),
           action,
           what: error instanceof StoredRowError ? error.what : "other",
         }),
@@ -398,8 +413,13 @@ export class Household extends DurableObject<Env> {
         console.log(
           JSON.stringify(
             result.ok
-              ? { event: "admin.rekey", checked: result.checked, changed: result.changed }
-              : { event: "admin.rekey", error: result.error },
+              ? {
+                  event: "admin.rekey",
+                  checked: result.checked,
+                  changed: result.changed,
+                  household: this.householdId(),
+                }
+              : { event: "admin.rekey", error: result.error, household: this.householdId() },
           ),
         );
         return result;
@@ -426,6 +446,7 @@ export class Household extends DurableObject<Env> {
       console.error(
         JSON.stringify({
           event: "connector.error",
+          household: this.householdId(),
           tool,
           error: error instanceof Error ? error.name : "unknown",
         }),

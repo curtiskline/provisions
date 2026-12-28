@@ -6,7 +6,8 @@
  *
  * One statement both counts and records, so two concurrent requests cannot both take the last
  * slot. It throws when D1 fails: the caller treats that as "send nothing" (fail closed).
- * Only codes for allow-listed addresses ever reach this function.
+ * Only codes for addresses that may sign in (permitted by the allow-list while one is set, and a
+ * member or invited) ever reach this function.
  */
 
 export const MAX_CODES_PER_HOUR = 5;

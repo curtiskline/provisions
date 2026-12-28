@@ -921,7 +921,11 @@ describe("logging", () => {
     for (const entry of admin_lines) {
       expect(
         Object.keys(entry).every(
-          (k) => k === "event" || k === "action" || typeof entry[k] === "number",
+          (k) =>
+            k === "event" ||
+            k === "action" ||
+            (k === "household" && entry[k] === "household") ||
+            typeof entry[k] === "number",
         ),
       ).toBe(true);
     }

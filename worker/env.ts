@@ -4,7 +4,7 @@ import type { Household } from "./household.ts";
 export type Env = {
   ASSETS: Fetcher;
   DB: D1Database;
-  /** The household Durable Object namespace. Reach it by name only (HOUSEHOLD_NAME). */
+  /** The household Durable Object namespace. Reach it only through `householdStub` (worker/household-ref.ts). */
   HOUSEHOLD: DurableObjectNamespace<Household>;
   APP_NAME: string;
   BETTER_AUTH_SECRET: string;

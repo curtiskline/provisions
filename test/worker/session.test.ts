@@ -60,7 +60,12 @@ describe("the session check", () => {
     const cookie = await signIn(plunk);
     const res = await call("/api/session", { cookie });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ email: LISTED });
+    expect(await res.json()).toEqual({
+      email: LISTED,
+      householdId: "household",
+      householdName: "Household",
+      role: "owner",
+    });
   });
 
   test("every other /api/ path needs a session too, even one that does not exist", async () => {
@@ -107,11 +112,15 @@ describe("an address that is no longer listed", () => {
     expect(res.headers.getSetCookie().join("\n")).toMatch(/Max-Age=0/);
   });
 
-  test("an empty allow-list ends every session", async () => {
+  // The list is a secondary gate now: an empty one means membership alone decides, so emptying it
+  // (a later release stops reading it) must not lock out or remove anyone.
+  test("an empty allow-list ends nothing: the member keeps working", async () => {
     const cookie = await signIn(plunk);
     const res = await call("/api/session", { cookie, env: { ALLOWED_EMAILS: "" } });
-    expect(res.status).toBe(401);
-    expect(await count("session")).toBe(0);
+    expect(res.status).toBe(200);
+    expect(await count("session")).toBe(1);
+    expect(await count("user")).toBe(1);
+    expect(await count("member")).toBe(1);
   });
 
   test("removed, then re-added: the earlier session stays dead", async () => {

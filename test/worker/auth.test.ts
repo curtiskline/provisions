@@ -10,6 +10,7 @@ import {
   installFakePlunk,
   LISTED,
   ORIGIN,
+  realMembership,
   requestCode,
   resetDatabase,
   submitCode,
@@ -29,6 +30,7 @@ const realAuth = (origin = ORIGIN) =>
     secret: env.BETTER_AUTH_SECRET,
     origin,
     allowedEmails: env.ALLOWED_EMAILS,
+    membership: realMembership(),
     claimCodeSlot: (email) => claimCodeSlot(env.DB, email),
     deliverCode: async (email, code) => {
       await sendSignInCode(env, email, code);
@@ -198,7 +200,7 @@ describe("the per-address limit", () => {
 
   test("a code made with issueSignInCode (admin use) does not count against the limit and sends nothing", async () => {
     const auth = realAuth();
-    const code = await issueSignInCode(auth, env.ALLOWED_EMAILS, LISTED);
+    const code = await issueSignInCode(auth, env.ALLOWED_EMAILS, LISTED, realMembership());
     expect(code).toMatch(CODE_PATTERN);
     // Real counter, real sender: neither was touched.
     expect(await count("code_request")).toBe(0);
@@ -207,7 +209,9 @@ describe("the per-address limit", () => {
     expect((await submitCode(LISTED, code as string)).status).toBe(200);
     // An unlisted address gets no code at all: no verification row, no outbound request.
     await env.DB.prepare('DELETE FROM "verification"').run();
-    expect(await issueSignInCode(auth, env.ALLOWED_EMAILS, "stranger@example.com")).toBeNull();
+    expect(
+      await issueSignInCode(auth, env.ALLOWED_EMAILS, "stranger@example.com", realMembership()),
+    ).toBeNull();
     expect(await count("verification")).toBe(0);
     expect(plunk.calls).toEqual([]);
   });
@@ -215,7 +219,7 @@ describe("the per-address limit", () => {
   test("after five emailed codes in the hour, issueSignInCode still returns a working code", async () => {
     for (let i = 0; i < 5; i++) await requestCode(LISTED);
     expect(plunk.calls).toHaveLength(5);
-    const code = await issueSignInCode(realAuth(), env.ALLOWED_EMAILS, LISTED);
+    const code = await issueSignInCode(realAuth(), env.ALLOWED_EMAILS, LISTED, realMembership());
     expect(code).toMatch(CODE_PATTERN);
     expect(await count("code_request")).toBe(5);
     expect(plunk.calls).toHaveLength(5);

@@ -10,6 +10,7 @@ import { CODE_LENGTH } from "../../worker/auth.ts";
 import { HOUSEHOLD_NAME } from "../../worker/household.ts";
 import { SCHEMA_VERSION } from "../../worker/household-schema.ts";
 import app from "../../worker/index.ts";
+import { authMembership } from "../../worker/membership.ts";
 
 export const ORIGIN = "https://list.example.com";
 export const LISTED = "test@example.com";
@@ -19,6 +20,10 @@ export const CODE_PATTERN = new RegExp(`^\\d{${CODE_LENGTH}}$`);
 /** A code that is certainly not `right`. */
 export const wrongCode = (right: string) =>
   (right === "0".repeat(CODE_LENGTH) ? "1" : "0").repeat(CODE_LENGTH);
+
+/** The real household rules for a direct `createAuth` / `issueSignInCode` call, as the Worker wires them. */
+export const realMembership = (rawAllowList: string = env.ALLOWED_EMAILS) =>
+  authMembership(env.DB, rawAllowList);
 
 let ipCounter = 0;
 /** A fresh documentation-range client IP, so Better Auth's per-IP limit never couples two requests. */

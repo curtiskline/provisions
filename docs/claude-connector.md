@@ -58,7 +58,7 @@ You need the admin tool working (see [using the admin tool](self-hosting.md#usin
 and a Claude account where you can add a custom connector. Whether you can, and where, depends on
 your Claude plan and app; see Claude's own help pages.
 
-1. Make a key for an address on the allow-list:
+1. Make a key for a member (an address that has signed in; it must also be on `ALLOWED_EMAILS` while that list is set):
 
    ```sh
    node scripts/admin.ts connector-key create <address>
@@ -130,9 +130,11 @@ To change a key (for example because it was pasted somewhere it should not have 
 one for the same address with `connector-key create`: the old key stops working the moment the new
 one exists. Then put the new key in Claude's connector settings.
 
-A key also stops working when its address is taken off `ALLOWED_EMAILS` (see
-[people](self-hosting.md#people)), but it is not deleted: it works again if the address is put
-back. So when you remove a person, also run `connector-key revoke <address>`.
+A key works only while its address belongs to a member of a household and, while `ALLOWED_EMAILS` is
+set, is on that list (see [people](self-hosting.md#people)). It acts on that member's household
+only. If the address is taken off the list the key stops working but is not deleted: it works again
+if the address is put back. Removing the member (`member remove`) deletes the key with their
+account.
 
 If a key may have leaked, revoke it. It can add to your list and read it, and nothing more. It
 cannot sign in to the app and it cannot reach the admin routes.
@@ -164,7 +166,7 @@ several calls in one request is refused.
 
 - **Claude says it cannot connect, or the connector is refused (401).** The key is wrong (pasted
   with a space or a line break, or not a key at all), was revoked or replaced, or its
-  address is no longer in `ALLOWED_EMAILS`. Run `connector-key list` to see whether the address has a
+  address is no longer a member, or is not on `ALLOWED_EMAILS` while that list is set. Run `connector-key list` to see whether the address has a
   key, and make a new one if in doubt.
 - **"This list is not set up yet."** The deployment has no list yet. Run
   `node scripts/admin.ts init --url https://<your-address>` (see
