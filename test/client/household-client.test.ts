@@ -143,3 +143,112 @@ describe("removeMember()", () => {
     });
   });
 });
+
+const KEY = `pvc_${"abcdefghij".repeat(4)}_-A`;
+const trouble = (
+  call: (client: ReturnType<typeof createHouseholdClient>) => Promise<unknown>,
+  expected: (kind: "failed" | "signed-out" | "problem") => unknown,
+) =>
+  Promise.all([
+    call(recording(() => html()).client),
+    call(recording(() => json({ error: "unauthorized" }, 401)).client),
+    call(recording(() => json({}, 502)).client),
+    call(recording(() => json({ error: "bad_origin" }, 403)).client),
+  ]).then((got) =>
+    expect(got).toEqual([
+      expected("failed"),
+      expected("signed-out"),
+      expected("problem"),
+      expected("problem"),
+    ]),
+  );
+
+describe("readConnectorKey()", () => {
+  it("returns whether there is a key and its dates, with a plain GET", async () => {
+    const has = recording(() => json({ exists: true, createdAt: 5, lastUsedAt: null }));
+    expect(await has.client.readConnectorKey()).toEqual({
+      kind: "ok",
+      key: { exists: true, createdAt: 5, lastUsedAt: null },
+    });
+    expect(has.seen).toEqual([
+      { path: "/api/household/connector-key", method: "GET", body: undefined },
+    ]);
+    const none = recording(() => json({ exists: false, createdAt: null, lastUsedAt: null }));
+    expect(await none.client.readConnectorKey()).toEqual({
+      kind: "ok",
+      key: { exists: false, createdAt: null, lastUsedAt: null },
+    });
+  });
+
+  it("an answer of the wrong shape is a problem, and the others are told apart", async () => {
+    for (const body of [
+      { exists: true, createdAt: null, lastUsedAt: null },
+      { exists: false, createdAt: 5, lastUsedAt: null },
+      { exists: "yes" },
+      { exists: true, createdAt: -1, lastUsedAt: null },
+      [],
+    ]) {
+      expect(
+        await recording(() => json(body)).client.readConnectorKey(),
+        JSON.stringify(body),
+      ).toEqual({
+        kind: "problem",
+      });
+    }
+    await trouble(
+      (c) => c.readConnectorKey(),
+      (kind) => ({ kind }),
+    );
+  });
+});
+
+describe("createConnectorKey()", () => {
+  it("returns the key text the server sent, asking with an empty JSON POST", async () => {
+    const { client, seen } = recording(() => json({ key: KEY, replaced: false, createdAt: 7 }));
+    expect(await client.createConnectorKey()).toEqual({
+      kind: "ok",
+      key: KEY,
+      replaced: false,
+      createdAt: 7,
+    });
+    expect(seen).toEqual([{ path: "/api/household/connector-key", method: "POST", body: {} }]);
+  });
+
+  it("maps confirm and limit, and refuses a key that is not shaped like one", async () => {
+    expect(
+      await recording(() => json({ error: "confirm" }, 403)).client.createConnectorKey(),
+    ).toEqual({
+      kind: "confirm",
+    });
+    expect(
+      await recording(() => json({ error: "limit" }, 409)).client.createConnectorKey(),
+    ).toEqual({
+      kind: "limit",
+    });
+    for (const key of ["pvc_short", "xyz_abcdefghij", 5, undefined]) {
+      expect(
+        await recording(() =>
+          json({ key, replaced: false, createdAt: 1 }),
+        ).client.createConnectorKey(),
+      ).toEqual({ kind: "problem" });
+    }
+    await trouble(
+      (c) => c.createConnectorKey(),
+      (kind) => ({ kind }),
+    );
+  });
+});
+
+describe("revokeConnectorKey()", () => {
+  it("is ok on { ok: true } and the other answers are told apart", async () => {
+    const { client, seen } = recording(() => json({ ok: true }));
+    expect(await client.revokeConnectorKey()).toBe("ok");
+    expect(seen).toEqual([
+      { path: "/api/household/connector-key/revoke", method: "POST", body: {} },
+    ]);
+    await trouble(
+      (c) => c.revokeConnectorKey(),
+      (kind) => kind,
+    );
+  });
+});

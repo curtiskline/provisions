@@ -6,6 +6,7 @@ import { planImport } from "../../scripts/import/tasks-csv.ts";
 import { type ImportBatch, type ImportRows, splitIntoBatches } from "../../shared/export-format.ts";
 import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { SyncOk, SyncResponse, WireRow } from "../../shared/protocol.ts";
+import { createKey } from "../../worker/connector-keys.ts";
 import {
   type CallOptions,
   call,
@@ -74,6 +75,20 @@ export async function becomeMemberWith(
   const res = await submitCode(email, code, { env: settings });
   expect(res.status, `sign-in of a new member: ${res.status}`).toBe(200);
   return cookieHeader(res);
+}
+
+/**
+ * A connector key for the existing member with this address, made as the member's own route does
+ * (the operator can no longer make one): returns the key text. The member must have signed in.
+ */
+export async function memberKey(email = LISTED): Promise<string> {
+  const user = await env.DB.prepare('SELECT "id" FROM "user" WHERE lower("email") = ?1')
+    .bind(email.trim().toLowerCase())
+    .first<{ id: string }>();
+  if (user === null) throw new Error("no such user");
+  const made = await createKey(env.DB, user.id);
+  if (made === null) throw new Error("that user is not a member");
+  return made.key;
 }
 
 /** Plans the sample CSV text. */

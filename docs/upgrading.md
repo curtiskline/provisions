@@ -120,6 +120,38 @@ echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-n
 The optional settings `EMAIL_SENDING` and `ADMIN_SIGN_IN_CODES` are described in
 [self-hosting](self-hosting.md#the-secrets).
 
+## Upgrading to the households release
+
+The rest of this section is filled in by the households release notes; what follows is about
+Claude connector keys, which now belong to a member instead of an address.
+
+**Connector keys.** Each key now belongs to the member who made it, and members make their own in
+the app (Settings, Connect Claude). `node scripts/admin.ts connector-key create` is gone: the
+operator can list the keys of a household (`connector-key list`) and revoke one
+(`connector-key revoke <address>`), never make one. Existing keys keep working after the upgrade,
+with the same key text: the migration copies the key of every address that belongs to a member into
+a new table, and a key for an address with no account, or an account that is not a member of a
+household, is not carried over (that person makes a new one in Settings). The old table is left in
+place and is dropped in a later release. Until then every removal and revocation deletes from both.
+
+**Make no key commands during this deploy.** Run no `connector-key` command (and have nobody make
+or revoke a key) from the moment you run `npm run deploy` until it has finished. The migration
+runs before the new code is live, and a key created or revoked by the old code in those minutes
+would not be copied. In particular, a key you REVOKE with the old tool in the minutes between the
+migration being applied and the new code being deployed comes back to life when the new code
+starts, because the copy the migration made still holds it. So run no key commands in that window;
+if one was run, revoke the key again afterwards with the new tool (`connector-key revoke
+<address>`).
+
+A deployment upgraded from one household, which has no household or member yet when the migration
+runs, gets its keys carried over when its first household is made from `ALLOWED_EMAILS`; the keys
+of addresses not on the list are deleted then. That step is started by the first request from
+someone who is signed in or signing in, or by a request with a key from before the upgrade. A
+request with an unknown key never starts it. A key for an address that has never signed in (it has
+no account yet) is not carried over, and that person makes a new key in Settings once they have
+signed in. A deployment with an empty `ALLOWED_EMAILS` gets no first household, so its old keys
+stop working until a household exists (made with the admin tool).
+
 ## Rolling back
 
 After the stores release has run, do not go back to a version from before it. That old version

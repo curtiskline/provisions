@@ -28,7 +28,7 @@ import { createAuth } from "../../worker/auth.ts";
 import { createHousehold, inviteAsMember, inviteAsOperator } from "../../worker/households.ts";
 import app, { AUTH_ROUTES } from "../../worker/index.ts";
 import { op } from "../shared/op-helpers.ts";
-import { admin, batchesOf, becomeMemberWith } from "./admin-helpers.ts";
+import { admin, batchesOf, becomeMemberWith, memberKey } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -107,9 +107,14 @@ async function buildWorld(actorWhich: Which): Promise<World> {
   for (const which of ["first", "second"] as const) {
     const { email, name, item } = PEOPLE[which];
     const cookie = await becomeMemberWith(email, NO_LIST);
-    const keyReply = await admin("/connector-key/create", { email }, { env: NO_LIST });
-    expect(keyReply.status).toBe(200);
-    const { key } = (await keyReply.json()) as { key: string };
+    const key = await memberKey(email);
+    // A row for this person in the OLD key table too (making a key clears it, so it is added after),
+    // so the snapshot's old-table half has something that could change.
+    await env.DB.prepare(
+      'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 1)',
+    )
+      .bind(email, `old-table-hash-${which}`)
+      .run();
     const epoch = await makeReady(env.HOUSEHOLD.getByName(made[which]));
     const pushed = await call("/api/sync", {
       cookie,
@@ -136,6 +141,10 @@ async function buildWorld(actorWhich: Which): Promise<World> {
   for (const which of ["first", "second"] as const) {
     await inviteAsOperator(env.DB, made[which], `pending-${which}@example.com`);
   }
+  // Both people have an old-table row, so "the other household's key rows are unchanged" can fail.
+  expect(
+    (await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_key"').first<{ n: number }>())?.n,
+  ).toBe(2);
   const asked: string[] = [];
   const victimWhich: Which = actorWhich === "first" ? "second" : "first";
   return {
@@ -199,7 +208,18 @@ async function snapshot(person: Person): Promise<string> {
         WHERE m."household_id" = ?1 ORDER BY s."id"`,
       person.householdId,
     ),
-    key: await d1('SELECT * FROM "connector_key" WHERE "email" = ?1', person.email),
+    // The household's keys in both tables: the new one by member, the old one by address.
+    key: await d1(
+      `SELECT k.* FROM "connector_user_key" k JOIN "member" m ON m."user_id" = k."user_id"
+        WHERE m."household_id" = ?1 ORDER BY k."user_id"`,
+      person.householdId,
+    ),
+    oldKey: await d1('SELECT * FROM "connector_key" WHERE "email" = ?1', person.email),
+    keyRequests: await d1(
+      `SELECT r.* FROM "connector_key_request" r JOIN "member" m ON m."user_id" = r."user_id"
+        WHERE m."household_id" = ?1 ORDER BY r."requested_at"`,
+      person.householdId,
+    ),
   };
   return JSON.stringify({ objectRows, exported, rows });
 }
@@ -531,6 +551,73 @@ const ROUTES: Record<string, Exercise> = {
     expect(await names(w.victim.householdId)).toBe(w.victim.householdName);
     return { text };
   },
+  // The caller's own connector key. Every field and header that could name the other household names
+  // it. The other household's key must not be read, made, replaced or revoked, and the answer holds
+  // nothing of it (not even whether it exists).
+  "GET /api/household/connector-key": async (w) => {
+    const s = steering(w);
+    const read = () =>
+      call(`/api/household/connector-key${s.query}`, {
+        cookie: w.actor.cookie,
+        env: w.env,
+        headers: s.headers,
+      });
+    const own = await bodyOf(await read(), 200);
+    expect(JSON.parse(own)).toEqual({
+      exists: true,
+      createdAt: expect.any(Number),
+      lastUsedAt: null,
+    });
+    // With the actor's own key gone, the answer is "no key" although the other household has one.
+    await env.DB.prepare(
+      'DELETE FROM "connector_user_key" WHERE "user_id" IN (SELECT "user_id" FROM "member" WHERE "household_id" = ?1)',
+    )
+      .bind(w.actor.householdId)
+      .run();
+    const none = await bodyOf(await read(), 200);
+    expect(JSON.parse(none)).toEqual({ exists: false, createdAt: null, lastUsedAt: null });
+    return { text: own + none };
+  },
+  "POST /api/household/connector-key": async (w) => {
+    const s = steering(w);
+    const res = await call(`/api/household/connector-key${s.query}`, {
+      cookie: w.actor.cookie,
+      env: w.env,
+      headers: s.headers,
+      body: {
+        household: w.victim.householdId,
+        householdId: w.victim.householdId,
+        email: w.victim.email,
+        id: w.victim.householdId,
+      },
+    });
+    const text = await bodyOf(res, 200);
+    const made = JSON.parse(text) as { key: string; replaced: boolean };
+    expect(made.replaced).toBe(true);
+    // The actor's old key is dead and the new one works. (The other household's key row is part of
+    // the victim snapshot, which the harness compares: using that key would change its last-used time.)
+    expect(await toolsListStatus(w, w.actor.key)).toBe(401);
+    expect(await toolsListStatus(w, made.key)).toBe(200);
+    return { text: text.replace(made.key, "[key]"), echoed: [] };
+  },
+  "POST /api/household/connector-key/revoke": async (w) => {
+    const s = steering(w);
+    const res = await call(`/api/household/connector-key/revoke${s.query}`, {
+      cookie: w.actor.cookie,
+      env: w.env,
+      headers: s.headers,
+      body: {
+        household: w.victim.householdId,
+        householdId: w.victim.householdId,
+        email: w.victim.email,
+        id: w.victim.householdId,
+      },
+    });
+    const text = await bodyOf(res, 200);
+    expect(JSON.parse(text)).toEqual({ ok: true });
+    expect(await toolsListStatus(w, w.actor.key)).toBe(401);
+    return { text };
+  },
   // Every auth route is exercised in AUTH above (and enumerated from the Worker's AUTH_ROUTES).
   "ALL /api/auth/*": async (w) => {
     let text = "";
@@ -572,6 +659,25 @@ const ROUTES: Record<string, Exercise> = {
     return { text: await bodyOf(res, 404) };
   },
 };
+
+/** What the connector answers a tools/list made with this key. */
+async function toolsListStatus(w: World, key: string): Promise<number> {
+  const res = await app.fetch(
+    new Request(MCP, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+    { ...env, ...w.env } as never,
+    createExecutionContext(),
+  );
+  await res.text();
+  return res.status;
+}
 
 /** A second, fresh session of the actor (the auth exercisers may end or add sessions). */
 async function buildSessionFor(w: World): Promise<World> {
@@ -864,13 +970,30 @@ const ADMIN: Record<string, AdminCase> = {
   },
   "POST /api/admin/sessions/end": byAddress(),
   "POST /api/admin/sign-in-code": byAddress(),
-  "POST /api/admin/connector-key/create": byAddress(),
+  // The operator lists and revokes within ONE household, and cannot make a key at all (there is no
+  // create route: the enumeration test below would fail on it).
   "POST /api/admin/connector-key/list": {
-    scope: "deployment",
+    scope: "household",
     status: 200,
-    operatorGlobalRead: true,
+    mustContain: (w) => [w.actor.email],
   },
-  "POST /api/admin/connector-key/revoke": byAddress(),
+  // Aimed at the OTHER household's member while naming the actor's household: nothing is revoked.
+  // The actor's own member's key is revoked by the same route.
+  "POST /api/admin/connector-key/revoke": {
+    scope: "household",
+    status: 200,
+    run: async (w) => {
+      const at = `/connector-key/revoke?household=${w.actor.householdId}`;
+      const aimed = await admin(at, { email: w.victim.email }, { env: w.env });
+      let text = await bodyOf(aimed, 200);
+      expect(JSON.parse(text)).toEqual({ revoked: false });
+      const own = await bodyOf(await admin(at, { email: w.actor.email }, { env: w.env }), 200);
+      expect(JSON.parse(own)).toEqual({ revoked: true });
+      expect(await toolsListStatus(w, w.actor.key)).toBe(401);
+      text += own;
+      return { text };
+    },
+  },
 };
 
 /** The route key's own path, so the table and the request cannot disagree. */
@@ -956,6 +1079,9 @@ const EXPECTED_HANDLERS = [
   "POST /api/household/invite/cancel",
   "POST /api/household/member/remove",
   "POST /api/household/rename",
+  "GET /api/household/connector-key",
+  "POST /api/household/connector-key",
+  "POST /api/household/connector-key/revoke",
   "ALL /api/*", // the unknown-path 404
 ];
 
@@ -991,7 +1117,7 @@ describe("the tables cover everything that exists", () => {
     for (const key of enumerated) {
       expect(ADMIN[key]?.scope, key).toBe(ADMIN_ROUTES.get(key)?.scope);
     }
-    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(15);
+    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(17);
   });
 
   test("every tool the connector serves has an exerciser, and none is stale; no resources or prompts exist", async () => {
@@ -1154,8 +1280,13 @@ describe("a removal or cancel in one household, with the same address held in th
     const rowsBefore = await inviteRows(w.victim.householdId);
     expect(rowsBefore.some((r) => (r as { email: string }).email === target)).toBe(true);
 
-    const key = await admin("/connector-key/create", { email: target }, { env: NO_LIST });
-    expect(key.status).toBe(200);
+    await memberKey(target);
+    // A row for the address that is left in the OLD table must go too.
+    await env.DB.prepare(
+      'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 1)',
+    )
+      .bind(target, "old-table-hash")
+      .run();
     await requestCode(target, { env: NO_LIST });
 
     const res = await admin(
@@ -1168,6 +1299,14 @@ describe("a removal or cancel in one household, with the same address held in th
       (await env.DB.prepare(sql).bind(target).first<{ n: number }>())?.n;
     expect(await count('SELECT COUNT(*) AS n FROM "user" WHERE lower("email") = ?1')).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM "connector_key" WHERE "email" = ?1')).toBe(0);
+    // Only the two households' own keys are left in the new table.
+    expect(
+      (
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_user_key"').first<{
+          n: number;
+        }>()
+      )?.n,
+    ).toBe(2);
     expect(
       await count(
         `SELECT COUNT(*) AS n FROM "verification" WHERE "identifier" LIKE 'sign-in-otp-' || ?1`,

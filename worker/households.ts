@@ -189,11 +189,23 @@ export async function joinWithInvite(
 export async function deleteOrphanAccount(db: D1Database, userId: string): Promise<boolean> {
   const guard = 'NOT EXISTS (SELECT 1 FROM "member" WHERE "user_id" = ?1)';
   const results = await db.batch([
+    // A key can only exist for a member, but both key tables are cleared here too (before the user
+    // row goes, since the old table is found through the address).
+    db.prepare(`DELETE FROM "connector_user_key" WHERE "user_id" = ?1 AND ${guard}`).bind(userId),
+    db
+      .prepare(`DELETE FROM "connector_key_request" WHERE "user_id" = ?1 AND ${guard}`)
+      .bind(userId),
+    db
+      .prepare(
+        `DELETE FROM "connector_key" WHERE ${guard}
+           AND "email" IN (SELECT lower(u."email") FROM "user" u WHERE u."id" = ?1)`,
+      )
+      .bind(userId),
     db.prepare(`DELETE FROM "session" WHERE "userId" = ?1 AND ${guard}`).bind(userId),
     db.prepare(`DELETE FROM "account" WHERE "userId" = ?1 AND ${guard}`).bind(userId),
     db.prepare(`DELETE FROM "user" WHERE "id" = ?1 AND ${guard}`).bind(userId),
   ]);
-  return (results[2]?.meta.changes ?? 0) === 1;
+  return (results[results.length - 1]?.meta.changes ?? 0) === 1;
 }
 
 // ---- Removing people ---------------------------------------------------------------------------
@@ -234,6 +246,9 @@ function removalStatements(usersSql: string, nowRef: string): string[] {
           AND "used_at" IS NULL AND "cancelled_at" IS NULL`,
     `UPDATE "invite" SET "email" = '${REMOVED_ADDRESS}'
         WHERE "void" = 0 AND "email" IN (${addresses})`,
+    // The connector key and the creation count, from BOTH key tables (the old one is by address).
+    `DELETE FROM "connector_user_key" WHERE "user_id" IN (${users})`,
+    `DELETE FROM "connector_key_request" WHERE "user_id" IN (${users})`,
     `DELETE FROM "connector_key" WHERE "email" IN (${addresses})`,
     `DELETE FROM "verification" WHERE EXISTS (
          SELECT 1 FROM "user" u WHERE u."id" IN (${users}) AND (
@@ -948,7 +963,24 @@ export async function ensureFirstHousehold(
                               WHERE lower(u."email") = json_extract(j.value, '$.a'))`,
         )
         .bind(FIRST_HOUSEHOLD_ID, now, invitees),
+      // The keys of a deployment upgraded from one household: the new table is filled from the old
+      // one for the members just made (the same rule as migration 0004, which ran before there were
+      // any members), and every key of an address that is not listed goes from BOTH tables.
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO "connector_user_key" ("user_id", "key_hash", "created_at", "last_used_at")
+           SELECT u."id", k."key_hash", k."created_at", k."last_used_at"
+             FROM "connector_key" k
+             JOIN "user" u ON lower(u."email") = lower(k."email")
+             JOIN "member" m ON m."user_id" = u."id"
+            WHERE lower(k."email") IN ${inList}
+            ORDER BY k."created_at", k."email"`,
+        )
+        .bind(listJson),
       db.prepare(`DELETE FROM "connector_key" WHERE "email" NOT IN ${inList}`).bind(listJson),
+      db.prepare(
+        'DELETE FROM "connector_user_key" WHERE "user_id" NOT IN (SELECT "user_id" FROM "member")',
+      ),
       db
         .prepare(
           `DELETE FROM "verification" WHERE "identifier" LIKE 'sign-in-otp-%'

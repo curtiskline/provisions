@@ -6,10 +6,10 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, test } from "vitest";
 import { createAuth } from "../../worker/auth.ts";
-import { createKey } from "../../worker/connector-keys.ts";
+import { createKey, hashKey } from "../../worker/connector-keys.ts";
 import { createHousehold, inviteAsOperator } from "../../worker/households.ts";
 import { op } from "../shared/op-helpers.ts";
-import { admin, adminJson, becomeMemberWith, inHousehold } from "./admin-helpers.ts";
+import { admin, adminJson, becomeMemberWith, inHousehold, memberKey } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -81,8 +81,7 @@ function recordingDb(sql: string[]) {
 async function legacyDeployment() {
   const alpha = await becomeMemberWith(ALPHA, WITH_LIST);
   const beta = await becomeMemberWith(BETA, WITH_LIST);
-  const keyReply = await admin("/connector-key/create", { email: ALPHA }, { env: WITH_LIST });
-  const { key } = (await keyReply.json()) as { key: string };
+  const key = await memberKey(ALPHA);
   const stub = theHousehold();
   const epoch = await makeReady(stub);
   const pushed = await call("/api/sync", {
@@ -212,6 +211,14 @@ describe("the first request on a live single-household deployment", () => {
 
   test("a connector key keeps working (and makes the household)", async () => {
     const old = await legacyDeployment();
+    // A really old deployment holds its key in the OLD table (by address) only: the first-household
+    // step is what copies it, and only a request carrying such a key starts that step.
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM "connector_user_key"'),
+      env.DB.prepare(
+        'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 1)',
+      ).bind(ALPHA, await hashKey(old.key)),
+    ]);
     const res = await call("/api/mcp", {
       env: WITH_LIST,
       origin: null,
@@ -393,13 +400,7 @@ describe("an address that is not on a non-empty allow-list", () => {
     if (made.outcome !== "created") throw new Error(made.outcome);
     const owner = await becomeMemberWith("owner@example.com", NO_LIST);
     const member = await becomeMemberWith("member@example.com", NO_LIST);
-    const keyReply = await admin(
-      "/connector-key/create",
-      { email: "owner@example.com" },
-      { env: NO_LIST },
-    );
-    expect(keyReply.status).toBe(200);
-    const { key } = (await keyReply.json()) as { key: string };
+    const key = await memberKey("owner@example.com");
     return { id: made.id, owner, member, key };
   }
   const mcp = (key: string, list: Record<string, string>) =>
@@ -431,7 +432,7 @@ describe("an address that is not on a non-empty allow-list", () => {
     // Every row is still there: accounts, member rows, the key. Only the sessions went.
     expect(await rows("user")).toBe(2);
     expect(await rows("member")).toBe(2);
-    expect(await rows("connector_key")).toBe(1);
+    expect(await rows("connector_user_key")).toBe(1);
     expect(await rows("session")).toBe(0);
     // The connector is refused the same way as a wrong key, while the list is wrong.
     expect((await mcp(key, garbage)).status).toBe(401);
@@ -465,7 +466,7 @@ describe("an address that is not on a non-empty allow-list", () => {
     }
     expect((await mcp(key, NO_LIST)).status).toBe(200);
     expect(await rows("member")).toBe(2);
-    expect(await rows("connector_key")).toBe(1);
+    expect(await rows("connector_user_key")).toBe(1);
     expect(await rows("user")).toBe(2);
   });
 
@@ -567,9 +568,7 @@ describe("a member row, not an account, is the gate", () => {
     const made = await createHousehold(env.DB, "Maple Family", ["owner@example.com"], "");
     if (made.outcome !== "created") throw new Error(made.outcome);
     await becomeMemberWith("owner@example.com", NO_LIST);
-    const { key } = (await (
-      await admin("/connector-key/create", { email: "owner@example.com" }, { env: NO_LIST })
-    ).json()) as { key: string };
+    const key = await memberKey("owner@example.com");
     const ask = (k: string) =>
       call("/api/mcp", {
         env: NO_LIST,
@@ -586,13 +585,14 @@ describe("a member row, not an account, is the gate", () => {
     expect(await rows("user")).toBe(1);
   });
 
-  test("the key write itself needs a member: a non-member address gets no row, and a removal racing the route's check leaves none", async () => {
+  test("the key write itself needs a member: a non-member user gets no row, and a removal racing the caller's check leaves none", async () => {
     await createHousehold(env.DB, "Maple Family", ["owner@example.com"], "");
     await becomeMemberWith("owner@example.com", NO_LIST);
-    // Directly: an address with no member row.
-    expect(await createKey(env.DB, "stranger@example.com")).toBeNull();
-    expect(await rows("connector_key")).toBe(0);
-    // Through the route, with the member removed AFTER the route's own check and BEFORE the write.
+    const user = await env.DB.prepare('SELECT "id" FROM "user"').first<{ id: string }>();
+    // Directly: a user id with no member row.
+    expect(await createKey(env.DB, "no-such-user")).toBeNull();
+    expect(await rows("connector_user_key")).toBe(0);
+    // With the member removed AFTER the caller's own check and BEFORE the write.
     const racing = new Proxy(env.DB, {
       get(target, prop) {
         if (prop === "batch") {
@@ -605,24 +605,8 @@ describe("a member row, not an account, is the gate", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    const res = await admin(
-      "/connector-key/create",
-      { email: "owner@example.com" },
-      { env: { ...NO_LIST, DB: racing } },
-    );
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "not_listed" });
-    expect(await rows("connector_key")).toBe(0);
-  });
-
-  test("a key is not made for an address that is listed but not a member", async () => {
-    const res = await admin(
-      "/connector-key/create",
-      { email: ALPHA },
-      { env: { ALLOWED_EMAILS: "" } },
-    );
-    expect(res.status).toBe(403);
-    expect(await rows("connector_key")).toBe(0);
+    expect(await createKey(racing, user?.id ?? "")).toBeNull();
+    expect(await rows("connector_user_key")).toBe(0);
   });
 });
 
@@ -736,7 +720,7 @@ describe("the new admin routes", () => {
     await createHousehold(env.DB, "Maple Family", ["owner@example.com", "member@example.com"], "");
     const owner = await becomeMemberWith("owner@example.com", NO_LIST);
     const member = await becomeMemberWith("member@example.com", NO_LIST);
-    await admin("/connector-key/create", { email: "owner@example.com" }, { env: NO_LIST });
+    await memberKey("owner@example.com");
     const stranger = await admin(
       "/member/remove",
       { email: "stranger@example.com" },
@@ -748,7 +732,7 @@ describe("the new admin routes", () => {
     expect(removed.status).toBe(200);
     expect(await removed.json()).toEqual({ removed: true });
     expect((await call("/api/session", { cookie: owner, env: NO_LIST })).status).toBe(401);
-    expect(await rows("connector_key")).toBe(0);
+    expect(await rows("connector_user_key")).toBe(0);
     expect(
       await count('SELECT COUNT(*) AS n FROM "user" WHERE "email" = ?1', "owner@example.com"),
     ).toBe(0);

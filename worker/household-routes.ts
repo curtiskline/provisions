@@ -11,6 +11,14 @@
 //        -> { ok: true } | 403 forbidden | 403 confirm | 404 not_found | 409 is-owner
 //   POST /api/household/rename          { name }   owner only
 //        -> { ok: true } | 400 invalid_name | 403 forbidden
+//   GET  /api/household/connector-key   any member  -> { exists, createdAt | null, lastUsedAt | null }
+//        The CALLER's own Claude connector key only, never its text, never another member's.
+//   POST /api/household/connector-key   any member, FRESH session
+//        -> { key, replaced, createdAt } (the key text, this once) | 403 confirm | 409 limit
+//        Makes a new key and replaces any the caller had; the old one stops working at once. At most
+//        MAX_KEYS_PER_DAY a day per member (counted in D1, see claimKeySlot).
+//   POST /api/household/connector-key/revoke   any member  -> { ok: true }
+//        Deletes the caller's key. Safe whatever the session's age; the same answer with no key.
 //
 // The household is ALWAYS the caller's own, from their member row (`c.var.household`); nothing here
 // reads a household id from the request, in the body, the query or a header.
@@ -25,13 +33,16 @@
 //   - Anything about another household's invitation: `cancel` answers `{ ok: true }` for an id that
 //     is theirs, someone else's, unknown, used or already cancelled.
 //   - Reset anyone's sign-in code allowance: only the operator's invite does that (resetCodeAllowance).
-// Removing someone needs a session CREATED within the last 24 hours (`createdAt` only, never when it
-// was last used), otherwise `confirm`: the app asks for a fresh code and tries once more.
+// Removing someone, and making a connector key, need a session CREATED within the last 24 hours
+// (`createdAt` only, never when it was last used), otherwise `confirm`: the app asks for a fresh code
+// and tries once more.
 //
-// Logging: one line per call, { event, household, outcome, counts }. Never an address or a name.
+// Logging: one line per call, { event, household, outcome, counts }. Never an address or a name. The
+// connector-key routes log { event, household, user, outcome } (ids only, never key material).
 
 import type { Context } from "hono";
 import { normalizeAddress } from "../shared/household-rules.ts";
+import { claimKeySlot, createKey, keyOf, revokeKey } from "./connector-keys.ts";
 import { emailInvitation } from "./email/invitation.ts";
 import {
   cancelInvite,
@@ -59,6 +70,24 @@ const log = (
   outcome: string,
   counts: Record<string, number> = {},
 ) => console.log(JSON.stringify({ event: `household.${action}`, household, outcome, ...counts }));
+
+/** The connector-key routes' log line: ids and an outcome only. */
+const keyLog = (c: Context<AppEnv>, action: string, outcome: string) =>
+  console.log(
+    JSON.stringify({
+      event: `connector-key.${action}`,
+      household: c.var.household,
+      user: c.var.userId,
+      outcome,
+    }),
+  );
+
+/** True when the session was created recently enough for something that needs a fresh sign-in. */
+const isFreshSession = (c: Context<AppEnv>): boolean =>
+  Date.now() - c.var.sessionCreatedAt <= FRESH_SESSION_MS;
+
+/** What a session that is not fresh gets: the app asks for a code and tries once more. */
+const confirmRequired = (c: Context<AppEnv>) => c.json({ error: "confirm" }, 403);
 
 async function readJson(c: Context<AppEnv>): Promise<Body> {
   const body = await readCapped(c.req.raw, MAX_HOUSEHOLD_BODY_BYTES);
@@ -195,9 +224,9 @@ export async function handleHouseholdRemove(c: Context<AppEnv>): Promise<Respons
   const address = text(body.value, "email", 254);
   if (address === null) return badRequest(c);
   // A session that is not recent removes nobody and learns nothing (this is before any lookup).
-  if (Date.now() - c.var.sessionCreatedAt > FRESH_SESSION_MS) {
+  if (!isFreshSession(c)) {
     log("remove", hid, "confirm");
-    return c.json({ error: "confirm" }, 403);
+    return confirmRequired(c);
   }
   const wanted = normalizeAddress(address);
   const target = (await listMembers(c.env.DB, hid)).find((m) => m.email === wanted);
@@ -235,5 +264,47 @@ export async function handleHouseholdRename(c: Context<AppEnv>): Promise<Respons
   log("rename", hid, result);
   if (result === "invalid-name") return c.json({ error: "invalid_name" }, 400);
   if (result === "not-found") return forbidden(c);
+  return c.json({ ok: true });
+}
+
+// ---- the caller's own Claude connector key -------------------------------------------------------
+
+/** Whether the caller has a key and its dates. Another member's key, and its existence, are never read. */
+export async function handleConnectorKeyRead(c: Context<AppEnv>): Promise<Response> {
+  const key = await keyOf(c.env.DB, c.var.userId);
+  keyLog(c, "read", key === null ? "none" : "exists");
+  return c.json({
+    exists: key !== null,
+    createdAt: key?.createdAt ?? null,
+    lastUsedAt: key?.lastUsedAt ?? null,
+  });
+}
+
+/** Makes (or replaces) the caller's key and returns its text once. Needs a fresh session. */
+export async function handleConnectorKeyCreate(c: Context<AppEnv>): Promise<Response> {
+  // Before the limit and before any write: a session that is not recent makes nothing and costs
+  // nothing from the day's allowance.
+  if (!isFreshSession(c)) {
+    keyLog(c, "create", "confirm");
+    return confirmRequired(c);
+  }
+  if (!(await claimKeySlot(c.env.DB, c.var.userId))) {
+    keyLog(c, "create", "limit");
+    return c.json({ error: "limit" }, 409);
+  }
+  const made = await createKey(c.env.DB, c.var.userId);
+  if (made === null) {
+    // The caller stopped being a member between the session check and the write.
+    keyLog(c, "create", "not-a-member");
+    return unauthorized(c);
+  }
+  keyLog(c, "create", made.replaced ? "replaced" : "created");
+  return c.json({ key: made.key, replaced: made.replaced, createdAt: made.createdAt });
+}
+
+/** Deletes the caller's key, from both tables. The safe direction: no fresh session needed. */
+export async function handleConnectorKeyRevoke(c: Context<AppEnv>): Promise<Response> {
+  const revoked = await revokeKey(c.env.DB, c.var.userId);
+  keyLog(c, "revoke", revoked ? "revoked" : "none");
   return c.json({ ok: true });
 }

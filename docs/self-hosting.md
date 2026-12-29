@@ -19,7 +19,7 @@ Several commands below use the admin tool, `scripts/admin.ts`. It needs two thin
 
 `npm run admin -- <command>` is the same as `node scripts/admin.ts <command>`. This guide writes
 the second form. The tool's commands are `init`, `import`, `export`, `restore`, `check`, `rekey`,
-`end-sessions`, `sign-in-code` and `connector-key` (see [Connecting Claude](claude-connector.md)).
+`end-sessions`, `sign-in-code` and `connector-key` (list and revoke only; see [Connecting Claude](claude-connector.md)).
 
 ## What you are deploying
 
@@ -414,17 +414,19 @@ leaves the sign-in secret alone, because changing it signs everyone out.
 ## Connector keys
 
 Besides the secrets, a deployment can hold API keys for the Claude connector. They are not
-Worker secrets: each is made with the admin tool and kept in the D1 database as a scrambled copy
-(a SHA-256 hash), one per member address.
+Worker secrets: each member makes their own in the app (Settings, Connect Claude) and it is kept in
+the D1 database as a scrambled copy (a SHA-256 hash), one per member. The operator cannot make a
+key (there is no `connector-key create` any more, so you cannot get a working key for someone else's
+list); you can list and revoke:
 
 ```sh
-node scripts/admin.ts connector-key create <address>
-node scripts/admin.ts connector-key list
-node scripts/admin.ts connector-key revoke <address>
+node scripts/admin.ts connector-key list [--household <id>]
+node scripts/admin.ts connector-key revoke <address> [--household <id>]
 ```
 
 A key lets its holder add to the list and read it, and nothing else. Treat it like a password: the
-key is shown once, when it is made. Making another for the same address replaces it. See
+key is shown once, when it is made. Making another replaces it. Keys made before the upgrade keep
+working (see [upgrading](upgrading.md#upgrading-to-the-households-release)). See
 [Connecting Claude](claude-connector.md) for how to use one and what Claude can see.
 
 ## The admin token

@@ -17,15 +17,15 @@
 //   node scripts/admin.ts member remove <address> --yes [--household <id>]
 //   node scripts/admin.ts end-sessions <address>
 //   node scripts/admin.ts sign-in-code <address>
-//   node scripts/admin.ts connector-key create <address>
-//   node scripts/admin.ts connector-key list
-//   node scripts/admin.ts connector-key revoke <address>
+//   node scripts/admin.ts connector-key list [--household <id>]
+//   node scripts/admin.ts connector-key revoke <address> [--household <id>]
 //
 // A deployment holds one or more households. A command that works on one household's data takes
 // --household <id>; left out, it means the only household, and it is refused (listing the ids) when
 // there are several. The household is chosen ONCE at the start of a command, and every request that
 // command makes carries it, so one command can never mix households. end-sessions, sign-in-code,
-// connector-key, households and household create are deployment-wide and refuse --household.
+// households and household create are deployment-wide and refuse --household. connector-key list and
+// revoke work on one household (a key is made by its member in the app; there is no create here).
 // household delete REQUIRES --household, even when only one household exists.
 //
 // Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
@@ -68,7 +68,6 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { CONNECTOR_KEY_PATTERN, MCP_PATH } from "../shared/connector-key.ts";
 import {
   buildExportFile,
   CHECK_PAGE_ROWS,
@@ -143,17 +142,16 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   member remove <address> --yes
   end-sessions <address>
   sign-in-code <address>
-  connector-key create <address>
   connector-key list
   connector-key revoke <address>
 
 Common: --url <deployment URL> (or PROVISIONS_URL).
 
 Household: init, import, export, restore, check, rekey, members, invite, member remove,
-household delete, household restore-to and household new-epoch work on one household. Pass
+connector-key list, connector-key revoke, household delete, household restore-to and household new-epoch work on one household. Pass
 --household <id> (ids are listed by the households command) to choose it; left out, the
 deployment's only household is used, and the command stops and lists the ids when there are
-several. end-sessions, sign-in-code, connector-key, households and household create are
+several. end-sessions, sign-in-code, households and household create are
 deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
 
 invite records an invitation and emails it (when the server has APP_URL set and email is not
@@ -207,9 +205,9 @@ only you can write, one line). That is the recommended way. PROVISIONS_ADMIN_TOK
 an environment variable is visible to every process you start. The token is never accepted on the
 command line.
 
-The address you give sign-in-code, end-sessions and connector-key is part of the command line, so
-it appears in your shell history. connector-key create prints the new key once: it is a password
-for adding to and reading your list, so keep it out of shared places.
+The address you give sign-in-code, end-sessions and connector-key revoke is part of the command
+line, so it appears in your shell history. Connector keys are made by each member in the app
+(Settings, Connect Claude); this tool lists and revokes them and never sees one.
 `;
 
 const CLOUD_REMINDER =
@@ -1258,48 +1256,18 @@ function shownDate(ms: unknown): string | null {
   return DAY.test(day) ? day : null;
 }
 
-async function cmdConnectorKey(ctx: Context, args: string[]): Promise<number> {
+async function cmdConnectorKey(base: Context, args: string[], opts: Options): Promise<number> {
   const [sub, ...rest] = args;
   if (sub === "create") {
-    const email = addressArg(rest);
-    // Not retried: a lost answer would leave a key nobody saw (running it again replaces it).
-    const reply = await ctx.client().post("/api/admin/connector-key/create", { email }, 0);
-    if (reply.status === 403) {
-      ctx.say(
-        "That address is not a member of a household, or has no invitation (and is not on the allow-list when one is set); no key was made.",
-      );
-      return 1;
-    }
-    if (reply.status !== 200) throw new ToolError(failure(reply));
-    const { key, replaced } = reply.body;
-    if (
-      typeof key !== "string" ||
-      !CONNECTOR_KEY_PATTERN.test(key) ||
-      typeof replaced !== "boolean"
-    ) {
-      throw new ToolError("unexpected answer to a connector key request");
-    }
-    const url = `${ctx.client().origin}${MCP_PATH}`;
-    ctx.say(
-      "Connector key (shown once; it adds to and reads your list, so treat it like a password):",
-      key,
-      "",
-      `Connector URL: ${url}`,
-      "",
-      "In Claude, open Settings, then Connectors, and add a custom connector:",
-      "  1. Paste the connector URL.",
-      '  2. Choose the sign-in method "API key" and paste the key above.',
-      "  3. If Claude asks how to send it, choose the Authorization header.",
-      "",
-      "The key may be sent bare or with the usual prefix, and as an X-API-Key header too.",
-      "The exact words on Claude's screens may differ.",
+    // There is no operator route for it: a key belongs to the member who makes it, so the operator
+    // can never obtain a working key for someone else's list. Nothing is sent.
+    throw new UsageError(
+      "connector-key create is gone: each member makes their own key in the app (Settings, Connect Claude). You can list and revoke keys here.",
     );
-    if (replaced)
-      ctx.say("", "This replaced the key that address had before; the old key no longer works.");
-    return 0;
   }
   if (sub === "list") {
     if (rest.length > 0) throw new UsageError("connector-key list takes no arguments");
+    const ctx = await scoped(base, opts, true);
     const { keys } = await ctx.client().call("/api/admin/connector-key/list", {});
     if (!Array.isArray(keys)) throw new ToolError("unexpected answer to a connector key list");
     if (keys.length === 0) {
@@ -1319,13 +1287,14 @@ async function cmdConnectorKey(ctx: Context, args: string[]): Promise<number> {
   }
   if (sub === "revoke") {
     const email = addressArg(rest);
+    const ctx = await scoped(base, opts, true);
     const { revoked } = await ctx.client().call("/api/admin/connector-key/revoke", { email });
     if (typeof revoked !== "boolean")
       throw new ToolError("unexpected answer to a connector key revoke");
-    ctx.say(revoked ? "Key revoked." : "That address had no key.");
+    ctx.say(revoked ? "Key revoked." : "That address has no key in that household.");
     return 0;
   }
-  throw new UsageError("connector-key takes create <address>, list or revoke <address>");
+  throw new UsageError("connector-key takes list or revoke <address>");
 }
 
 async function cmdHouseholds(ctx: Context, args: string[]): Promise<number> {
@@ -2076,6 +2045,7 @@ const HOUSEHOLD_COMMANDS = new Set([
   "members",
   "invite",
   "member",
+  "connector-key",
   "household",
 ]);
 
@@ -2206,7 +2176,7 @@ export async function main(
       case "sign-in-code":
         return await cmdSignInCode(ctx, args);
       case "connector-key":
-        return await cmdConnectorKey(ctx, args);
+        return await cmdConnectorKey(ctx, args, opts);
       default:
         throw new UsageError("unknown command");
     }

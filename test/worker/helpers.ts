@@ -141,6 +141,8 @@ export function resetDatabase() {
         "rateLimit",
         "code_request",
         "connector_key",
+        "connector_user_key",
+        "connector_key_request",
         "household",
         "member",
         "invite",

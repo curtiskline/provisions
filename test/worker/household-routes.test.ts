@@ -14,7 +14,7 @@ import { emailInvitation } from "../../worker/email/invitation.ts";
 import { FRESH_SESSION_MS } from "../../worker/household-routes.ts";
 import { createHousehold, inviteAsOperator } from "../../worker/households.ts";
 import app from "../../worker/index.ts";
-import { admin, becomeMemberWith } from "./admin-helpers.ts";
+import { admin, becomeMemberWith, memberKey } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -696,8 +696,7 @@ describe("after a removal", () => {
   test("the removed person is locked out everywhere and the owner's list no longer shows them", async () => {
     const alder = await makeHousehold(ALDER);
     const secondCookie = await addMember(alder, SECOND);
-    const keyReply = await admin("/connector-key/create", { email: SECOND }, { env: SETTINGS });
-    const { key } = (await keyReply.json()) as { key: string };
+    const key = await memberKey(SECOND);
     expect(await holder(key)).not.toBeNull();
     // A sign-in code waits for them.
     await requestCode(SECOND, { env: SETTINGS });
@@ -720,6 +719,7 @@ describe("after a removal", () => {
     expect(await count('SELECT COUNT(*) AS n FROM "user" WHERE lower("email") = ?1', SECOND)).toBe(
       0,
     );
+    expect(await count('SELECT COUNT(*) AS n FROM "connector_user_key"')).toBe(0);
     expect(
       await count('SELECT COUNT(*) AS n FROM "connector_key" WHERE "email" = ?1', SECOND),
     ).toBe(0);

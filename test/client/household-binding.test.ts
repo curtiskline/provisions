@@ -1180,6 +1180,99 @@ describe("an ended session and the update", () => {
     expect(store.getMarks()).toHaveLength(1);
   });
 
+  /** The phone of household A, syncing, with one change made since and not yet sent. */
+  async function runningWithAChange() {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B], A);
+    net.household(B).seed("Blueberry tart", "add-b1");
+    const store = new LocalStore({ name, clock: testClock() });
+    // No debounce: the change below waits until the engine is told to run again.
+    const engine = makeEngine(store, net, { timing: { debounceMs: 3_600_000 } });
+    let answer: SessionResult = sessionOf(A);
+    const app = makeApp({ store, engine, auth: authAnswering(() => answer) });
+    await app.session.start();
+    await idle(engine);
+    expect(engine.getSnapshot().state).toBe("idle");
+    expect(store.getQueue()).toEqual([]);
+    store.addText("Cumin");
+    expect(store.getQueue()).toHaveLength(1);
+    return { name, net, store, engine, app, setAnswer: (next: SessionResult) => (answer = next) };
+  }
+
+  it("the real session and engine: a session that ended, then a sign-in as the same address, runs again with the list and the queue as they were", async () => {
+    const { net, store, engine, app } = await runningWithAChange();
+    const listed = store.listItems().map((row) => row.name);
+    const queued = store.getQueue().map((queuedOp) => queuedOp.id);
+    net.bodies.length = 0;
+
+    net.session = null;
+    app.session.sessionExpired();
+    await idle(engine);
+    expect(engine.getSnapshot().state).toBe("signed-out");
+    expect(app.session.getSnapshot().phase).toMatchObject({ kind: "sign-in", canCancel: true });
+    // Nothing is sent or lost while signed out.
+    expect(net.bodies).toEqual([]);
+    expect(store.getQueue().map((queuedOp) => queuedOp.id)).toEqual(queued);
+    expect(store.listItems().map((row) => row.name)).toEqual(listed);
+
+    net.session = A;
+    await app.session.signedIn("birch-owner@example.com");
+    await idle(engine);
+    expect(app.session.getSnapshot().phase.kind).toBe("ready");
+    expect(engine.isRunning).toBe(true);
+    expect(engine.getSnapshot().state).toBe("idle");
+    expect(store.getHouseholdId()).toBe(A);
+    expect(store.listItems().map((row) => row.name)).toEqual(listed);
+    // The waiting change went out, once, under A.
+    expect(net.bodies.filter((body) => body.includes(queued[0] as string))).toHaveLength(1);
+    expect(store.getQueue()).toEqual([]);
+    expect(
+      net
+        .household(A)
+        .store.snapshot()
+        .adds.map((row) => row.id),
+    ).toContain(store.listAdds().find((row) => row.itemId !== "item-a0")?.id);
+  });
+
+  it("the real session and engine: a session that ended, then a sign-in as a member of ANOTHER household, takes the wrong-household path: nothing of A's is sent, the list becomes B's", async () => {
+    const { name, net, store, engine, app, setAnswer } = await runningWithAChange();
+    net.bodies.length = 0;
+    net.session = null;
+    app.session.sessionExpired();
+    await idle(engine);
+    expect(engine.getSnapshot().state).toBe("signed-out");
+
+    net.session = B;
+    setAnswer(sessionOf(B));
+    let shown: unknown = null;
+    app.session.subscribe(() => {
+      if (app.session.getSnapshot().phase.kind === "ready" && shown === null) {
+        shown = { items: store.listItems().map((row) => row.name), queue: store.getQueue().length };
+      }
+    });
+    await app.session.signedIn("birch-owner@example.com");
+    await idle(engine);
+
+    expect(shown).toEqual({ items: [], queue: 0 });
+    expect(engine.getSnapshot().state).toBe("idle");
+    expect(net.bodies.length).toBeGreaterThan(0);
+    for (const body of net.bodies) {
+      for (const id of A_OPS) expect(body).not.toContain(id);
+      for (const text of A_TEXT) expect(body).not.toContain(text);
+      expect(body).not.toContain("Cumin");
+    }
+    expect(
+      net
+        .household(B)
+        .store.snapshot()
+        .adds.map((row) => row.id),
+    ).toEqual(["add-b1"]);
+    await expectNothingOfA(store, name);
+    expect(store.getHouseholdId()).toBe(B);
+    expect(store.listItems().map((row) => row.name)).toEqual(["Blueberry tart"]);
+  });
+
   it("a request at protocol 3 is told to update and applies nothing; the updated phone then sends what it had", async () => {
     const name = dbName();
     await phoneBoundToA(name);
