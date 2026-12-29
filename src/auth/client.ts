@@ -30,9 +30,9 @@ export interface AuthClient {
   signOut(): Promise<SignOutResult>;
 }
 
-type FetchFn = typeof fetch;
+export type FetchFn = typeof fetch;
 
-interface Answer {
+export interface Answer {
   status: number;
   body: unknown;
 }
@@ -40,7 +40,7 @@ interface Answer {
 const TIMEOUT_MS = 15_000;
 
 /** One request. Null when the server was not reached or did not answer with JSON. */
-async function call(
+export async function call(
   fetchFn: FetchFn,
   method: "GET" | "POST",
   path: string,

@@ -156,7 +156,9 @@ several. end-sessions, sign-in-code, connector-key, households and household cre
 deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
 
 invite records an invitation and emails it (when the server has APP_URL set and email is not
-switched off); the person opens the site and signs in with that address. It says when the email did
+switched off); the person opens the site and signs in with that address. It works only for a
+household with no members (to get its first person in, for example after the owner's invitation
+expired): the members of a household invite from Settings in the app, and invite says so. It says when the email did
 not go out, and then you tell the person yourself. household create makes a household, readies its
 list and invites the addresses you give (the first becomes its owner); at most 10 addresses.
 member remove deletes the member's account, sessions and connector key, so it refuses to run without
@@ -1417,6 +1419,11 @@ async function cmdInvite(base: Context, args: string[], opts: Options): Promise<
   const reply = await ctx.client().post("/api/admin/invite", { email }, 0);
   if (reply.status === 409 && reply.body.error === "limit") {
     throw new ToolError("the daily limit of invitations has been reached; try again tomorrow");
+  }
+  if (reply.status === 409 && reply.body.error === "has_members") {
+    throw new ToolError(
+      "this household already has members: they invite people from Settings in the app. invite is only for a household with no members yet. Nothing was changed.",
+    );
   }
   if (reply.status === 400 && reply.body.error === "bad_request") {
     throw new ToolError("that is not an address that can be invited");

@@ -52,6 +52,51 @@ test("each household sees only its own list", async ({ phone }, testInfo) => {
   for (const { list } of [c, d]) await expect(list.openLine(mine)).toHaveCount(0);
 });
 
+test("the owner invites someone from Settings, and they join", async ({ phone }, testInfo) => {
+  // A new address for every attempt, so a retry never meets what the first one left.
+  const newcomer = `newcomer-${testInfo.repeatEachIndex}${testInfo.retry}@example.com`;
+  // C owns the second household (invited first); its session is the one test 1 cached.
+  const owner = await phone(PHONE_C_EMAIL);
+  const page = owner.page;
+  const openHousehold = async () => {
+    await page.getByRole("button", { name: /^Settings/ }).click();
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("button", { name: "Household", exact: true }).click();
+    await expect(settings.getByRole("heading", { name: "Household", level: 3 })).toBeFocused();
+    return settings;
+  };
+
+  const settings = await openHousehold();
+  const people = settings.getByRole("region", { name: "People" });
+  const invited = settings.getByRole("region", { name: "Invited" });
+  // The owner sees themselves, marked Owner and You.
+  const me = people.getByRole("listitem").filter({ hasText: PHONE_C_EMAIL });
+  await expect(me.getByText("Owner", { exact: true })).toBeVisible();
+  await expect(me.getByText("You", { exact: true })).toBeVisible();
+  const before = await people.getByRole("listitem").count();
+
+  await settings.getByLabel("Invite someone").fill(newcomer);
+  await settings.getByRole("button", { name: "Invite", exact: true }).click();
+  await expect(
+    settings.getByText(
+      "If that address can be invited, an email is on its way. They sign in with that address.",
+    ),
+  ).toBeVisible();
+  await expect(invited.getByText(newcomer)).toBeVisible();
+
+  // The invited address signs in (no email is sent in this run: the code comes from the admin route).
+  const joined = await phone(newcomer);
+  await expect(joined.list.addLink()).toBeVisible();
+
+  // The household is read again each time the view opens: two people more than one, and the
+  // invitation is gone.
+  await settings.getByRole("button", { name: "Back", exact: true }).click();
+  await settings.getByRole("button", { name: "Household", exact: true }).click();
+  await expect(people.getByRole("listitem")).toHaveCount(before + 1);
+  await expect(people.getByText(newcomer)).toBeVisible();
+  await expect(invited.getByText(newcomer)).toHaveCount(0);
+});
+
 test("an address nobody invited sees the same screen, and nothing is made for it", async ({
   browser,
 }) => {

@@ -7,6 +7,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { FIRST_HOUSEHOLD_ID } from "../../shared/household-rules.ts";
 import { MAX_CREATE_ADDRESSES } from "../../worker/admin.ts";
+import { inviteAsOperator } from "../../worker/households.ts";
 import { op } from "../shared/op-helpers.ts";
 import { admin, becomeMemberWith } from "./admin-helpers.ts";
 import {
@@ -145,10 +146,12 @@ describe("household create", () => {
   });
 
   test("an owner's address that is already a member, or already invited by the operator, is refused and nothing is left", async () => {
-    await create("Alder Family", [OWNER]);
+    const alder = await create("Alder Family", [OWNER]);
     await becomeMemberWith(OWNER, NO_LIST);
-    const invited = await admin("/invite", { email: GUEST }, { env: SITE as never });
-    expect(invited.status).toBe(200);
+    // (The operator's `invite` route no longer works for a household with members, so this is the
+    // rule it used: an operator-made invitation the address already holds.)
+    const invited = await inviteAsOperator(env.DB, alder.body.id, GUEST);
+    expect(invited.outcome).toBe("invited");
     plunk.calls = [];
     const before = [
       await count("household"),
@@ -642,9 +645,10 @@ describe("invite sends the invitation email", () => {
     expect(await count("invite", `WHERE "email" = '${GUEST}'`)).toBe(1);
   });
 
-  test("a void invitation (the address already belongs) is not emailed, and the operator is told it is void", async () => {
+  test("a void invitation (the address already holds a usable one) is not emailed, and the operator is told it is void", async () => {
+    // The household has no members yet (so the operator's invite is allowed) and OWNER already holds
+    // the operator's invitation made by `create`.
     await create("Alder Family", [OWNER]);
-    await becomeMemberWith(OWNER, NO_LIST);
     plunk.calls = [];
     const { body } = await invite(OWNER);
     expect(body).toMatchObject({ usable: false, emailed: false, reason: "void" });

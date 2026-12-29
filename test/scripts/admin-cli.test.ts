@@ -2809,6 +2809,18 @@ describe("the invite command", () => {
     for (const result of [limit, bad, none]) expect(result.all).not.toContain("a@example.com");
   });
 
+  test("a household that already has members: the tool says they invite from Settings", async () => {
+    const full = await run(["invite", "a@example.com"], {
+      handler: (call: Call) =>
+        call.path === "/api/admin/invite" ? { status: 409, body: { error: "has_members" } } : {},
+    });
+    expect(full.code).toBe(1);
+    expect(full.err).toContain("already has members");
+    expect(full.err).toContain("Settings");
+    expect(full.err).toContain("Nothing was changed");
+    expect(full.all).not.toContain("a@example.com");
+  });
+
   test("needs exactly one address, and an answer of the wrong shape is refused", async () => {
     for (const argv of [
       ["invite"],

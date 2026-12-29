@@ -6,6 +6,7 @@ import { vi } from "vitest";
 import { App } from "../../src/app.tsx";
 import type { AppServices } from "../../src/app-context.tsx";
 import type { AuthClient } from "../../src/auth/client.ts";
+import type { HouseholdClient, HouseholdView } from "../../src/auth/household.ts";
 import type { KeyValue } from "../../src/auth/pending.ts";
 import { LocalStore } from "../../src/data/store.ts";
 import type { ChannelLike, SyncEngine, SyncSnapshot } from "../../src/data/sync.ts";
@@ -189,6 +190,83 @@ export function fakeAuth(calls: string[] = []): AuthClient & {
   };
 }
 
+/**
+ * The household routes as a test double: `view` is what the server holds (change it between calls
+ * to play the server's side), and every call is recorded in `calls`. By default nothing needs a
+ * recent sign-in and every call succeeds.
+ */
+export function fakeHousehold(initial?: Partial<HouseholdView>) {
+  const state = {
+    view: {
+      id: "household-a",
+      name: "Alder Family",
+      role: "owner",
+      you: "alex@example.com",
+      members: [
+        { email: "alex@example.com", role: "owner", you: true },
+        { email: "sam@example.com", role: "member", you: false },
+      ],
+      invitations: [],
+      ...initial,
+    } as HouseholdView,
+    calls: [] as string[],
+    /** Answers to give next, per method (consumed in order); otherwise the default behaviour. */
+    next: {
+      read: [] as ("failed" | "ok")[],
+      invite: [] as ("ok" | "limit" | "invalid" | "failed")[],
+      cancelInvite: [] as ("ok" | "failed")[],
+      removeMember: [] as ("ok" | "confirm" | "is-owner" | "not-found" | "failed")[],
+      rename: [] as ("ok" | "invalid" | "failed")[],
+    },
+    /** What `removeMember` does for an `ok`: the real server would remove the person. */
+    removeOnOk: true,
+  };
+  const client: HouseholdClient = {
+    read: vi.fn(async () => {
+      state.calls.push("read");
+      if (state.next.read.shift() === "failed") return { kind: "failed" } as const;
+      return { kind: "ok", household: structuredClone(state.view) } as const;
+    }),
+    invite: vi.fn(async (email: string) => {
+      state.calls.push(`invite ${email}`);
+      const answer = state.next.invite.shift() ?? "ok";
+      if (answer === "ok") {
+        state.view.invitations.push({
+          id: `invite-${state.view.invitations.length + 1}`,
+          email: email.toLowerCase(),
+          expiresAt: null,
+        });
+      }
+      return answer;
+    }),
+    cancelInvite: vi.fn(async (id: string) => {
+      state.calls.push(`cancel ${id}`);
+      const answer = state.next.cancelInvite.shift() ?? "ok";
+      if (answer === "ok") {
+        state.view.invitations = state.view.invitations.filter((i) => i.id !== id);
+      }
+      return answer;
+    }),
+    removeMember: vi.fn(async (email: string) => {
+      state.calls.push(`remove ${email}`);
+      const answer = state.next.removeMember.shift() ?? "ok";
+      if (answer === "ok" && state.removeOnOk) {
+        state.view.members = state.view.members.filter((m) => m.email !== email);
+      }
+      return answer;
+    }),
+    rename: vi.fn(async (name: string) => {
+      state.calls.push(`rename ${name}`);
+      const answer = state.next.rename.shift() ?? "ok";
+      if (answer === "ok") state.view.name = name;
+      return answer;
+    }),
+  };
+  return Object.assign(client, { state }) as HouseholdClient & {
+    [K in keyof HouseholdClient]: ReturnType<typeof vi.fn>;
+  } & { state: typeof state };
+}
+
 /** A broadcast bus: a message posted on one channel reaches every other channel of that name. */
 export function channelBus() {
   const channels = new Set<ChannelLike & { id: number }>();
@@ -276,6 +354,7 @@ export interface TestAppOptions {
   storage?: ReturnType<typeof memoryStorage>;
   calls?: string[];
   auth?: ReturnType<typeof fakeAuth>;
+  household?: HouseholdClient;
   bus?: ReturnType<typeof channelBus>;
   environment?: InstallEnvironment;
   online?: boolean;
@@ -341,6 +420,7 @@ export function makeApp(options: TestAppOptions = {}): TestApp {
     updater,
     install: options.install ?? fakeInstall(),
     auth,
+    household: options.household ?? fakeHousehold(),
     storage,
     now: () => clock.ms,
     environment: () => options.environment ?? DESKTOP,

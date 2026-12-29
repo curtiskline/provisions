@@ -11,7 +11,14 @@ import { authMembership, membershipOf } from "./membership.ts";
 
 export type AppEnv = {
   Bindings: Env;
-  Variables: { email: string; userId: string; household: HouseholdId; role: HouseholdRole };
+  Variables: {
+    email: string;
+    userId: string;
+    household: HouseholdId;
+    role: HouseholdRole;
+    /** When the session row was created (ms), never when it was last used. 0 if it cannot be read. */
+    sessionCreatedAt: number;
+  };
 };
 
 const unauthorized = (c: Context<AppEnv>) => c.json({ error: "unauthorized" }, 401);
@@ -121,7 +128,8 @@ async function clearSessionCookie(auth: Auth): Promise<string> {
  *   no member row (after the               their sessions are deleted, the cookie is cleared, 401.
  *   first-household step)                  An account is NEVER deleted here
  *
- * On success the context carries `email`, `userId`, `household` and `role`.
+ * On success the context carries `email`, `userId`, `household`, `role` and `sessionCreatedAt` (the
+ * session row's creation time, which a route may use to ask for a recent sign-in).
  *
  * Better Auth renews a session that is used after the update age and answers with new
  * Set-Cookie headers. They are copied onto our response, otherwise the phone's cookie would
@@ -163,5 +171,7 @@ export const requireHousehold: MiddlewareHandler<AppEnv> = async (c, next) => {
   c.set("userId", userId);
   c.set("household", householdIdOfMember(member));
   c.set("role", member.role);
+  const created = new Date(session.session.createdAt).getTime();
+  c.set("sessionCreatedAt", Number.isFinite(created) ? created : 0);
   return next();
 };

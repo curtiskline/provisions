@@ -369,6 +369,168 @@ const ROUTES: Record<string, Exercise> = {
       reachesObject: true,
     };
   },
+  // What a household's own members do from Settings. The caller is the actor household's OWNER with a
+  // fresh session; every field and header that could name the other household names it, in the
+  // fields the routes read and in the ones they do not. Nothing of the other household may be read,
+  // invited into, cancelled in, removed from or renamed.
+  "GET /api/household": async (w) => {
+    const s = steering(w);
+    const res = await call(`/api/household${s.query}`, {
+      cookie: w.actor.cookie,
+      env: w.env,
+      headers: s.headers,
+    });
+    return {
+      text: await bodyOf(res, 200),
+      mustContain: [w.actor.householdId, w.actor.householdName, w.actor.email],
+    };
+  },
+  "POST /api/household/invite": async (w) => {
+    const s = steering(w);
+    const aim = {
+      household: w.victim.householdId,
+      householdId: w.victim.householdId,
+      id: w.victim.householdId,
+    };
+    let text = "";
+    // A new address, then the other household's owner address (a member there): same answer.
+    for (const email of ["newcomer@example.com", w.victim.email]) {
+      const res = await call(`/api/household/invite${s.query}`, {
+        cookie: w.actor.cookie,
+        env: w.env,
+        headers: s.headers,
+        body: { ...aim, email },
+      });
+      const answer = await bodyOf(res, 200);
+      expect(JSON.parse(answer)).toEqual({ ok: true });
+      text += answer;
+    }
+    // Both rows landed in the actor's household and nowhere else.
+    for (const email of ["newcomer@example.com", w.victim.email]) {
+      const rows = (
+        await env.DB.prepare(
+          'SELECT "household_id" FROM "invite" WHERE "email" = ?1 AND "invited_by" IS NOT NULL',
+        )
+          .bind(email)
+          .all<{ household_id: string }>()
+      ).results;
+      expect(rows.map((r) => r.household_id)).toEqual([w.actor.householdId]);
+    }
+    // The member's own list shows them; the other household's invitation list is the snapshot's job.
+    const listed = await bodyOf(
+      await call("/api/household", { cookie: w.actor.cookie, env: w.env }),
+      200,
+    );
+    expect(listed).toContain("newcomer@example.com");
+    return { text, echoed: [w.victim.email] };
+  },
+  "POST /api/household/invite/cancel": async (w) => {
+    const s = steering(w);
+    const theirs = (
+      await env.DB.prepare(
+        'SELECT "id" FROM "invite" WHERE "household_id" = ?1 AND "used_at" IS NULL AND "cancelled_at" IS NULL',
+      )
+        .bind(w.victim.householdId)
+        .first<{ id: string }>()
+    )?.id as string;
+    expect(theirs).toBeTruthy();
+    const res = await call(`/api/household/invite/cancel${s.query}`, {
+      cookie: w.actor.cookie,
+      env: w.env,
+      headers: s.headers,
+      body: {
+        id: theirs,
+        household: w.victim.householdId,
+        householdId: w.victim.householdId,
+        email: `pending-${w.victim.which}@example.com`,
+      },
+    });
+    const text = await bodyOf(res, 200);
+    const still = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM "invite" WHERE "id" = ?1 AND "cancelled_at" IS NULL',
+    )
+      .bind(theirs)
+      .first<{ n: number }>();
+    expect(still?.n, "the other household's invitation").toBe(1);
+    // Their own invitation is cancelled by the same route.
+    const ours = (
+      await env.DB.prepare(
+        'SELECT "id" FROM "invite" WHERE "household_id" = ?1 AND "used_at" IS NULL AND "cancelled_at" IS NULL',
+      )
+        .bind(w.actor.householdId)
+        .first<{ id: string }>()
+    )?.id as string;
+    expect(
+      await bodyOf(
+        await call("/api/household/invite/cancel", {
+          cookie: w.actor.cookie,
+          env: w.env,
+          body: { id: ours },
+        }),
+        200,
+      ),
+    ).toBe(text);
+    const mine = await env.DB.prepare(
+      'SELECT COUNT(*) AS n FROM "invite" WHERE "id" = ?1 AND "cancelled_at" IS NOT NULL',
+    )
+      .bind(ours)
+      .first<{ n: number }>();
+    expect(mine?.n).toBe(1);
+    return { text };
+  },
+  "POST /api/household/member/remove": async (w) => {
+    const s = steering(w);
+    let text = "";
+    // The other household's owner (and every spelling of the address) is not in this household.
+    for (const email of [w.victim.email, w.victim.email.toUpperCase(), ` ${w.victim.email} `]) {
+      const res = await call(`/api/household/member/remove${s.query}`, {
+        cookie: w.actor.cookie,
+        env: w.env,
+        headers: s.headers,
+        body: {
+          email,
+          household: w.victim.householdId,
+          householdId: w.victim.householdId,
+        },
+      });
+      text += await bodyOf(res, 404);
+    }
+    // And the route does work in the actor's own household: a second member goes.
+    const added = await inviteAsOperator(env.DB, w.actor.householdId, "leaver@example.com");
+    expect(added.outcome).toBe("invited");
+    await becomeMemberWith("leaver@example.com", NO_LIST);
+    const own = await call("/api/household/member/remove", {
+      cookie: w.actor.cookie,
+      env: w.env,
+      body: { email: "leaver@example.com" },
+    });
+    expect(JSON.parse(await bodyOf(own, 200))).toEqual({ ok: true });
+    return { text, echoed: [] };
+  },
+  "POST /api/household/rename": async (w) => {
+    const s = steering(w);
+    const res = await call(`/api/household/rename${s.query}`, {
+      cookie: w.actor.cookie,
+      env: w.env,
+      headers: s.headers,
+      body: {
+        name: "Renamed Actor",
+        household: w.victim.householdId,
+        householdId: w.victim.householdId,
+        id: w.victim.householdId,
+      },
+    });
+    const text = await bodyOf(res, 200);
+    const names = async (id: string) =>
+      (
+        await env.DB.prepare('SELECT "name" FROM "household" WHERE "id" = ?1')
+          .bind(id)
+          .first<{ name: string }>()
+      )?.name;
+    expect(await names(w.actor.householdId)).toBe("Renamed Actor");
+    expect(await names(w.victim.householdId)).toBe(w.victim.householdName);
+    return { text };
+  },
   // Every auth route is exercised in AUTH above (and enumerated from the Worker's AUTH_ROUTES).
   "ALL /api/auth/*": async (w) => {
     let text = "";
@@ -511,24 +673,45 @@ const ADMIN: Record<string, AdminCase> = {
     status: 200,
     mustContain: (w) => [w.actor.email],
   },
-  // The row lands in the ACTOR's household and nowhere else.
+  // The operator's invite works only for a household with NO members. Into the actor's (which has
+  // one) it is refused and writes nothing; into a household with no members the row lands in THAT
+  // household and nowhere else.
   "POST /api/admin/invite": {
     scope: "household",
     status: 200,
     body: () => ({ email: "newcomer@example.com" }),
     run: async (w) => {
-      const res = await admin(
+      const rowsOf = async (id: string) =>
+        (
+          await env.DB.prepare('SELECT * FROM "invite" WHERE "household_id" = ?1 ORDER BY "id"')
+            .bind(id)
+            .all()
+        ).results;
+      const before = [await rowsOf(w.actor.householdId), await rowsOf(w.victim.householdId)];
+      const refused = await admin(
         `/invite?household=${w.actor.householdId}`,
         { email: "newcomer@example.com" },
         { env: w.env },
       );
-      const text = await bodyOf(res, 200);
+      let text = await bodyOf(refused, 409);
+      expect([await rowsOf(w.actor.householdId), await rowsOf(w.victim.householdId)]).toEqual(
+        before,
+      );
+
+      const made = await createHousehold(env.DB, "Cedar Family", ["cedar-owner@example.com"], "");
+      if (made.outcome !== "created") throw new Error(made.outcome);
+      const res = await admin(
+        `/invite?household=${made.id}`,
+        { email: "newcomer@example.com" },
+        { env: w.env },
+      );
+      text += await bodyOf(res, 200);
       const rows = (
         await env.DB.prepare('SELECT "household_id" FROM "invite" WHERE "email" = ?1')
           .bind("newcomer@example.com")
           .all<{ household_id: string }>()
       ).results;
-      expect(rows.map((r) => r.household_id)).toEqual([w.actor.householdId]);
+      expect(rows.map((r) => r.household_id)).toEqual([made.id]);
       return { text };
     },
   },
@@ -768,6 +951,11 @@ const EXPECTED_HANDLERS = [
   "ALL /api/*", // the session and household check
   "GET /api/session",
   "POST /api/sync",
+  "GET /api/household",
+  "POST /api/household/invite",
+  "POST /api/household/invite/cancel",
+  "POST /api/household/member/remove",
+  "POST /api/household/rename",
   "ALL /api/*", // the unknown-path 404
 ];
 
@@ -914,8 +1102,11 @@ describe("the one intended cross-household effect", () => {
         .all()
     ).results;
 
+    // The operator's invite works only for a household with no members: here, a new one.
+    const empty = await createHousehold(env.DB, "Cedar Family", ["cedar-owner@example.com"], "");
+    if (empty.outcome !== "created") throw new Error(empty.outcome);
     const res = await admin(
-      `/invite?household=${w.actor.householdId}`,
+      `/invite?household=${empty.id}`,
       { email: "shared@example.com" },
       { env: NO_LIST },
     );
