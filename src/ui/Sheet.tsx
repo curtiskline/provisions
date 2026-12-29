@@ -4,9 +4,9 @@ import { CloseIcon } from "./icons.tsx";
 let entries = 0;
 
 /**
- * A bottom sheet on the native <dialog> element: modal, focus trapped, Escape closes it (handled on the keydown, so the browser never counts it as a prevented close request). The system
- * back gesture closes it too (it takes one history entry while open). Content mounts only while
- * open.
+ * A bottom sheet on the native <dialog> element: modal, focus trapped, Escape closes it (handled on
+ * the keydown, so the browser never counts it as a prevented close request). The system back
+ * gesture closes it too (it takes one history entry while open). Content mounts only while open.
  */
 export function Sheet({
   open,
