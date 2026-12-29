@@ -278,7 +278,9 @@ describe("hardening", () => {
     app.onError(onError);
     const res = await gated("/admin/boom", { app });
     expect(res.status).toBe(500);
-    expect(await res.text()).toBe("Something went wrong");
+    expect(await res.text()).toBe(
+      "Something went wrong. If you were making a change, look at the Households page before trying again: part of it may have been done.",
+    );
     for (const [name, value] of Object.entries(ADMIN_HEADERS)) {
       expect(res.headers.get(name), name).toBe(value);
     }

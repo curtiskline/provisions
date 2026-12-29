@@ -154,6 +154,7 @@ export const households: AdminHandler = async (ctx) => {
 
 /** The per-member buttons: each its own form with one hidden id, named for the person it acts on. */
 function memberActions(householdId: string, m: MemberDetail): Cell {
+  if (m.email === "") return "none";
   const base = `/admin/households/${householdId}`;
   const one = (path: string, label: string, danger = false) =>
     postForm(`${base}/${path}`, [["user", m.userId]], label, {
@@ -182,7 +183,7 @@ function membersTable(detail: HouseholdDetail): string {
       { label: "Actions", actions: true },
     ],
     detail.members.map((m) => [
-      m.email,
+      m.email === "" ? "no address" : m.email,
       m.role === "owner" ? "Owner" : "Member",
       dayOfMs(m.joinedAt),
       m.lastActiveDay ?? "no date",
@@ -199,6 +200,7 @@ function membersTable(detail: HouseholdDetail): string {
   );
 }
 
+const NO_ADDRESS_NOTE = "A member with no address can only be managed with the command-line tool.";
 const UNUSABLE_NOTE =
   "An invitation marked 'cannot be used' was made for an address that was already invited or already a member. It still counts as waiting until it is cancelled or ends.";
 
@@ -287,6 +289,9 @@ export const householdPage: AdminHandler = async (ctx) => {
     defs(countLines) +
     "<h2>Members</h2>" +
     membersTable(detail) +
+    (detail.members.some((m) => m.email === "")
+      ? `<p class="note">${esc(NO_ADDRESS_NOTE)}</p>`
+      : "") +
     `<p class="note">${esc(LAST_ACTIVE_NOTE_PEOPLE)}</p>` +
     "<h2>Invitations</h2>" +
     invitationsTable(detail) +

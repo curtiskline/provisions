@@ -148,8 +148,11 @@ function notFound(head = false): Response {
   return withHeaders(res, head);
 }
 
+const FAILED_TEXT =
+  "Something went wrong. If you were making a change, look at the Households page before trying again: part of it may have been done.";
+
 function failed(head: boolean): Response {
-  const res = new Response("Something went wrong", {
+  const res = new Response(FAILED_TEXT, {
     status: 500,
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });

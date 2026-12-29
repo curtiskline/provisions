@@ -4,9 +4,12 @@
 // sign a member out everywhere, revoke a member's Claude connector key. Nothing lower is touched.
 //
 // Every action is two POSTs to one path. The first (no `confirm=yes`) shows what will happen, to
-// whom, and does nothing and logs nothing. The second (`confirm=yes`) performs it and shows the
-// result in the same response. There are no redirects: a refreshed result re-sends the POST, and each
-// action is safe to repeat. A GET on an action path is not in the table, so it is a 404.
+// whom, and does nothing and logs nothing. The second (`confirm` exactly `yes`) performs it and shows
+// the result in the same response. There are no redirects: a refreshed result re-sends the POST.
+// Repeating is harmless for remove, cancel, sign out and revoke (the person or invitation is gone
+// from the page's own list, so the repeat is the admin 404, or a plain "nothing to do"); a repeated
+// create is refused (`owner_unusable`); a repeated invite adds a record that cannot be used, and it
+// counts toward the day's ceiling. A GET on an action path is not in the table, so it is a 404.
 //
 // People are named by internal id in the posted form (`user=<user id>`, `invite=<invitation id>`),
 // never by address, and the id is resolved ONLY against `householdDetail` of the household in the
@@ -14,7 +17,9 @@
 // nothing happens. The create form and the invite form carry addresses typed by the operator in the
 // POST body (never in a URL).
 //
-// Logging: one line per performed (second-POST) action, { event: "admin_page", action, ...counts,
+// Logging: one line per CONFIRMED request, done or refused (a no-op or a refusal carries counts only; a
+// refusal the action gives no log descriptor for, such as a bad request, writes none),
+// and never for a confirmation page. The line is { event: "admin_page", action, ...counts,
 // household }, from the action's own log descriptor. Never an address, a name or the operator.
 import { INVITE_TTL_MS, isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_PAGE_INVITES_PER_DAY } from "../shared/limits.ts";
@@ -150,7 +155,7 @@ type Result = {
 /** The result page every action uses. */
 function resultPage(ctx: AdminContext, r: Result): Response {
   const body =
-    `<h1>${esc(r.title)}</h1>${notice(r.kind, esc(r.message))}${r.extra ?? ""}` +
+    `<h1>${esc(r.title)}</h1>${notice(r.kind, r.message)}${r.extra ?? ""}` +
     back(r.backHref, r.backLabel);
   return respond(ctx, r.title, body, r.status);
 }
@@ -176,7 +181,12 @@ function ceilingPage(
   });
 }
 
-/** True (with the count) when `adding` more invitation requests would pass the ceiling. */
+/**
+ * True (with the count) when `adding` more invitation requests would pass the ceiling.
+ * The count is of operator invitations from ANY source, so heavy command-line use in the same day
+ * can stop the pages (the command-line tool itself is never limited), and a first-household step can
+ * exceed the ceiling once.
+ */
 async function overCeiling(ctx: AdminContext, adding: number): Promise<number | null> {
   const counted = await operatorInvitesSince(ctx.env.DB, Date.now() - DAY_MS);
   return counted + adding > MAX_PAGE_INVITES_PER_DAY ? counted : null;
@@ -204,7 +214,8 @@ function resolvePerson(
   if (id === null || !ID_PATTERN.test(id)) return null;
   if (kind === "user") {
     const member = detail.members.find((m) => m.userId === id);
-    return member === undefined ? null : { email: member.email, member };
+    // A member whose user row has no address cannot be named to an action: command-line tool only.
+    return member === undefined || member.email === "" ? null : { email: member.email, member };
   }
   const invitation = detail.invitations.find((i) => i.id === id);
   return invitation === undefined ? null : { email: invitation.email };
@@ -351,7 +362,7 @@ const removeMember = personHandler({
     lines: [
       `Remove ${who.email} from ${detail.household.name}?`,
       "They lose access to this household's list at once. Their account is deleted, so they are signed out on every device, their pending sign-in codes stop working, and their Claude connector key stops working.",
-      "Invitations they sent are cancelled, and any invitation sent to their address is cancelled.",
+      "Invitations they sent are cancelled. Waiting invitations for their address are cancelled too (invitations that could never be used are left as they are).",
       "The household's list is not changed.",
       who.member ? successionLine(who.member, detail) : "",
     ].filter((l) => l !== ""),
@@ -374,7 +385,7 @@ const signOut = personHandler({
     title: "Sign this person out everywhere?",
     lines: [
       `Sign ${who.email} out of every device they are signed in on. They are a member of ${detail.household.name}.`,
-      "They can sign in again with a new code sent to their address. Nothing is deleted.",
+      "They can sign in again with a new code sent to their address. Only their sign-ins end: their account, their household and its list stay as they are.",
     ],
   }),
   async run(deps, _household, email) {
@@ -456,7 +467,8 @@ const invite: AdminHandler = async (ctx) => {
       title: "Invite this person?",
       lines: [
         `Invite ${email} to join ${detail.household.name}.`,
-        mail ?? "An invitation email will be sent to that address.",
+        mail ??
+          "An invitation email will be sent to that address, unless the allow list or the address's daily limit on invitation emails stops it.",
         `The invitation ends ${days} days after it is made.`,
       ],
       action: `${base}/invite`,
@@ -527,7 +539,7 @@ export const CREATE_ERRORS: Record<CreateHouseholdError, { message: string; stat
   },
   owner_unusable: {
     message:
-      "The first address cannot own a new household: it is already a member of a household or already holds an operator invitation. Nothing was made. Put a different address first.",
+      "The first address cannot own a new household: it is already a member of a household or already holds an operator invitation. Nothing was made. Put a different address first. If you just tried to make this household, it may already exist: look at the Households page.",
     status: 409,
   },
   holds_earlier_list: {
@@ -550,7 +562,7 @@ export const CREATE_ERRORS: Record<CreateHouseholdError, { message: string; stat
 function createFormHtml(name: string, addresses: string, error?: string): string {
   return (
     "<h1>New household</h1>" +
-    (error ? notice("error", esc(error)) : "") +
+    (error ? notice("error", error) : "") +
     paragraphs([
       "The first address becomes the owner. Every address gets an invitation email (when email sending is on). Give one address per line, at most " +
         `${MAX_CREATE_ADDRESSES}.`,
@@ -636,7 +648,7 @@ export const createHousehold: AdminHandler = async (ctx) => {
   return respond(
     ctx,
     "Household made",
-    `<h1>Household made</h1>${notice("info", esc("The household was made and its list is ready."))}` +
+    `<h1>Household made</h1>${notice("info", "The household was made and its list is ready.")}` +
       (idOk
         ? `<p><a href="/admin/households/${r.id}">${esc(r.name)}</a></p>`
         : `<p>${esc(r.name)}</p>`) +

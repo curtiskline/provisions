@@ -416,7 +416,7 @@ describe("sign out everywhere", () => {
       "Sign second@example.com out of every device they are signed in on. They are a member of Alpha.",
     );
     expect(text).toContain(
-      "They can sign in again with a new code sent to their address. Nothing is deleted.",
+      "They can sign in again with a new code sent to their address. Only their sign-ins end: their account, their household and its list stay as they are.",
     );
     expect(await snapshot()).toBe(before);
     expect(pageLogs()).toEqual([]);
@@ -549,7 +549,9 @@ describe("invite to a household nobody has joined", () => {
     const { text, status } = await post(path, { email: " New.Person@Example.com " });
     expect(status).toBe(200);
     expect(text).toContain("Invite new.person@example.com to join Empty House.");
-    expect(text).toContain("An invitation email will be sent to that address.");
+    expect(text).toContain(
+      "An invitation email will be sent to that address, unless the allow list",
+    );
     expect(text).toContain("The invitation ends 7 days after it is made.");
     expect(hiddenFields(text)).toEqual({ email: "new.person@example.com", confirm: "yes" });
     expect(await snapshot()).toBe(before);
@@ -1072,6 +1074,9 @@ describe("every response in this file", () => {
       expect(text, path).not.toContain(' style="');
       expect(text, path).not.toMatch(/\son[a-z]+=/i);
       expect(text, path).not.toContain("javascript:");
+      expect(text, path).not.toContain("&amp;amp;");
+      expect(text, path).not.toContain("&amp;quot;");
+      expect(text, path).not.toContain("&amp;lt;");
       for (const [, tag] of text.matchAll(/<form\b([^>]*)>/g)) {
         expect(tag, path).toMatch(/^ method="post" action="\/admin\/[A-Za-z0-9_/-]+"$/);
       }
@@ -1131,5 +1136,166 @@ describe("every response in this file", () => {
         expect(line, secret).not.toContain(secret);
       }
     }
+  });
+});
+
+describe("text is escaped exactly once", () => {
+  const NAME = 'Fish & Chips "R" Us';
+  const ONCE = "Fish &amp; Chips &quot;R&quot; Us";
+  test("through the create confirmation and result, and the remove confirmation and result", async () => {
+    const shown = await post("/admin/households/new", {
+      name: NAME,
+      addresses: "fish+chips@example.com",
+    });
+    expect(shown.text).toContain(`A household called ${ONCE} will be made.`);
+    expect(shown.text).toContain("The owner will be fish+chips@example.com.");
+    // The action refuses quote marks in a name, so the result page is checked with an ampersand only.
+    const made = await post("/admin/households/new", {
+      name: "Fish & Chips Us",
+      addresses: "fish+chips@example.com",
+      confirm: "yes",
+    });
+    expect(made.status).toBe(200);
+    expect(made.text).toContain(">Fish &amp; Chips Us</a>");
+    expect(made.text).toContain("<td>emailed</td>");
+    // A household with the quoted name, made directly, for the remove pages.
+    await household("fc", NAME);
+    const hid = "fc";
+    await member("fc-user", "fish+chips2@example.com", hid, "member", "2026-12-05T00:00:00Z");
+    const path = `/admin/households/${hid}/remove-member`;
+    const ask = await post(path, { user: "fc-user" });
+    expect(ask.text).toContain(`Remove fish+chips2@example.com from ${ONCE}?`);
+    const done = await confirmPost(path, { user: "fc-user" });
+    expect(done.text).toContain(
+      "Removed. fish+chips2@example.com no longer belongs to this household.",
+    );
+    expect(done.text).toContain(`Back to ${ONCE}`);
+    for (const r of [shown, made, ask, done]) expect(r.text).not.toContain("&amp;amp;");
+    // The form pages echo it once-escaped too.
+    const again = await post("/admin/households/new", { name: NAME, addresses: "" });
+    expect(again.text).toContain(`value="${ONCE}"`);
+    expect(again.text).not.toContain("&amp;amp;");
+  });
+});
+
+describe("a member with no address", () => {
+  test("is shown as 'no address' with no buttons and a note, and no action can name them", async () => {
+    await household("noaddr", "No Address");
+    await member("na-1", "", "noaddr", "owner", "2026-12-01T00:00:00Z");
+    const html = (await get("/admin/households/noaddr")).text;
+    expect(html).toContain('<th scope="row">no address</th>');
+    expect(html).toContain(
+      "A member with no address can only be managed with the command-line tool.",
+    );
+    expect(html).not.toContain("na-1");
+    expect(html).not.toContain("/admin/households/noaddr/remove-member");
+    const before = await snapshot();
+    for (const action of ["remove-member", "sign-out", "revoke-key"]) {
+      for (const step of [post, confirmPost]) {
+        const r = await step(`/admin/households/noaddr/${action}`, { user: "na-1" });
+        expect(r.status, action).toBe(404);
+        expect(r.text).toContain(ADMIN_404);
+      }
+    }
+    expect(await snapshot()).toBe(before);
+    expect(pageLogs()).toEqual([]);
+  });
+});
+
+describe("when a confirmed create fails part-way", () => {
+  test("the gate answers the fixed 500, leaks nothing, and a repeat is refused without making more", async () => {
+    const real = env.DB;
+    // Fails the code-allowance reset, which runs after the household and its invitations exist.
+    const DB = {
+      prepare(sql: string) {
+        if (sql.includes('DELETE FROM "code_request" WHERE "email" = ?1')) {
+          throw new Error("boom private-owner@example.com Quiet Cottage");
+        }
+        return real.prepare(sql);
+      },
+      batch: (statements: D1PreparedStatement[]) => real.batch(statements),
+      exec: (query: string) => real.exec(query),
+      dump: () => real.dump(),
+    };
+    const form = { name: "Quiet Cottage", addresses: "private-owner@example.com" };
+    const first = await confirmPost("/admin/households/new", form, { settings: { DB } });
+    expect(first.status).toBe(500);
+    expect(first.text).toBe(
+      "Something went wrong. If you were making a change, look at the Households page before trying again: part of it may have been done.",
+    );
+    for (const [name, value] of Object.entries(ADMIN_HEADERS)) {
+      expect(first.res.headers.get(name), name).toBe(value);
+    }
+    for (const line of logs) {
+      expect(line).not.toContain("private-owner");
+      expect(line).not.toContain("Quiet Cottage");
+    }
+    expect(await count("household")).toBe(1);
+    const after = await snapshot();
+    const again = await confirmPost("/admin/households/new", form);
+    expect(again.status).toBe(409);
+    expect(again.text).toContain(esc(CREATE_ERRORS.owner_unusable.message));
+    expect(again.text).toContain("it may already exist: look at the Households page.");
+    expect(await snapshot()).toBe(after);
+  });
+});
+
+describe("what counts as confirming", () => {
+  const targets: [string, Record<string, string>][] = [
+    ["/admin/households/new", { name: "Fresh", addresses: "g@example.com" }],
+    ["/admin/households/empty/invite", { email: "g@example.com" }],
+    ["/admin/households/alpha/cancel-invitation", { invite: "inv-1" }],
+    ["/admin/households/alpha/remove-member", { user: "u-mem" }],
+    ["/admin/households/alpha/sign-out", { user: "u-mem" }],
+    ["/admin/households/alpha/revoke-key", { user: "u-mem" }],
+  ];
+
+  test("only exactly 'yes' performs: every other value shows the confirmation and changes nothing", async () => {
+    await seed();
+    await household("empty", "Empty House");
+    const before = await snapshot();
+    for (const [path, form] of targets) {
+      for (const value of ["YES", "true", "1", "", "yes ", "no", "Yes"]) {
+        const r = await post(path, { ...form, confirm: value });
+        expect(r.status, `${path} [${value}]`).toBe(200);
+        expect(r.text, `${path} [${value}]`).toContain(
+          '<input type="hidden" name="confirm" value="yes">',
+        );
+      }
+    }
+    expect(await snapshot()).toBe(before);
+    expect(pageLogs()).toEqual([]);
+    expect(plunk.calls.length).toBe(0);
+  });
+
+  test("more refused requests: same-site, Origin null, a sibling host, a repeated confirm key", async () => {
+    await seed();
+    await household("empty", "Empty House");
+    const before = await snapshot();
+    for (const [path, form] of targets) {
+      const base = new URLSearchParams({ ...form, confirm: "yes" }).toString();
+      const variants: Opts[] = [
+        { site: "same-site" },
+        { origin: "null" },
+        { origin: "https://app.example.com" },
+        { rawBody: `${base}&confirm=yes` },
+      ];
+      for (const v of variants) {
+        const r = await post(path, form, { rawBody: base, ...v });
+        expect(r.status, `${path} ${JSON.stringify(v)}`).toBe(404);
+        expect(r.text).toBe("Not found");
+      }
+    }
+    expect(await snapshot()).toBe(before);
+    expect(pageLogs()).toEqual([]);
+  });
+
+  test("a confirmed request that is refused logs counts only, once", async () => {
+    await seed();
+    await confirmPost("/admin/households/alpha/invite", { email: "late@example.com" });
+    expect(pageLogs()).toEqual([
+      { event: "admin_page", action: "invite", invited: 0, hasMembers: 1, household: "alpha" },
+    ]);
+    expect(logs.join("\n")).not.toContain("late@example.com");
   });
 });
