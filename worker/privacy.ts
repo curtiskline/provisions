@@ -9,8 +9,8 @@
 
 import { isContactAddress } from "../shared/contact.ts";
 import { INVITE_RETENTION_MS, INVITE_TTL_MS } from "../shared/household-rules.ts";
+import { escapeHtml } from "../shared/html.ts";
 import { CODE_SECONDS, SESSION_SECONDS } from "./auth.ts";
-import { escapeHtml } from "./email/send.ts";
 
 /** When the text last changed. Update it with any change to the words below. */
 export const PRIVACY_CHANGED = "28 December 2026";

@@ -62,11 +62,11 @@ const expectNotFound = async (res: Response) => {
 };
 
 describe("a good request", () => {
-  test("shows the placeholder with the strict headers", async () => {
+  test("shows the overview with the strict headers", async () => {
     const res = await gated("/admin/");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
-    expect(await res.text()).toContain("The admin pages are set up.");
+    expect(await res.text()).toContain("<h1>Overview</h1>");
     for (const [name, value] of Object.entries(ADMIN_HEADERS)) {
       expect(res.headers.get(name), name).toBe(value);
     }
@@ -406,10 +406,13 @@ describe("hosts", () => {
     }
   });
 
-  test("the real table has exactly the placeholder in this unit", () => {
+  test("the real table holds the read-only pages", () => {
     expect(ADMIN_PAGES.map((entry) => `${entry.method} ${entry.pattern}`).sort()).toEqual([
       "GET /admin",
       "GET /admin/",
+      "GET /admin/admin.css",
+      "GET /admin/households",
+      "GET /admin/households/:id",
     ]);
   });
 });
