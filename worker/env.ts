@@ -7,6 +7,12 @@ export type Env = {
   /** The household Durable Object namespace. Reach it only through `householdStub` (worker/household-ref.ts). */
   HOUSEHOLD: DurableObjectNamespace<Household>;
   APP_NAME: string;
+  /**
+   * Optional. The operator's contact address, shown on the privacy page. A plain variable (not a
+   * secret) from `contactEmail` in .provisions.local.json; unset or empty means the page tells
+   * people to ask whoever invited them.
+   */
+  CONTACT_EMAIL?: string;
   BETTER_AUTH_SECRET: string;
   /** Optional. Set and non-empty: an extra gate on top of membership. Unset or empty: membership and invitations decide alone. */
   ALLOWED_EMAILS?: string;

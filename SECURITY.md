@@ -32,6 +32,48 @@ real problem fixed as time allows.
   tool), or the content of a screenshot someone shared.
 - Findings from automated scanners with no demonstrated effect.
 
+## What keeps households apart
+
+A deployment can hold several unrelated households. This is how they are kept apart.
+
+- **One Durable Object per household.** A household's list and history live in its own Durable Object,
+  named by the household's id. Nothing else holds a list.
+- **The household always comes from the signed-in member's own row.** After a session is checked, the
+  member's row in the `member` table names their household, and that is the only household the
+  request can reach. The household id in a sync request body is only compared with it (a mismatch is
+  answered `wrong-household`); an `x-household` header or a `?household=` query on a member route is
+  ignored. The Claude connector reaches a household the same way, through the member row of the key's
+  address. The admin tool's `--household` is checked against the `household` table before any object
+  is reached.
+- **One way to reach an object.** `householdStub` in `worker/household-ref.ts` is the only place in
+  `worker/` that touches the Durable Object namespace, and it takes an id of a type that can be made
+  only from a member row or a checked admin parameter. A test searches for any other use.
+- **A test that every route is listed.** `test/worker/isolation.test.ts` builds two households, each
+  with a member who holds a real session, a connector key and different data. It lists every handler
+  Hono holds, every Better Auth route the Worker lets through, every admin route and every connector
+  tool, and fails if one has no entry saying how it is exercised, or an entry is stale, so a route
+  added later fails until someone covers it. Each is then exercised as one household's member, in
+  both directions, and the test checks that the answer holds nothing of the other household, that the
+  other household's object tables, export and D1 rows are unchanged, and that the Durable Object
+  namespace was asked for the acting household's object and no other. It tests this code, not
+  Cloudflare's own separation of objects.
+
+The operator is not kept apart from anyone, by design: see the next section.
+
+## What the admin token can do
+
+The admin token can do everything, across every household: read and export any list and every address,
+restore or delete any household, remove any person, end any session, and (if `ADMIN_SIGN_IN_CODES` is
+on) get a working sign-in code for any address, which is the same as signing in as that person. Treat
+it like a root password.
+
+- It is kept in a file on the operator's computer (`~/.config/provisions/admin-token`, mode 600), and
+  as the Worker secret `ADMIN_TOKEN`. It is never taken on a command line or printed.
+- To replace it, follow [If the admin token leaks](docs/self-hosting.md#if-the-admin-token-leaks):
+  make a new token, set it as the secret, sign everyone out, and compare exports.
+- If you host other people's households, see [Hosting for other households](docs/hosting-for-others.md)
+  for what you may and may not do with it.
+
 ## Looking after your own deployment
 
 Keep the five secrets and the admin token out of the repository, shell history and screenshots.

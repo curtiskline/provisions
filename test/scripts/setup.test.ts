@@ -625,6 +625,28 @@ describe("setup: which database it uses", () => {
     expect(JSON.parse(w.files.get(LOCAL_FILE) as string).d1DatabaseId).toBe(OLD_ID);
   });
 
+  test("a re-run keeps contactEmail and keepWorkersDev (dropping the second would switch workers.dev off)", async () => {
+    const w = world({ workerExists: true, databases: [{ name: "my-list", uuid: OLD_ID }] });
+    w.files.set(
+      LOCAL_FILE,
+      JSON.stringify({
+        workerName: "my-list",
+        appName: "Our List",
+        customDomain: "list.example.com",
+        contactEmail: "help@example.com",
+        keepWorkersDev: true,
+        d1DatabaseId: OLD_ID,
+      }),
+    );
+    const code = await runSetup(w, ["--non-interactive"]);
+    expect(w.err).toBe("");
+    expect(code).toBe(0);
+    expect(JSON.parse(w.files.get(LOCAL_FILE) as string)).toMatchObject({
+      contactEmail: "help@example.com",
+      keepWorkersDev: true,
+    });
+  });
+
   test("a saved ID that is not in the account stops the run before anything changes", async () => {
     const w = world({ workerExists: true, databases: [{ name: "my-list-db", uuid: DB_ID }] });
     w.files.set(LOCAL_FILE, saved(OLD_ID));

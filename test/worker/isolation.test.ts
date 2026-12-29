@@ -333,6 +333,14 @@ const AUTH: Record<string, Exercise> = {
 };
 
 const ROUTES: Record<string, Exercise> = {
+  // The privacy page is the same words for everyone and reads no household: it must hold nothing of
+  // either household, and it must not reach an object.
+  "GET /privacy": async (w) => ({
+    text: await bodyOf(await call("/privacy", { env: w.env, cookie: w.actor.cookie }), 200),
+  }),
+  "GET /privacy/": async (w) => ({
+    text: await bodyOf(await call("/privacy/", { env: w.env, cookie: w.actor.cookie }), 200),
+  }),
   "GET /api/health": async (w) => ({
     text: await bodyOf(await call("/api/health", { env: w.env }), 200),
   }),
@@ -1063,6 +1071,8 @@ const TOOLS: Record<string, Exercise> = {
 
 /** Every handler Hono holds, in order: a new middleware or handler on an existing pattern changes this. */
 const EXPECTED_HANDLERS = [
+  "GET /privacy", // the privacy page: public, the same for everyone, reads no household
+  "GET /privacy/",
   "ALL /api/*", // the https guard
   "ALL /api/*", // nosniff and no-store
   "ALL /api/*", // the CSRF guard

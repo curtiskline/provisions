@@ -225,6 +225,10 @@ export function SignInScreen({
           </>
         )}
       </form>
+      {/* A real link to a page the Worker writes: it opens with no session, and the service worker leaves it alone. */}
+      <a href="/privacy" className="mt-4 inline-flex min-h-12 items-center text-accent underline">
+        How your information is handled
+      </a>
     </Screen>
   );
 }

@@ -6,6 +6,7 @@ import { defineConfig, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 import { BRAND } from "./scripts/brand.ts";
 import { buildConfig, parseJsonc, validateLocal } from "./scripts/config-to-wrangler.ts";
+import { WORKER_PAGE_PATTERNS } from "./shared/worker-pages.ts";
 
 /**
  * The app name, from the same configuration the Worker uses: wrangler.base.jsonc plus the optional
@@ -76,8 +77,9 @@ export default defineConfig({
         // The app shell and every hashed asset, from the build's own list.
         globPatterns: ["**/*.{js,css,html,png,webmanifest}"],
         navigateFallback: "index.html",
-        // The service worker never handles the API: no fallback page, no runtime route.
-        navigateFallbackDenylist: [/^\/api\//],
+        // The service worker never handles the API, and never answers a page the Worker writes
+        // itself (the privacy page) with the app shell: no fallback page, no runtime route.
+        navigateFallbackDenylist: [/^\/api\//, ...WORKER_PAGE_PATTERNS],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
       },
