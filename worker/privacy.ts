@@ -13,7 +13,7 @@ import { escapeHtml } from "../shared/html.ts";
 import { CODE_SECONDS, SESSION_SECONDS } from "./auth.ts";
 
 /** When the text last changed. Update it with any change to the words below. */
-export const PRIVACY_CHANGED = "28 December 2026";
+export const PRIVACY_CHANGED = "29 December 2026";
 
 /** The 24 hours code_request rows count for (worker/code-limit.ts). */
 const CODE_NOTE_HOURS = 24;
@@ -104,6 +104,7 @@ export function renderPrivacyPage(env: PrivacySettings): string {
 <li>People in your household see the list, each other's email addresses, and the invitations that are waiting.</li>
 <li>Other households see nothing of yours.</li>
 <li>The person who runs this service can read any household's list and everyone's email address. They are meant to look only when someone has asked for help, or when it is needed to keep the service running. They can also switch on a setting, meant for helping someone who cannot get their sign-in email, that would let them sign in as you.</li>
+<li>If the person who runs this service has switched on its admin web pages, those pages show them, for each member, the email address, the role, the day the member was last active, how many phones or browsers the member is signed in on, and whether the member has a Claude connector key, with the days it was made and last used. For each household they show counts about the list: how many items were ever added, how many items and stores it knows, and how big it is. The admin pages never show what is on a list (no item names, notes or store names), and they do not show network addresses or browser details. This describes what those pages display. It does not limit what the person who runs the service can reach, as the line above says.</li>
 </ul>
 
 <h2>What is not done</h2>

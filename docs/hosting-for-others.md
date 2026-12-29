@@ -132,6 +132,147 @@ running. In particular:
 - Treat the admin token like a root password. See [SECURITY.md](../SECURITY.md) for what it can do and
   how to replace it.
 
+## Admin pages (optional)
+
+Besides the command-line tool, you can switch on a few web pages for yourself: an overview of the
+deployment, a list of households, and a page for each household. They are optional and off until you
+set them up. A single-household deployment does not need them.
+
+**What they are.** Pages at `/admin/` on a host name of their own, for you only. They show you how
+much the deployment is used and who is in it, and they offer six everyday actions.
+
+**What they are not.** They are not a second way into anyone's list, and not a replacement for the
+admin tool. None of their actions reads or changes what is on a list.
+
+### What the pages show
+
+- For the deployment: totals (households, people, people active in the last 7 and 30 days,
+  invitations waiting, and sign-in codes sent in the last 24 hours) and the service settings
+  (the version, the app's address, whether email sending is on, whether the allow list is set, and
+  whether the helper setting `ADMIN_SIGN_IN_CODES` is on).
+- For each household: counts (items added ever, known items, stores, imported purchases, changes,
+  and size on disk) and dates.
+- For each member: their email address, role, the day they joined, the day they were last active,
+  how many devices they are signed in on, and whether they have a Claude connector key, with the day
+  it was made and the day it was last used.
+
+The pages never show item names, notes or store names. They never show IP addresses or browser
+descriptions. "Last active" is taken from the sign-in record, so it can trail the truth by up to a
+day. The privacy page tells people what the pages show, in the same terms.
+
+### What you can do from them
+
+Each action asks you to confirm first:
+
+- make a household, and invite its first people;
+- invite someone to a household that nobody has joined yet;
+- cancel a waiting invitation;
+- remove a member;
+- sign a member out everywhere;
+- revoke a member's Claude connector key.
+
+The pages limit how many invitations you can ask for from them in a day (`MAX_PAGE_INVITES_PER_DAY`
+in `shared/limits.ts`). Everything else stays with the command-line tool, on purpose: deleting a
+household, export, import, restore, starting a new epoch, and the helper that hands you a sign-in
+code.
+
+### How they are kept shut
+
+- They are off unless an admin host name and all three Access settings below are set and valid. With
+  any one missing, every `/admin` path answers 404.
+- They live on their own host name, under `/admin/`. On that host the Worker answers nothing but
+  `/admin`. On every other host, including your app's, `/admin` is a 404.
+- Cloudflare Access sits in front of the admin host and does the sign-in. The Worker does not trust
+  that alone. On every request it checks the Access token itself (its signature against your team's
+  keys, its issuer, its audience and its expiry), and then checks the signed-in address against its
+  own short list, `ADMIN_EMAILS`. A mistake in the Access policy alone does not open the pages.
+- Every refusal is the same plain 404 that says nothing.
+- The pages carry no script, a strict content policy, and are never cached. A form is accepted only
+  from the admin host itself.
+
+### Setting them up
+
+1. **Pick an admin host name.** It must be in the same Cloudflare zone as your custom domain, and
+   different from it, for example `admin.example.com` next to `app.example.com`. The pages need
+   `customDomain` to be set already.
+2. **Create the Access application.** In Cloudflare Zero Trust, create an Access application of the
+   self-hosted kind for the whole admin host name, with no path. It must cover the whole host, not
+   just `/admin`: the app's own files are answered by Cloudflare before the Worker sees the request,
+   on every host name, so only an application on the whole host keeps them from a stranger.
+   - Choose how you sign in (the sign-in methods, or "identity providers", you already have).
+   - Add an Allow policy that includes only your own address (or addresses). Nobody else.
+   - Choose a short session length. A day is a good default.
+   - Copy the application's audience tag (the "AUD" tag). Note your team domain too, which has the
+     form `https://<team>.cloudflareaccess.com`.
+3. **Set the three secrets.** Each is asked for on a prompt, so it does not land in your shell
+   history:
+
+   ```sh
+   npx wrangler secret put ACCESS_TEAM_DOMAIN --name <worker-name>
+   npx wrangler secret put ACCESS_AUD --name <worker-name>
+   npx wrangler secret put ADMIN_EMAILS --name <worker-name>
+   ```
+
+   `ACCESS_TEAM_DOMAIN` is `https://<team>.cloudflareaccess.com` and nothing more: no path, no port.
+   `ACCESS_AUD` is the audience tag. `ADMIN_EMAILS` is a comma-separated list, for example
+   `you@example.com`. Each address must be the one Access reports for your sign-in. For a GitHub
+   sign-in that is the GitHub account's primary address, which may not be the one you expect. Case
+   does not matter.
+4. **Add `adminDomain` and deploy.** In `.provisions.local.json`:
+
+   ```json
+   {
+     "customDomain": "app.example.com",
+     "adminDomain": "admin.example.com"
+   }
+   ```
+
+   Then run `npm run deploy` (see [Upgrading](upgrading.md#3-deploy)). It sets the plain variable
+   `ADMIN_HOST` and lists the admin host name as a custom domain of the Worker. The file is refused
+   if `adminDomain` is not a bare host name (no `https://`, no path), has no `customDomain` beside it,
+   or is the same as `customDomain`.
+5. **Check it.** Wait a minute for the deploy to reach every location, then:
+   - [ ] In a browser where you are signed out, the admin host shows Cloudflare's sign-in at any
+         path, including `/`.
+   - [ ] `https://<your-address>/admin/` on the app's own host name is a 404.
+   - [ ] After you sign in, `https://<admin-host>/admin/` shows the overview.
+   - [ ] The member app and the command-line tool work as before.
+
+A visit to the bare admin host name (no path) shows the member app's shell, which cannot work there,
+because the app's files are answered before the Worker. If that bothers you, add a redirect from the
+host's `/` to `/admin/` in Cloudflare. It is a nicety and nothing needs it.
+
+### If the pages show 404 after sign-in
+
+Every refusal looks the same to the browser, but the Worker's log says why. Each refusal on the admin
+host writes one line, `{ "event": "admin_page_refused", "reason": "..." }`, to the Worker's log
+(`npx wrangler tail`, or the Logs view in the Cloudflare dashboard). The reason is a short word or
+code. It never holds an address, the token or a claim. Common causes:
+
+- **`not_listed`**: the token is good, but the address in it is not in `ADMIN_EMAILS`. Compare it
+  with the address your sign-in method gives Access (for GitHub, the primary address).
+- **`ERR_JWT_CLAIM_VALIDATION_FAILED`**: the token's audience or issuer is not what the Worker
+  expects. Check that `ACCESS_AUD` is the tag of THIS Access application, and that
+  `ACCESS_TEAM_DOMAIN` is your team's own domain.
+- **`no_token`**: the request reached the Worker without an Access token. The Access application
+  does not cover this host name (or covers only a path), or the request did not come through Access.
+- **`ERR_JWT_EXPIRED`** and other codes beginning `ERR_`: the token is out of date or could not be
+  checked. Sign in again; if it stays, check `ACCESS_TEAM_DOMAIN` (a team that does not exist has no
+  keys to check against).
+- **No log line at all**: the Worker is not treating the request as an admin page request. Either
+  one of the four settings is missing or invalid (a `ACCESS_TEAM_DOMAIN` with a path or a typo in its
+  `cloudflareaccess.com` part, an `ACCESS_AUD` that is empty, an `ADMIN_EMAILS` with no valid
+  address, an `ADMIN_HOST` that was not deployed), or the host name in the address bar is not the
+  `adminDomain` you deployed. Probes of `/admin` on other hosts are not logged.
+
+### Turning them off again
+
+Remove `adminDomain` from `.provisions.local.json` and run `npm run deploy`. `ADMIN_HOST` is no longer set, so every `/admin` path answers 404, and the
+host name is no longer listed as a route of the Worker (check in the Cloudflare dashboard that the
+custom domain is gone if you want the name back for something else). Then delete the Access
+application in Zero Trust, and, if you like, the three secrets (`npx wrangler secret delete
+<SECRET-NAME>`). You can also leave the secrets in place: without `ADMIN_HOST` they do nothing.
+
 ## When a limit is reached
 
 | Limit | What people see | What you do |

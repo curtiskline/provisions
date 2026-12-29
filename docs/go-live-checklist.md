@@ -69,3 +69,7 @@ your own family, check that you have done its list:
 - [ ] `ADMIN_SIGN_IN_CODES` is not set.
 - [ ] You made a test household with `household create`, and its owner got the email and signed in.
 - [ ] You have exports of each household, and you know how to delete one.
+- [ ] If you use the [admin pages](hosting-for-others.md#admin-pages-optional): the admin host name
+      shows Cloudflare's sign-in to a signed-out browser at any path (including `/`), `/admin/` on
+      the app's own address is a 404, `/admin/` shows the overview after you sign in, and the Access
+      policy lists only your own address.

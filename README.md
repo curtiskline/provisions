@@ -39,6 +39,8 @@ invited them. You can also invite other households to use your deployment (see
   for themselves in Settings and can revoke. See [Connecting Claude](docs/claude-connector.md).
   Claude can see which store each item is under and file a new item under one; managing stores stays
   in the app. The connector uses a key, not an OAuth sign-in.
+- Optional admin web pages for the operator, behind Cloudflare Access: counts and dates only, never
+  what is on a list. See [Admin pages](docs/hosting-for-others.md#admin-pages-optional).
 - A privacy page at `/privacy` that says what is kept about people and who handles it. You can set
   a contact address on it. See [Hosting for other households](docs/hosting-for-others.md).
 

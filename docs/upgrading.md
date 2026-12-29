@@ -250,6 +250,15 @@ no account yet) is not carried over, and that person makes a new key in Settings
 signed in. A deployment with an empty `ALLOWED_EMAILS` gets no first household, so its old keys
 stop working until one exists (see point 2 of "Before you deploy").
 
+## Upgrading to 0.10.0 (admin pages)
+
+Version 0.10.0 adds optional admin web pages for the operator (see
+[Admin pages](hosting-for-others.md#admin-pages-optional)). There is no migration and nothing to do:
+the pages are off unless you set `adminDomain` and the three Access secrets, and with them off every
+`/admin` path answers 404 as before. The text of the privacy page changed (it now says what the
+admin pages show), and its "Last changed" date is 29 December 2026. If you host other people, read
+it again as they will.
+
 ## Rolling back
 
 After the stores release has run, do not go back to a version from before it. That old version
