@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { CODE_LENGTH, createAuth, issueSignInCode } from "../../worker/auth.ts";
 import { claimCodeSlot, MAX_CODES_PER_DAY, MAX_CODES_PER_HOUR } from "../../worker/code-limit.ts";
 import { sendSignInCode } from "../../worker/email/send.ts";
+import { inviteAsOperator } from "../../worker/households.ts";
 import {
   CODE_PATTERN,
   call,
@@ -10,6 +11,7 @@ import {
   installFakePlunk,
   LISTED,
   ORIGIN,
+  realMembership,
   requestCode,
   resetDatabase,
   signIn,
@@ -201,6 +203,8 @@ describe("fix 3: delisting", () => {
   test("another user's sessions are not touched", async () => {
     const both = { ALLOWED_EMAILS: `${LISTED},second@example.com` };
     const mine = await signIn(plunk);
+    // The second person joins by invitation, as every new member does.
+    await inviteAsOperator(env.DB, "household", "second@example.com");
     await requestCode("second@example.com", { env: both });
     const other = cookieHeader(
       await submitCode("second@example.com", plunk.lastCode(), { env: both }),
@@ -226,6 +230,7 @@ describe("fix 3: delisting", () => {
       secret: env.BETTER_AUTH_SECRET,
       origin: ORIGIN,
       allowedEmails: env.ALLOWED_EMAILS,
+      membership: realMembership(),
       claimCodeSlot: async () => false,
       deliverCode: async () => {},
       waitUntil: () => {},
@@ -437,11 +442,12 @@ describe("fix 8: more behaviour", () => {
       secret: env.BETTER_AUTH_SECRET,
       origin: ORIGIN,
       allowedEmails: env.ALLOWED_EMAILS,
+      membership: realMembership(),
       claimCodeSlot: (email) => claimCodeSlot(env.DB, email),
       deliverCode: async (email, code) => void (await sendSignInCode(env, email, code)),
       waitUntil: () => {},
     });
-    expect(await issueSignInCode(auth, env.ALLOWED_EMAILS, STRANGER)).toBeNull();
+    expect(await issueSignInCode(auth, env.ALLOWED_EMAILS, STRANGER, realMembership())).toBeNull();
     expect(await count("code_request")).toBe(0);
     expect(plunk.calls).toEqual([]);
   });
@@ -483,6 +489,7 @@ describe("a failed sign-in email is logged without anything private", () => {
       secret: env.BETTER_AUTH_SECRET,
       origin: ORIGIN,
       allowedEmails: env.ALLOWED_EMAILS,
+      membership: realMembership(),
       ...deps,
       waitUntil: (p) => void pending.push(p),
     });

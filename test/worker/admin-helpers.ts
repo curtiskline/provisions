@@ -6,7 +6,14 @@ import { planImport } from "../../scripts/import/tasks-csv.ts";
 import { type ImportBatch, type ImportRows, splitIntoBatches } from "../../shared/export-format.ts";
 import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../shared/model.ts";
 import type { SyncOk, SyncResponse, WireRow } from "../../shared/protocol.ts";
-import { type CallOptions, call, syncRequest } from "./helpers.ts";
+import {
+  type CallOptions,
+  call,
+  cookieHeader,
+  LISTED,
+  submitCode,
+  syncRequest,
+} from "./helpers.ts";
 
 /** A fresh random admin token for this run: 48 hex characters (at least 32). */
 export function randomAdminToken(): string {
@@ -42,6 +49,31 @@ export async function adminJson<T = Record<string, unknown>>(
   const res = await admin(path, body);
   expect(res.status, `${path}: ${res.status}`).toBe(expectedStatus);
   return (await res.json()) as T;
+}
+
+/**
+ * Makes the address a member of a household the way a person does: the real sign-in, with a code from
+ * the admin route (no email). The first-household step runs on the way, so on a fresh deployment the
+ * listed address joins the first household. Returns the session cookie.
+ */
+export async function becomeMember(email = LISTED): Promise<string> {
+  const { code } = await adminJson<{ code: string }>("/sign-in-code", { email });
+  const res = await submitCode(email, code);
+  expect(res.status, `sign-in of a new member: ${res.status}`).toBe(200);
+  return cookieHeader(res);
+}
+
+/** `becomeMember` for any address, under the given Worker settings (for example an empty allow-list). */
+export async function becomeMemberWith(
+  email: string,
+  settings: Record<string, string> = {},
+): Promise<string> {
+  const reply = await admin("/sign-in-code", { email }, { env: settings });
+  expect(reply.status, `a sign-in code for a new member: ${reply.status}`).toBe(200);
+  const { code } = (await reply.json()) as { code: string };
+  const res = await submitCode(email, code, { env: settings });
+  expect(res.status, `sign-in of a new member: ${res.status}`).toBe(200);
+  return cookieHeader(res);
 }
 
 /** Plans the sample CSV text. */

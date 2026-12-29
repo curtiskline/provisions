@@ -229,8 +229,8 @@ describe("logging", () => {
     await adminJson("/init");
     const entries = lines.map((l) => JSON.parse(l));
     expect(entries).toEqual([
-      { event: "admin", action: "init", created: 1 },
-      { event: "admin", action: "init", created: 0 },
+      { event: "admin", action: "init", household: "household", created: 1 },
+      { event: "admin", action: "init", household: "household", created: 0 },
     ]);
     expect(lines.join("\n")).not.toContain(epoch);
   });

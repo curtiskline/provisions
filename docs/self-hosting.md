@@ -42,8 +42,9 @@ Nothing else runs. The Worker's only request to anywhere else is to Plunk, to se
 2. A Plunk account and a sending domain that Plunk shows as verified. See
    [the email domain](#the-email-domain).
 3. git, Node 24 or newer and npm. `openssl` is needed only for [setup by hand](#setup-by-hand).
-4. The addresses of the people who may sign in (the allow-list: the only addresses that can ask for
-   a sign-in code).
+4. The addresses of the people who may sign in. The first time the app runs, this list becomes the
+   first household's members; after that, a person gets in by being a member or holding an
+   invitation (see [people](#people)).
 
 ## Setup with the script
 
@@ -208,9 +209,11 @@ For Plunk's limits and cost, see its pricing page (useplunk.com).
 
 Work down this list.
 
-1. **The address is not on the list.** An address that is not on the allow-list gets nothing, by
-   design, and the app behaves the same as for a listed one, so nobody can learn who is listed.
-   Check the spelling against the list you set (see [people](#people)).
+1. **The address is not allowed in.** An address that is not a member of a household and holds no
+   invitation, or that is not on `ALLOWED_EMAILS` while that list is set, gets nothing, by design,
+   and the app behaves the same as for anyone else, so nobody can learn who is a member. Check the
+   spelling against the list you set and run `node scripts/admin.ts members` (see
+   [people](#people)).
 2. **The limits.** Each address can be sent at most 5 codes in an hour and 10 in 24 hours. Past
    that, nothing is sent, and nothing is logged. See
    [sign-in codes and the daily limit](#sign-in-codes-and-the-daily-limit). Look in the spam folder.
@@ -240,28 +243,45 @@ Decide before the first deploy:
 
 ## People
 
-Who can sign in is the secret `ALLOWED_EMAILS`: addresses separated by commas. Addresses match after
-trimming and lowercasing, nothing more. `a+b@example.com` is a different address from
-`a@example.com`.
+A person gets in by being a **member** of a household or by holding an **invitation** to one, and
+signing in with an emailed code. The secret `ALLOWED_EMAILS` (addresses separated by commas) is an
+additional gate while it is set: an address that is not on it is refused, and nothing is deleted.
+Addresses match after trimming and lowercasing, nothing more. `a+b@example.com` is a different
+address from `a@example.com`. A list that is empty or missing gates nobody.
 
-To add or remove a person, set the secret again with the full new list:
+When the app first runs after an upgrade from a version without households, the current list is
+turned into the first household: the people on it who already have accounts become its members (the
+first one that has an account is the owner) and the others get invitations that do not expire.
+
+At that one moment (the first request after upgrading, and never again) everything that belongs to an
+address that is NOT on the list is deleted: its account, its sessions, its Claude connector key and
+any sign-in codes waiting for it. The list's data (the items, the history) is not touched. So make
+sure `ALLOWED_EMAILS` is right before you upgrade, and do not edit it in the same step. After that
+moment, taking an address off the list only refuses that person; nothing is deleted.
+
+To add a person, invite them, and while `ALLOWED_EMAILS` is set also add their address to it
+(`npx wrangler secret put ALLOWED_EMAILS` asks for the full new list and takes effect at once):
 
 ```sh
-npx wrangler secret put ALLOWED_EMAILS
+node scripts/admin.ts invite <address>
 ```
 
-It asks for the value and takes effect at once.
+This records the invitation only: no email is sent yet. Tell the person yourself; they ask for a
+code on the sign-in screen as usual and join on their first sign-in. `node scripts/admin.ts members`
+lists the members and pending invitations and marks anyone the list is blocking, and
+`invite cancel <address> --yes` withdraws an invitation.
 
-Adding an address lets that person ask for a code. Everyone on the list shares the one list.
+To remove a person, run `node scripts/admin.ts member remove <address> --yes`. That deletes their
+account, sessions and Claude connector key. Taking an address off `ALLOWED_EMAILS` does NOT remove
+anyone: while the list is set, a person who is not on it is refused (their sessions end as soon as
+any of their phones next makes a request, and each phone shows "Sign in to sync"), and putting the
+address back lets them sign in again. Before you delete the list, remove or cancel whoever it was
+blocking.
 
-Removing an address:
+Removing a member:
 
-- stops codes being sent to it;
-- ends all of that person's sessions at once on the server, as soon as any of their phones next
-  makes a request (not when the session would have expired). Each of their phones then shows "Sign
-  in to sync", and signing in is refused;
-- stops that person's Claude connector key working, but does not delete it: it works again if the
-  address is put back. Run `node scripts/admin.ts connector-key revoke <address>` as well;
+- ends all of that person's sessions on the server at once;
+- deletes that person's Claude connector key;
 - does not delete anything that person added to the list, which belongs to the household;
 - does not clear the phone's copy. The app keeps the list and any waiting changes on that phone
   until someone signs out in the app or removes it. Only signing out deletes the local copy. If that
@@ -283,7 +303,7 @@ There are five. They are Worker secrets, set through Wrangler, never in the repo
 |---|---|---|
 | `BETTER_AUTH_SECRET` | Signs the session cookies. At least 32 characters. | Everyone is signed out and signs in again. |
 | `ADMIN_TOKEN` | Lets the admin tool in. At least 32 characters. Shorter or missing: the admin routes answer 404. | The admin tool stops working until the token file holds the same value. |
-| `ALLOWED_EMAILS` | Who may sign in. | Takes effect at once. See [people](#people). |
+| `ALLOWED_EMAILS` | An additional gate on who may sign in, while it is set. | Takes effect at once. See [people](#people). |
 | `PLUNK_API_KEY` | Sends the codes. | A wrong key stops codes being sent. People already signed in stay signed in. |
 | `EMAIL_FROM` | The sender of the codes. | A sender Plunk does not accept stops codes being sent. |
 
@@ -306,7 +326,7 @@ leaves the sign-in secret alone, because changing it signs everyone out.
 
 Besides the five secrets, a deployment can hold API keys for the Claude connector. They are not
 Worker secrets: each is made with the admin tool and kept in the D1 database as a scrambled copy
-(a SHA-256 hash), one per allow-listed address.
+(a SHA-256 hash), one per member address.
 
 ```sh
 node scripts/admin.ts connector-key create <address>
@@ -328,7 +348,7 @@ never accepted on a command line and is never printed.
 
 The tool needs to know the address: `--url https://<your-address>` or `PROVISIONS_URL`.
 
-Anyone who has the token can read the whole list, replace it and sign in as anyone on the allow-list.
+Anyone who has the token can read the whole list, replace it and sign in as any member or invited person.
 Keep it as private as a password.
 
 ### If the admin token leaks

@@ -1,10 +1,12 @@
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { emailOTP } from "better-auth/plugins";
-import { isAllowed, normalizeEmail } from "./allowlist.ts";
+import type { HouseholdRole } from "../shared/household-rules.ts";
+import { listPermits, normalizeEmail } from "./allowlist.ts";
 
 /**
- * Better Auth, configured for one job: emailed numeric codes (CODE_LENGTH digits) for a short allow-list.
+ * Better Auth, configured for one job: emailed numeric codes (CODE_LENGTH digits) for the members of
+ * households and the people invited to one. The allow-list is a secondary gate on top of that.
  *
  * This file uses no Cloudflare globals, so the schema test can import it under Node.
  * Everything environment-specific arrives through AuthDeps.
@@ -20,14 +22,31 @@ export const MIN_SECRET_LENGTH = 32;
 
 export const SEND_CODE_PATH = "/email-otp/send-verification-otp";
 
+/**
+ * What sign-in needs from the households (the real one is `authMembership` in worker/membership.ts).
+ * Injected, so this file touches no database. Each method reads D1 afresh: nothing is cached.
+ */
+export interface AuthMembership {
+  /** The address belongs to a member or has a usable invitation (after the first-household step). */
+  mayStartSignIn(email: string): Promise<boolean>;
+  /** The household a user belongs to (after the first-household step), or null. */
+  membershipOf(userId: string): Promise<{ householdId: string; role: HouseholdRole } | null>;
+  /** Uses the address's invitation to make the user a member: the membership, or null when there was none. May throw. */
+  join(userId: string, email: string): Promise<{ householdId: string; role: HouseholdRole } | null>;
+  /** Deletes an account that has no member row (never one that has). */
+  deleteOrphan(userId: string): Promise<boolean>;
+}
+
 export type AuthDeps = {
   /** The D1 binding (or any database Better Auth accepts). */
   database: NonNullable<Parameters<typeof betterAuth>[0]>["database"];
   secret: string;
   /** The origin this request arrived on, e.g. "https://example.com". Not configured anywhere. */
   origin: string;
-  /** Raw ALLOWED_EMAILS secret. */
+  /** Raw ALLOWED_EMAILS secret. A non-empty list restricts who may sign in; an empty one restricts nobody. */
   allowedEmails: string | undefined;
+  /** The household rules sign-in needs (worker/membership.ts); injected so this file touches no database. */
+  membership: AuthMembership;
   /** Takes one slot of the per-address hourly and daily limits; rejects when it cannot be read or written. */
   claimCodeSlot: (email: string) => Promise<boolean>;
   /** Emails the code. Must not throw. */
@@ -90,11 +109,19 @@ export function buildAuthOptions(deps: AuthDeps) {
     // Which step was running, so a failure can say where without saying anything else.
     let stage: "claim" | "issue" | "deliver" = "claim";
     try {
-      if (!isAllowed(deps.allowedEmails, email)) return;
+      // Nothing is stored or sent unless the list permits the address AND it belongs to a household
+      // or has a usable invitation. (The membership test runs the first-household step.)
+      if (!listPermits(deps.allowedEmails, email)) return;
+      if (!(await deps.membership.mayStartSignIn(email))) return;
       // Fail closed: if the counter cannot be read or written, nothing is sent.
       if (!(await deps.claimCodeSlot(email))) return;
       stage = "issue";
-      const code = await issueSignInCode(auth as AuthHandle, deps.allowedEmails, email);
+      const code = await issueSignInCode(
+        auth as AuthHandle,
+        deps.allowedEmails,
+        email,
+        deps.membership,
+      );
       stage = "deliver";
       if (code) await deps.deliverCode(email, code);
     } catch (error) {
@@ -142,8 +169,8 @@ export function buildAuthOptions(deps: AuthDeps) {
     },
     hooks: {
       // The send-code route answers every address with the same response at the same speed and
-      // does the real work (allow-list, counter, code, email) in the background. Nothing is
-      // stored and nothing is sent for an unlisted address.
+      // does the real work (allow-list, membership, counter, code, email) in the background. Nothing
+      // is stored and nothing is sent for an address that may not sign in.
       before: createAuthMiddleware(async (ctx) => {
         if (ctx.path !== SEND_CODE_PATH) return;
         const body = ctx.body as { email?: unknown; type?: unknown } | undefined;
@@ -158,11 +185,16 @@ export function buildAuthOptions(deps: AuthDeps) {
     databaseHooks: {
       user: {
         create: {
-          // Backstop: a login can only ever be created for an allow-listed address. The sign-in
-          // body is client-controlled, so the profile fields are forced: nothing the client
-          // sends in `name` or `image` is stored.
+          // Backstop: an account can only ever be created for an address the list permits that is
+          // invited to a household (or already belongs to one). Read-only: the invitation is used up
+          // later, by session.create.before. It must THROW: returning false makes Better Auth crash
+          // the route. The sign-in body is client-controlled, so the profile fields are forced:
+          // nothing the client sends in `name` or `image` is stored.
           before: async (user: { email: string }) => {
-            if (!isAllowed(deps.allowedEmails, user.email)) {
+            if (
+              !listPermits(deps.allowedEmails, user.email) ||
+              !(await deps.membership.mayStartSignIn(user.email))
+            ) {
               throw new APIError("FORBIDDEN", { message: "Not allowed" });
             }
             return { data: { ...user, name: "", image: null } };
@@ -171,15 +203,25 @@ export function buildAuthOptions(deps: AuthDeps) {
       },
       session: {
         create: {
-          // A session is only ever created for a user whose address is on the allow-list now.
-          // A delisted user who still holds a valid code gets nothing. The Worker turns the
-          // refusal into the same uniform 400 every other sign-in failure gets.
+          // A session is only ever created for a member. This runs for new and existing users, and
+          // no session exists yet. A user who is not on the list now gets nothing (a delisted user
+          // who still holds a valid code). A member is let through; anyone else must use an
+          // invitation for their own address to become one. With none, the account that this
+          // sign-in made (or an earlier one left) is deleted and the sign-in refused, so nobody
+          // without a member row ever holds a session. The Worker turns every refusal into the
+          // same uniform 400. If the join itself throws, the error propagates and the sign-in
+          // fails: an account with no member row may remain, which is harmless (it is nobody, and
+          // the next sign-in tries the join again).
           before: async (session: { userId: string }) => {
             const context = await (auth as AuthHandle).$context;
             const user = await context.internalAdapter.findUserById(session.userId);
-            if (!user || !isAllowed(deps.allowedEmails, user.email)) {
+            if (!user || !listPermits(deps.allowedEmails, user.email)) {
               throw new APIError("FORBIDDEN", { message: "Not allowed" });
             }
+            if ((await deps.membership.membershipOf(session.userId)) !== null) return;
+            if ((await deps.membership.join(session.userId, user.email)) !== null) return;
+            await deps.membership.deleteOrphan(session.userId);
+            throw new APIError("FORBIDDEN", { message: "Not allowed" });
           },
         },
       },
@@ -245,14 +287,17 @@ async function hmacCode(secret: string, code: string): Promise<string> {
 /**
  * Creates a sign-in code WITHOUT counting against the per-address limits and without
  * sending it. Better Auth's server-only `createVerificationOTP`. For the admin tool;
- * there is deliberately no HTTP route for it. Returns null for an address not on the allow-list.
+ * there is deliberately no HTTP route for it. Returns null for an address the list does not permit or
+ * that neither belongs to a household nor has a usable invitation (the same test as the send-code job).
  */
 export async function issueSignInCode(
   auth: CodeIssuer,
   allowedEmails: string | undefined,
   email: string,
+  membership: Pick<AuthMembership, "mayStartSignIn">,
 ): Promise<string | null> {
   const normalized = normalizeEmail(email);
-  if (!isAllowed(allowedEmails, normalized)) return null;
+  if (!listPermits(allowedEmails, normalized)) return null;
+  if (!(await membership.mayStartSignIn(normalized))) return null;
   return auth.api.createVerificationOTP({ body: { email: normalized, type: "sign-in" } });
 }

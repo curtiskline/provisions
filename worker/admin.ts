@@ -11,7 +11,16 @@
 //   no / wrong / wrong-scheme token           401 { error: "unauthorized" }
 //   anything else not listed below            404 (including a GET to a listed path)
 //
-// Routes (all POST, JSON body, read under the sync route's byte cap):
+// Routes (all POST, JSON body, read under the sync route's byte cap). Each is household-scoped (it
+// acts on one household, named by the query parameter `household`) or deployment-wide (by address, or
+// global). The table below says which (its `scope`), and the one handler resolves the household
+// BEFORE a household-scoped route runs:
+//   household=<id>  malformed 400 bad_request, unknown 404 no_household (D1 is checked before any
+//                   object is reached: `getByName` on an unknown name would create an empty object)
+//   no parameter    the first-household step runs; then the only household if there is exactly one,
+//                   none 404 no_household, several 400 household_required
+//
+// Household-scoped:
 //   /api/admin/status         {}                       -> { state, epoch, sequence, hasData, wiping }
 //   /api/admin/init           {}                       -> { state: "ready", created } | 409 importing | 409 has_data
 //                                                         | 409 wipe_incomplete
@@ -25,25 +34,50 @@
 //   /api/admin/check          { cursor? }              -> { phase, checked, counts, ids, next }
 //   /api/admin/rekey          {}                       -> { checked, changed } | 409 not_ready | 409 wipe_incomplete
 //                                                         | 409 collision { items } | 409 empty_key { items }
+//   /api/admin/members        {}                       -> { members: [{ email, role, joinedAt, listed? }],
+//                                                           invitations: [{ email, createdAt, expiresAt, listed? }] }
+//                                                         (`listed` only while the allow-list is non-empty)
+//   /api/admin/invite         { email }                -> { usable, listed, expiresAt } | 400 bad_request | 409 limit
+//                                                         (the row only: no email is sent; `listed` is false
+//                                                         when a non-empty allow-list does not name the address)
+//   /api/admin/invite/cancel  { email }                -> { cancelled } | 404 not_invited
+//   /api/admin/member/remove  { email }                -> { removed: true } | 404 not_a_member
+//
+// Deployment-wide:
+//   /api/admin/households     {}                       -> { households: [{ id, name, createdAt, memberCount }] }
 //   /api/admin/sessions/end   { email }                -> { ok: true }
 //   /api/admin/sign-in-code   { email }                -> { code, expiresInSeconds } | 403 not_listed
-//   /api/admin/connector-key/create  { email }         -> { key, email, replaced } | 403 not_listed
+//                                                         (not permitted by the list, or neither a member
+//                                                         nor invited)
+//   /api/admin/connector-key/create  { email }         -> { key, email, replaced } | 403 not_listed (not a member)
 //   /api/admin/connector-key/list    {}                -> { keys: [{ email, createdAt, lastUsedAt }] }
 //   /api/admin/connector-key/revoke  { email }         -> { revoked }
 //
 // A call the household object could not complete (a stored row it cannot read) answers 500
 // { error: "internal" }; the object logs one line naming the action and the kind of row.
 //
-// Logging: one line per call, { event: "admin", action } plus numeric counts. Never an address, a
-// code, a name, a note, a connector key or the token. The key is returned by create and nowhere else.
+// Logging: one line per call, { event: "admin", action } plus numeric counts, and `household` (the
+// id) on every household-scoped route. Never an address, a code, a name, a note, a connector key or
+// the token. The key is returned by create and nowhere else.
 
 import type { Context } from "hono";
+import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
-import { isAllowed, normalizeEmail } from "./allowlist.ts";
+import { listPermits, normalizeEmail, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
 import { createKey, listKeys, revokeKey } from "./connector-keys.ts";
-import { HOUSEHOLD_NAME } from "./household.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
+import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
+import {
+  cancelInvite,
+  ensureFirstHousehold,
+  inviteAsOperator,
+  listHouseholds,
+  listMembers,
+  listPendingInvites,
+  removeMember,
+} from "./households.ts";
+import { authMembership, membershipOfAddress } from "./membership.ts";
 import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
 
@@ -84,10 +118,15 @@ function bearer(c: Context<AppEnv>): string {
 
 type Json = Record<string, unknown>;
 
-const log = (action: string, counts: Record<string, number> = {}) =>
-  console.log(JSON.stringify({ event: "admin", action, ...counts }));
-
-const household = (c: Context<AppEnv>) => c.env.HOUSEHOLD.getByName(HOUSEHOLD_NAME);
+const log = (action: string, counts: Record<string, number> = {}, household?: HouseholdId) =>
+  console.log(
+    JSON.stringify({
+      event: "admin",
+      action,
+      ...(household === undefined ? {} : { household }),
+      ...counts,
+    }),
+  );
 
 type Body = { ok: true; value: Json } | { ok: false; response: Response };
 
@@ -124,20 +163,50 @@ function addressOf(body: Json): string | null {
 
 // ---- routes ------------------------------------------------------------------------------------
 
-type Handler = (c: Context<AppEnv>, body: Json) => Promise<Response>;
+export type AdminScope = "household" | "deployment";
 
-const routes = new Map<string, { action: string; handle: Handler }>();
-const route = (path: string, action: string, handle: Handler) =>
-  routes.set(`POST ${PREFIX}${path}`, { action, handle });
+/** `household` is the resolved household for a household-scoped route and null for a deployment-wide one. */
+type Run = (c: Context<AppEnv>, body: Json, household: HouseholdId | null) => Promise<Response>;
 
-route("/status", "status", async (c) => {
-  const status = await household(c).adminStatus();
+/**
+ * Every admin route and how far it reaches. Exported so a test can enumerate it: a route added here
+ * without an entry in test/worker/isolation.test.ts fails that test.
+ */
+export const ADMIN_ROUTES = new Map<string, { action: string; scope: AdminScope; run: Run }>();
+
+/** A deployment-wide route: by address, or global. It never receives a household. */
+const route = (
+  path: string,
+  action: string,
+  handle: (c: Context<AppEnv>, body: Json) => Promise<Response>,
+) =>
+  ADMIN_ROUTES.set(`POST ${PREFIX}${path}`, {
+    action,
+    scope: "deployment",
+    run: (c, body) => handle(c, body),
+  });
+
+/** A household-scoped route: `handleAdmin` resolves and checks the household before it runs. */
+const scoped = (
+  path: string,
+  action: string,
+  handle: (c: Context<AppEnv>, body: Json, household: HouseholdId) => Promise<Response>,
+) =>
+  ADMIN_ROUTES.set(`POST ${PREFIX}${path}`, {
+    action,
+    scope: "household",
+    run: (c, body, household) =>
+      household === null ? Promise.resolve(notFound(c)) : handle(c, body, household),
+  });
+
+scoped("/status", "status", async (c, _body, hid) => {
+  const status = await householdStub(c.env, hid).adminStatus();
   if ("error" in status) return objectFailure(c, status.error);
   return c.json(status);
 });
 
-route("/init", "init", async (c) => {
-  const result = await household(c).adminInit();
+scoped("/init", "init", async (c, _body, hid) => {
+  const result = await householdStub(c.env, hid).adminInit();
   if (!result.ok) {
     return result.error === "importing" ||
       result.error === "has_data" ||
@@ -145,27 +214,27 @@ route("/init", "init", async (c) => {
       ? c.json({ error: result.error }, 409)
       : objectFailure(c, result.error);
   }
-  log("init", { created: result.created ? 1 : 0 });
+  log("init", { created: result.created ? 1 : 0 }, hid);
   return c.json({ state: "ready", created: result.created });
 });
 
-route("/import/begin", "import-begin", async (c, body) => {
+scoped("/import/begin", "import-begin", async (c, body, hid) => {
   if (body.wipe !== undefined && typeof body.wipe !== "boolean") return badRequest(c);
   const wipe = body.wipe === true;
-  const result = await household(c).adminImportBegin(wipe);
+  const result = await householdStub(c.env, hid).adminImportBegin(wipe);
   if (!result.ok) {
     return result.error === "has_data" || result.error === "wipe_incomplete"
       ? c.json({ error: result.error }, 409)
       : objectFailure(c, result.error);
   }
-  log(wipe ? "import-begin-wipe" : "import-begin", { deleted: result.deleted ?? 0 });
+  log(wipe ? "import-begin-wipe" : "import-begin", { deleted: result.deleted ?? 0 }, hid);
   const { ok: _ok, ...answer } = result;
   return c.json(answer);
 });
 
-route("/import/batch", "import-batch", async (c, body) => {
+scoped("/import/batch", "import-batch", async (c, body, hid) => {
   // The object validates the batch (with the clock passed in, as for sync) and applies it.
-  const result = await household(c).adminImportBatch(body, Date.now());
+  const result = await householdStub(c.env, hid).adminImportBatch(body, Date.now());
   if (!result.ok) {
     if (result.error === "invalid_batch") return badRequest(c);
     if (result.error === "unavailable" || result.error === "internal") {
@@ -174,52 +243,56 @@ route("/import/batch", "import-batch", async (c, body) => {
     return c.json({ error: result.error }, 409);
   }
   const { counts } = result;
-  log("import-batch", {
-    rows:
-      counts.items +
-      counts.pointers +
-      counts.purchases +
-      counts.adds +
-      counts.stores +
-      counts.ops +
-      counts.unchanged +
-      counts.repaired,
-    ...counts,
-  });
+  log(
+    "import-batch",
+    {
+      rows:
+        counts.items +
+        counts.pointers +
+        counts.purchases +
+        counts.adds +
+        counts.stores +
+        counts.ops +
+        counts.unchanged +
+        counts.repaired,
+      ...counts,
+    },
+    hid,
+  );
   return c.json({ counts });
 });
 
-route("/import/finish", "import-finish", async (c) => {
-  const result = await household(c).adminImportFinish();
+scoped("/import/finish", "import-finish", async (c, _body, hid) => {
+  const result = await householdStub(c.env, hid).adminImportFinish();
   if (!result.ok) {
     return result.error === "not_importing" || result.error === "wipe_incomplete"
       ? c.json({ error: result.error }, 409)
       : objectFailure(c, result.error);
   }
-  log("import-finish");
+  log("import-finish", {}, hid);
   return c.json({ epoch: result.epoch });
 });
 
-route("/export", "export", async (c, body) => {
+scoped("/export", "export", async (c, body, hid) => {
   const cursor: unknown = body.cursor === undefined ? { table: "items", after: "" } : body.cursor;
   if (!isExportCursor(cursor)) return badRequest(c);
-  const page = await household(c).adminExportPage(cursor);
+  const page = await householdStub(c.env, hid).adminExportPage(cursor);
   if ("error" in page) return objectFailure(c, page.error);
-  log("export", { rows: page.rows.length });
+  log("export", { rows: page.rows.length }, hid);
   return c.json(page);
 });
 
-route("/check", "check", async (c, body) => {
+scoped("/check", "check", async (c, body, hid) => {
   const cursor: unknown = body.cursor === undefined ? { phase: "items", after: "" } : body.cursor;
   if (!isCheckCursor(cursor)) return badRequest(c);
-  const page = await household(c).adminCheckPage(cursor as CheckCursor);
+  const page = await householdStub(c.env, hid).adminCheckPage(cursor as CheckCursor);
   if ("error" in page) return objectFailure(c, page.error);
-  log("check", { checked: page.checked });
+  log("check", { checked: page.checked }, hid);
   return c.json(page);
 });
 
-route("/rekey", "rekey", async (c) => {
-  const result = await household(c).adminRekey();
+scoped("/rekey", "rekey", async (c, _body, hid) => {
+  const result = await householdStub(c.env, hid).adminRekey();
   if (!result.ok) {
     if (result.error === "unavailable" || result.error === "internal") {
       return objectFailure(c, result.error);
@@ -232,7 +305,7 @@ route("/rekey", "rekey", async (c) => {
       409,
     );
   }
-  log("rekey", { checked: result.checked, changed: result.changed });
+  log("rekey", { checked: result.checked, changed: result.changed }, hid);
   return c.json({ checked: result.checked, changed: result.changed });
 });
 
@@ -252,7 +325,14 @@ route("/sign-in-code", "sign-in-code", async (c, body) => {
   const email = addressOf(body);
   if (email === null) return badRequest(c);
   if (!authConfigured(c.env)) return c.json({ error: "not_configured" }, 503);
-  const code = await issueSignInCode(authFor(c), c.env.ALLOWED_EMAILS, email);
+  // The list must permit the address AND it must be a member or invited (the first-household step
+  // runs if nobody is found).
+  const code = await issueSignInCode(
+    authFor(c),
+    c.env.ALLOWED_EMAILS,
+    email,
+    authMembership(c.env.DB, c.env.ALLOWED_EMAILS),
+  );
   log("sign-in-code");
   if (code === null) return c.json({ error: "not_listed" }, 403);
   return c.json({ code, expiresInSeconds: CODE_SECONDS });
@@ -261,14 +341,23 @@ route("/sign-in-code", "sign-in-code", async (c, body) => {
 route("/connector-key/create", "connector-key-create", async (c, body) => {
   const email = addressOf(body);
   if (email === null) return badRequest(c);
-  // The same refusal as sign-in-code: a key is only made for an address that could sign in.
-  if (!isAllowed(c.env.ALLOWED_EMAILS, email)) {
+  // A key is only made for an address that could use it: permitted by the list and the address of a
+  // member (after the first-household step), not merely listed.
+  if (
+    !listPermits(c.env.ALLOWED_EMAILS, email) ||
+    (await membershipOfAddress(c.env.DB, c.env.ALLOWED_EMAILS, email)) === null
+  ) {
     log("connector-key-create", { created: 0 });
     return c.json({ error: "not_listed" }, 403);
   }
-  const { key, replaced } = await createKey(c.env.DB, email);
-  log("connector-key-create", { created: 1, replaced: replaced ? 1 : 0 });
-  return c.json({ key, email, replaced });
+  const made = await createKey(c.env.DB, email);
+  if (made === null) {
+    // The member was removed between the check above and the write.
+    log("connector-key-create", { created: 0 });
+    return c.json({ error: "not_listed" }, 403);
+  }
+  log("connector-key-create", { created: 1, replaced: made.replaced ? 1 : 0 });
+  return c.json({ key: made.key, email, replaced: made.replaced });
 });
 
 route("/connector-key/list", "connector-key-list", async (c) => {
@@ -284,6 +373,133 @@ route("/connector-key/revoke", "connector-key-revoke", async (c, body) => {
   log("connector-key-revoke", { revoked: revoked ? 1 : 0 });
   return c.json({ revoked });
 });
+
+route("/households", "households", async (c) => {
+  // The first-household step runs first, so a deployment just upgraded from one household lists it
+  // before anyone has made a request.
+  await ensureFirstHousehold(c.env.DB, c.env.ALLOWED_EMAILS);
+  const households = await listHouseholds(c.env.DB);
+  log("households", { households: households.length });
+  return c.json({
+    households: households.map((h) => ({
+      id: h.id,
+      name: h.name,
+      createdAt: h.createdAt,
+      memberCount: h.memberCount,
+    })),
+  });
+});
+
+/** For each address, whether the allow-list permits it; with an empty list (it gates nobody) the field is omitted. */
+function listedFlag(c: Context<AppEnv>): (email: string) => { listed: boolean } | object {
+  if (parseAllowList(c.env.ALLOWED_EMAILS).size === 0) return () => ({});
+  return (email) => ({ listed: listPermits(c.env.ALLOWED_EMAILS, email) });
+}
+
+scoped("/members", "members", async (c, _body, hid) => {
+  const [members, invitations] = await Promise.all([
+    listMembers(c.env.DB, hid),
+    listPendingInvites(c.env.DB, hid),
+  ]);
+  const listed = listedFlag(c);
+  log("members", { members: members.length, invitations: invitations.length }, hid);
+  return c.json({
+    members: members.map((m) => ({
+      email: m.email,
+      role: m.role,
+      joinedAt: m.joinedAt,
+      ...listed(m.email),
+    })),
+    invitations: invitations.map((i) => ({
+      email: i.email,
+      createdAt: i.createdAt,
+      expiresAt: i.expiresAt,
+      ...listed(i.email),
+    })),
+  });
+});
+
+scoped("/invite", "invite", async (c, body, hid) => {
+  const email = addressOf(body);
+  if (email === null) return badRequest(c);
+  // Makes the row only: no email is sent in this version (the person signs in with a code as usual).
+  const result = await inviteAsOperator(c.env.DB, hid, email);
+  if (result.outcome !== "invited") {
+    log("invite", { invited: 0 }, hid);
+    if (result.outcome === "invalid-address") return badRequest(c);
+    if (result.outcome === "limit") return c.json({ error: "limit" }, 409);
+    return c.json({ error: "no_household" }, 404);
+  }
+  // The operator may be told: usable (a person can sign in with it) or void (the address is already
+  // a member, or already has a usable invitation the operator made), and whether the allow-list
+  // would stop them (a non-empty list that does not name the address).
+  const usable = result.serverOnlyEmailToSend !== null;
+  const listed = listPermits(c.env.ALLOWED_EMAILS, email);
+  log("invite", { invited: 1, usable: usable ? 1 : 0, listed: listed ? 1 : 0 }, hid);
+  const pending = (await listPendingInvites(c.env.DB, hid)).find((i) => i.email === email);
+  return c.json({ usable, listed, expiresAt: pending?.expiresAt ?? null });
+});
+
+scoped("/invite/cancel", "invite-cancel", async (c, body, hid) => {
+  const email = addressOf(body);
+  if (email === null) return badRequest(c);
+  // Every pending invitation of that address in THIS household (first-household ones, which never
+  // expire, included), looked up from the household's own pending list.
+  const pending = (await listPendingInvites(c.env.DB, hid)).filter((i) => i.email === email);
+  let cancelled = 0;
+  for (const invite of pending) {
+    if (await cancelInvite(c.env.DB, hid, invite.id)) cancelled += 1;
+  }
+  log("invite-cancel", { cancelled }, hid);
+  if (cancelled === 0) return c.json({ error: "not_invited" }, 404);
+  return c.json({ cancelled });
+});
+
+scoped("/member/remove", "member-remove", async (c, body, hid) => {
+  const email = addressOf(body);
+  if (email === null) return badRequest(c);
+  // The address must belong to a member of THIS household, whatever other households hold.
+  const member = (await listMembers(c.env.DB, hid)).find((m) => m.email === email);
+  if (member === undefined) {
+    log("member-remove", { removed: 0 }, hid);
+    return c.json({ error: "not_a_member" }, 404);
+  }
+  // The operator may remove an owner (no refuseOwner); another owner is promoted if needed.
+  const result = await removeMember(c.env.DB, hid, member.userId);
+  log("member-remove", { removed: result === "removed" ? 1 : 0 }, hid);
+  if (result !== "removed") return c.json({ error: "not_a_member" }, 404);
+  return c.json({ removed: true });
+});
+
+// ---- the household parameter -------------------------------------------------------------------
+
+type Resolved = { ok: true; household: HouseholdId } | { ok: false; response: Response };
+
+/**
+ * The household a household-scoped route acts on. A given id must be well formed and exist in D1
+ * (this is the only place an admin id becomes a HouseholdId, and it happens BEFORE any object is
+ * reached). Without one, the first-household step runs and the only household is used.
+ */
+async function resolveHousehold(c: Context<AppEnv>): Promise<Resolved> {
+  const given = new URL(c.req.url).searchParams.getAll("household");
+  if (given.length > 1) return { ok: false, response: badRequest(c) };
+  const [raw] = given;
+  if (raw !== undefined) {
+    if (!isHouseholdId(raw)) return { ok: false, response: badRequest(c) };
+    const id = await existingHouseholdId(c.env.DB, raw);
+    return id === null
+      ? { ok: false, response: c.json({ error: "no_household" }, 404) }
+      : { ok: true, household: id };
+  }
+  await ensureFirstHousehold(c.env.DB, c.env.ALLOWED_EMAILS);
+  const all = await listHouseholds(c.env.DB);
+  if (all.length === 0) return { ok: false, response: c.json({ error: "no_household" }, 404) };
+  const only = all.length === 1 ? await existingHouseholdId(c.env.DB, all[0]?.id) : null;
+  if (all.length > 1) return { ok: false, response: c.json({ error: "household_required" }, 400) };
+  return only === null
+    ? { ok: false, response: c.json({ error: "no_household" }, 404) }
+    : { ok: true, household: only };
+}
 
 // ---- the one handler ---------------------------------------------------------------------------
 
@@ -301,12 +517,15 @@ export async function handleAdmin(c: Context<AppEnv>): Promise<Response> {
     return c.json({ error: "unauthorized" }, 401);
   }
 
-  const entry = routes.get(`${c.req.method} ${raw}`);
+  const entry = ADMIN_ROUTES.get(`${c.req.method} ${raw}`);
   if (entry === undefined) {
     log("unknown");
     return notFound(c);
   }
   const body = await readJson(c);
   if (!body.ok) return body.response;
-  return entry.handle(c, body.value);
+  if (entry.scope === "deployment") return entry.run(c, body.value, null);
+  const resolved = await resolveHousehold(c);
+  if (!resolved.ok) return resolved.response;
+  return entry.run(c, body.value, resolved.household);
 }

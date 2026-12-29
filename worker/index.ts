@@ -2,13 +2,14 @@ import { Hono } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
 import { handleConnector } from "./connector.ts";
+import { getHousehold } from "./households.ts";
 import {
   type AppEnv,
   authConfigured,
   authFor,
   csrfGuard,
   rawPathname,
-  requireSession,
+  requireHousehold,
 } from "./session.ts";
 import { handleSync } from "./sync.ts";
 
@@ -45,7 +46,7 @@ app.use("/api/*", csrfGuard);
 // answered 404 here and never reaches Better Auth. Everything not listed answers 404 from this
 // handler, before Better Auth sees the request (its own disabledPaths list is a second wall).
 const AUTH_PREFIX = "/api/auth";
-const AUTH_ROUTES = new Set([
+export const AUTH_ROUTES = new Set([
   "POST /email-otp/send-verification-otp",
   "POST /sign-in/email-otp",
   "POST /sign-out",
@@ -87,19 +88,28 @@ app.all("/api/auth/*", async (c) => {
 
 app.get("/api/health", (c) => c.json({ ok: true }));
 
-// The deployer's admin routes. Exempt from csrfGuard and requireSession by design: the token check
+// The deployer's admin routes. Exempt from csrfGuard and requireHousehold by design: the token check
 // inside handleAdmin is the only wall, and it decides by the raw path.
 app.all("/api/admin", handleAdmin);
 app.all("/api/admin/*", handleAdmin);
 
-// The Claude connector. Exempt from csrfGuard and requireSession like the admin routes: it takes an
+// The Claude connector. Exempt from csrfGuard and requireHousehold like the admin routes: it takes an
 // API key in the Authorization header, never a cookie, and handleConnector checks it first.
 app.all(MCP_PATH, handleConnector);
 
-// Everything below needs a session.
-app.use("/api/*", requireSession);
+// Everything below needs a session and a household.
+app.use("/api/*", requireHousehold);
 
-app.get("/api/session", (c) => c.json({ email: c.var.email }));
+// The extra household read (one) happens on this route only.
+app.get("/api/session", async (c) => {
+  const household = await getHousehold(c.env.DB, c.var.household);
+  return c.json({
+    email: c.var.email,
+    householdId: c.var.household,
+    householdName: household?.name ?? "",
+    role: c.var.role,
+  });
+});
 
 // One sync round: the phone pushes its queued operations and pulls changed rows.
 app.post("/api/sync", handleSync);

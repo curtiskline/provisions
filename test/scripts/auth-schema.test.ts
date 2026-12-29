@@ -59,6 +59,12 @@ async function generatedSchema() {
     secret: "schema-test-secret-not-real-0123456789",
     origin: "https://example.com",
     allowedEmails: "",
+    membership: {
+      mayStartSignIn: async () => false,
+      membershipOf: async () => null,
+      join: async () => null,
+      deleteOrphan: async () => false,
+    },
     claimCodeSlot: async () => true,
     deliverCode: async () => {},
     waitUntil: () => {},

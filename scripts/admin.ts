@@ -1,15 +1,27 @@
 // The deployer's admin tool. Plain Node 24 TypeScript, no dependencies:
 //
-//   node scripts/admin.ts import <csv> [--timezone <zone>] [--dry-run] [--wipe] [--warm-up <trips>] [--report <file>]
-//   node scripts/admin.ts export [--out <file>]
-//   node scripts/admin.ts restore <export-file>
-//   node scripts/admin.ts check
-//   node scripts/admin.ts rekey
+//   node scripts/admin.ts init [--household <id>]
+//   node scripts/admin.ts import <csv> [--timezone <zone>] [--dry-run] [--wipe] [--warm-up <trips>] [--report <file>] [--household <id>]
+//   node scripts/admin.ts export [--out <file>] [--household <id>]
+//   node scripts/admin.ts restore <export-file> [--household <id>]
+//   node scripts/admin.ts check [--household <id>]
+//   node scripts/admin.ts rekey [--household <id>]
+//   node scripts/admin.ts households
+//   node scripts/admin.ts members [--household <id>]
+//   node scripts/admin.ts invite <address> [--household <id>]
+//   node scripts/admin.ts invite cancel <address> --yes [--household <id>]
+//   node scripts/admin.ts member remove <address> --yes [--household <id>]
 //   node scripts/admin.ts end-sessions <address>
 //   node scripts/admin.ts sign-in-code <address>
 //   node scripts/admin.ts connector-key create <address>
 //   node scripts/admin.ts connector-key list
 //   node scripts/admin.ts connector-key revoke <address>
+//
+// A deployment holds one or more households. A command that works on one household's data takes
+// --household <id>; left out, it means the only household, and it is refused (listing the ids) when
+// there are several. The household is chosen ONCE at the start of a command, and every request that
+// command makes carries it, so one command can never mix households. end-sessions, sign-in-code,
+// connector-key and households are deployment-wide and refuse --household.
 //
 // Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
 // (https only; plain http for localhost and 127.0.0.1) with the admin token from the owner-only
@@ -114,6 +126,11 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   restore <export-file>
   check
   rekey
+  households
+  members
+  invite <address>
+  invite cancel <address> --yes
+  member remove <address> --yes
   end-sessions <address>
   sign-in-code <address>
   connector-key create <address>
@@ -121,6 +138,25 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   connector-key revoke <address>
 
 Common: --url <deployment URL> (or PROVISIONS_URL).
+
+Household: init, import, export, restore, check, rekey, members, invite and member remove work on
+one household. Pass --household <id> (ids are listed by the households command) to choose it; left
+out, the deployment's only household is used, and the command stops and lists the ids when there are
+several. end-sessions, sign-in-code, connector-key and households are deployment-wide and refuse
+--household. import --dry-run sends nothing and ignores the choice.
+
+invite records an invitation; NO email is sent in this version. The person signs in with a code as
+usual (sign-in-code makes one). member remove deletes the member's account, sessions and connector
+key, so it refuses to run without --yes. invite cancel withdraws the address's pending invitations in
+that household (also with --yes).
+
+While ALLOWED_EMAILS is set it is a gate on top of membership: an address not on it is refused,
+nothing is deleted. members marks the people and invitations it blocks; remove them (member remove,
+invite cancel) before deleting the list.
+
+Against a server older than this tool (before households), init, import, export, restore, check and
+rekey still work, without a household; households, members, invite and member remove say the server
+is too old.
 
 The admin token: keep it in the token FILE ~/.config/provisions/admin-token (mode 600, in a folder
 only you can write, one line). That is the recommended way. PROVISIONS_ADMIN_TOKEN also works, but
@@ -395,6 +431,8 @@ type Json = Record<string, unknown>;
 interface Reply {
   status: number;
   body: Json;
+  /** The household the request was scoped to, when it was (so a refusal can say which). */
+  household?: string;
 }
 
 /** The body as text, never holding more than `max` bytes. */
@@ -431,10 +469,20 @@ class Client {
   private readonly base: URL;
   private readonly token: string;
   private readonly deps: Deps;
-  constructor(base: URL, token: string, deps: Deps) {
+  private readonly household: string | undefined;
+  /** The household was named by the operator (--household), not chosen as the only one. */
+  private readonly named: boolean;
+  constructor(base: URL, token: string, deps: Deps, household?: string, named = false) {
     this.base = base;
     this.token = token;
     this.deps = deps;
+    this.household = household;
+    this.named = named;
+  }
+
+  /** A client whose every request carries ?household=<id>: a command cannot send one without it. */
+  forHousehold(id: string, named = false): Client {
+    return new Client(this.base, this.token, this.deps, id, named);
   }
 
   /** The deployment's origin, such as https://list.example.com. */
@@ -445,6 +493,7 @@ class Client {
   /** POSTs JSON. Network failures and 5xx answers are retried (the calls are all safe to repeat). */
   async post(path: string, body: unknown, retries = 3): Promise<Reply> {
     const url = new URL(path, this.base);
+    if (this.household !== undefined) url.searchParams.set("household", this.household);
     for (let attempt = 0; ; attempt++) {
       let response: Response;
       try {
@@ -480,7 +529,11 @@ class Client {
         await this.deps.sleep(500 * 2 ** attempt);
         continue;
       }
-      return { status: response.status, body: parsed };
+      return {
+        status: response.status,
+        body: parsed,
+        ...(this.household !== undefined && this.named ? { household: this.household } : {}),
+      };
     }
   }
 
@@ -492,11 +545,25 @@ class Client {
   }
 }
 
+const NO_SUCH_HOUSEHOLD =
+  "There is no household with that id. Run the households command to see the ids.";
+const SERVER_TOO_OLD_FOR_ID = (id: string | undefined): string =>
+  id === undefined
+    ? SERVER_TOO_OLD
+    : "This server is older than this tool and has no households, so --household cannot apply; run the command again without --household. Nothing was changed.";
+const SERVER_TOO_OLD =
+  "This server is older than this tool and has no households yet; deploy the current version first. Nothing was changed.";
+const NO_HOUSEHOLD =
+  "There is no household yet. Set ALLOWED_EMAILS to the addresses that may sign in (the first household is made from that list), then run this again.";
+
 /** A message for a refused call: the status and the server's short code, nothing else it sent. */
 function failure(reply: Reply): string {
   const code = typeof reply.body.error === "string" ? reply.body.error : "";
   const safe = /^[a-z_]{1,40}$/.test(code) ? ` (${code})` : "";
   if (reply.status === 401) return "the server refused the admin token (401)";
+  if (reply.status === 404 && code === "no_household") {
+    return reply.household === undefined ? NO_HOUSEHOLD : NO_SUCH_HOUSEHOLD;
+  }
   if (reply.status === 404)
     return "the server has no admin routes here, or the admin token is not set there (404)";
   if (reply.status === 409 && code === "wipe_incomplete") {
@@ -515,6 +582,81 @@ interface Context {
 }
 
 const BATCH_REPORT_EVERY = 10;
+
+const MAX_HOUSEHOLDS_READ = 10_000;
+const MAX_MEMBERS_READ = 10_000;
+
+interface HouseholdRow {
+  id: string;
+  name: string;
+  createdAt: number;
+  memberCount: number;
+}
+
+/** The answer to the `households` route, checked by shape. */
+function householdsOf(answer: Json): HouseholdRow[] {
+  const bad = () => new ToolError("unexpected answer to a households request");
+  const { households } = answer;
+  if (!Array.isArray(households) || households.length > MAX_HOUSEHOLDS_READ) throw bad();
+  return households.map((entry: unknown): HouseholdRow => {
+    const row = (typeof entry === "object" && entry !== null ? entry : {}) as Json;
+    const { id, name, createdAt, memberCount } = row;
+    if (
+      typeof id !== "string" ||
+      !ID_PATTERN.test(id) ||
+      typeof name !== "string" ||
+      name.length > 200 ||
+      shownDate(createdAt) === null ||
+      !isCount(memberCount)
+    ) {
+      throw bad();
+    }
+    return { id, name, createdAt: createdAt as number, memberCount };
+  });
+}
+
+/**
+ * Chooses the household ONCE for a command and returns a context whose client sends
+ * ?household=<id> on every request. The given id is used as is; otherwise the deployment's only
+ * household is. Nothing is resolved again mid-command: a command that calls another (restore calls
+ * check) passes this context along.
+ */
+async function scoped(ctx: Context, opts: Options, needsHouseholds = false): Promise<Context> {
+  let id = opts.household;
+  const reply = await ctx.client().post("/api/admin/households", {});
+  // A server from before households has no such route and answers a plain 404 (not the JSON
+  // `no_household`, and not a 401). With no --household the commands that exist on it go on without
+  // one, so the operator can export and check just before deploying. With --household the operator
+  // asked for a household that server cannot have, and it would ignore the id and act on its only
+  // data (a wipe included), so nothing else is sent.
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    if (needsHouseholds || id !== undefined) throw new ToolError(SERVER_TOO_OLD_FOR_ID(id));
+    return ctx;
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (id === undefined) {
+    const list = householdsOf(reply.body);
+    if (list.length === 0) throw new ToolError(NO_HOUSEHOLD);
+    if (list.length > 1) {
+      throw new ToolError(
+        [
+          "There is more than one household; say which with --household <id>:",
+          ...list.map((row) => `  ${shownId(row.id)}  ${row.name}`),
+        ].join("\n"),
+      );
+    }
+    id = (list[0] as HouseholdRow).id;
+  }
+  const chosen = id;
+  let client: Client | undefined;
+  return {
+    ...ctx,
+    client: () => {
+      client ??= ctx.client().forHousehold(chosen, opts.household !== undefined);
+      return client;
+    },
+  };
+}
 
 /** Cuts rows into batches (every one within the request limit) or says which row cannot be sent. */
 function buildBatches(rows: Partial<ImportRows>): ImportBatch[] {
@@ -742,7 +884,8 @@ async function exportBeforeWipe(ctx: Context): Promise<void> {
   if (!valid) throw new ToolError("stopping: the safety export is not restorable");
 }
 
-async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<number> {
+async function cmdImport(base: Context, args: string[], opts: Options): Promise<number> {
+  let ctx = base;
   const [csv] = args;
   if (csv === undefined || args.length !== 1) throw new UsageError("import takes one CSV file");
   const warmUp = opts["warm-up"] === undefined ? DEFAULT_WARM_UP_TRIPS : Number(opts["warm-up"]);
@@ -809,6 +952,7 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
 
   for (const line of formatCounts(plan.report)) ctx.say(line);
   if (nothing) throw new ToolError("nothing in this file can be imported");
+  ctx = await scoped(base, opts);
   if (opts.wipe) {
     await requireStoresSupport(ctx, rows.stores);
     await exportBeforeWipe(ctx);
@@ -821,8 +965,9 @@ async function cmdImport(ctx: Context, args: string[], opts: Options): Promise<n
 }
 
 /** Makes a fresh deployment ready with an empty list; running it again changes nothing. */
-async function cmdInit(ctx: Context, args: string[]): Promise<number> {
+async function cmdInit(base: Context, args: string[], opts: Options): Promise<number> {
   if (args.length > 0) throw new UsageError("init takes no arguments");
+  const ctx = await scoped(base, opts);
   const reply = await ctx.client().post("/api/admin/init", {});
   if (reply.status === 200) {
     if (typeof reply.body.created !== "boolean") throw new ToolError("unexpected answer to init");
@@ -843,22 +988,23 @@ async function cmdInit(ctx: Context, args: string[]): Promise<number> {
   throw new ToolError(failure(reply));
 }
 
-async function cmdRestore(ctx: Context, args: string[]): Promise<number> {
+async function cmdRestore(base: Context, args: string[], opts: Options): Promise<number> {
   const [file] = args;
   if (file === undefined || args.length !== 1)
     throw new UsageError("restore takes one export file");
-  const text = readFileSync(readablePath(file, ctx.deps), "utf8");
+  const text = readFileSync(readablePath(file, base.deps), "utf8");
   // Everything is validated, and every batch built, before the first network call.
-  const parsed = parseExportText(text, ctx.deps.now().getTime());
+  const parsed = parseExportText(text, base.deps.now().getTime());
   if (!parsed.ok) throw new ToolError(`the export file is not valid (${parsed.error})`);
   const { rows } = parsed.value;
   const batches = buildBatches(rows);
-  ctx.say(`Restoring ${countLine(rows)}.`);
+  base.say(`Restoring ${countLine(rows)}.`);
   if (parsed.value.rekeyed > 0) {
-    ctx.say(
+    base.say(
       `The file was written under older matching rules; ${parsed.value.rekeyed} items were re-keyed.`,
     );
   }
+  const ctx = await scoped(base, opts);
   await requireStoresSupport(ctx, rows.stores);
   await exportBeforeWipe(ctx);
   await begin(ctx, true);
@@ -868,7 +1014,8 @@ async function cmdRestore(ctx: Context, args: string[]): Promise<number> {
   return cmdCheck(ctx);
 }
 
-async function cmdExport(ctx: Context, opts: Options): Promise<number> {
+async function cmdExport(base: Context, opts: Options): Promise<number> {
+  const ctx = await scoped(base, opts);
   const { valid } = await exportToFile(ctx, opts.out);
   return valid ? 0 : 1;
 }
@@ -922,6 +1069,12 @@ function checkPageOf(page: Json): {
   return { phase: phase as string, checked, counts: countList, ids: idMap, next: nextCursor };
 }
 
+/** The check command: chooses the household, then reads every page of it. */
+async function cmdCheckCommand(base: Context, opts: Options): Promise<number> {
+  return cmdCheck(await scoped(base, opts));
+}
+
+/** Reads every check page through `ctx`, which is already tied to one household. */
 async function cmdCheck(ctx: Context): Promise<number> {
   const totals = new Map<string, number>();
   const ids = new Map<string, string[]>();
@@ -963,8 +1116,9 @@ async function cmdCheck(ctx: Context): Promise<number> {
 /** The most item IDs `rekey` prints for a refusal. */
 const REKEY_IDS_SHOWN = 50;
 
-async function cmdRekey(ctx: Context, args: string[]): Promise<number> {
+async function cmdRekey(base: Context, args: string[], opts: Options): Promise<number> {
   if (args.length > 0) throw new UsageError("rekey takes no arguments");
+  const ctx = await scoped(base, opts);
   const reply = await ctx.client().post("/api/admin/rekey", {});
   if (reply.status === 200) {
     const { checked, changed } = reply.body;
@@ -1019,7 +1173,9 @@ async function cmdSignInCode(ctx: Context, args: string[]): Promise<number> {
   const email = addressArg(args);
   const reply = await ctx.client().post("/api/admin/sign-in-code", { email }, 0);
   if (reply.status === 403) {
-    ctx.say("That address is not on the allow-list; no code was made.");
+    ctx.say(
+      "That address is not a member of a household, or has no invitation (and is not on the allow-list when one is set); no code was made.",
+    );
     return 1;
   }
   if (reply.status !== 200) throw new ToolError(failure(reply));
@@ -1049,7 +1205,9 @@ async function cmdConnectorKey(ctx: Context, args: string[]): Promise<number> {
     // Not retried: a lost answer would leave a key nobody saw (running it again replaces it).
     const reply = await ctx.client().post("/api/admin/connector-key/create", { email }, 0);
     if (reply.status === 403) {
-      ctx.say("That address is not on the allow-list; no key was made.");
+      ctx.say(
+        "That address is not a member of a household, or has no invitation (and is not on the allow-list when one is set); no key was made.",
+      );
       return 1;
     }
     if (reply.status !== 200) throw new ToolError(failure(reply));
@@ -1110,6 +1268,169 @@ async function cmdConnectorKey(ctx: Context, args: string[]): Promise<number> {
   throw new UsageError("connector-key takes create <address>, list or revoke <address>");
 }
 
+async function cmdHouseholds(ctx: Context, args: string[]): Promise<number> {
+  if (args.length > 0) throw new UsageError("households takes no arguments");
+  const reply = await ctx.client().post("/api/admin/households", {});
+  if (reply.status === 404 && reply.body.error === "not_found") throw new ToolError(SERVER_TOO_OLD);
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  const list = householdsOf(reply.body);
+  if (list.length === 0) {
+    ctx.say("No households.");
+    return 0;
+  }
+  for (const row of list) {
+    ctx.say(
+      `${row.id}  ${row.name}  created ${shownDate(row.createdAt)}  ${row.memberCount} members`,
+    );
+  }
+  return 0;
+}
+
+/** A time that may be "never" (null) or a millisecond count; undefined when it is neither. */
+function shownExpiry(value: unknown): string | null {
+  return value === null ? "never" : shownDate(value);
+}
+
+const NOT_LISTED = "  NOT ON ALLOWED_EMAILS";
+
+async function cmdMembers(base: Context, args: string[], opts: Options): Promise<number> {
+  if (args.length > 0) throw new UsageError("members takes no arguments");
+  const ctx = await scoped(base, opts, true);
+  const answer = await ctx.client().call("/api/admin/members", {});
+  const bad = () => new ToolError("unexpected answer to a members request");
+  const { members, invitations } = answer;
+  if (
+    !Array.isArray(members) ||
+    !Array.isArray(invitations) ||
+    members.length > MAX_MEMBERS_READ ||
+    invitations.length > MAX_MEMBERS_READ
+  ) {
+    throw bad();
+  }
+  let blocked = 0;
+  const rowOf = (entry: unknown): Json =>
+    (typeof entry === "object" && entry !== null ? entry : {}) as Json;
+  const memberLines = (members as unknown[]).map((entry) => {
+    const { email, role, joinedAt, listed } = rowOf(entry);
+    const joined = shownDate(joinedAt);
+    if (
+      typeof email !== "string" ||
+      (role !== "owner" && role !== "member") ||
+      joined === null ||
+      (listed !== undefined && typeof listed !== "boolean")
+    ) {
+      throw bad();
+    }
+    if (listed === false) blocked += 1;
+    return `${email}  ${role}  joined ${joined}${listed === false ? NOT_LISTED : ""}`;
+  });
+  const inviteLines = (invitations as unknown[]).map((entry) => {
+    const { email, createdAt, expiresAt, listed } = rowOf(entry);
+    const created = shownDate(createdAt);
+    const expires = shownExpiry(expiresAt);
+    if (
+      typeof email !== "string" ||
+      created === null ||
+      expires === null ||
+      (listed !== undefined && typeof listed !== "boolean")
+    ) {
+      throw bad();
+    }
+    if (listed === false) blocked += 1;
+    return `${email}  invited ${created}  expires ${expires}${listed === false ? NOT_LISTED : ""}`;
+  });
+  ctx.say("Members:");
+  if (memberLines.length === 0) ctx.say("  No members.");
+  for (const line of memberLines) ctx.say(`  ${line}`);
+  ctx.say("", "Pending invitations:");
+  if (inviteLines.length === 0) ctx.say("  No pending invitations.");
+  for (const line of inviteLines) ctx.say(`  ${line}`);
+  if (blocked > 0) {
+    ctx.say(
+      "",
+      `WARNING: ${blocked} of these are not on ALLOWED_EMAILS. They are blocked only while that list is set: remove them (member remove) or cancel them (invite cancel) before you delete the list, or they will be able to sign in.`,
+    );
+  }
+  return 0;
+}
+
+async function cmdInvite(base: Context, args: string[], opts: Options): Promise<number> {
+  if (args[0] === "cancel") return cmdInviteCancel(base, args.slice(1), opts);
+  const email = addressArg(args);
+  const ctx = await scoped(base, opts, true);
+  // Not retried: a repeat could count twice against the daily limit.
+  const reply = await ctx.client().post("/api/admin/invite", { email }, 0);
+  if (reply.status === 409 && reply.body.error === "limit") {
+    throw new ToolError("the daily limit of invitations has been reached; try again tomorrow");
+  }
+  if (reply.status === 400 && reply.body.error === "bad_request") {
+    throw new ToolError("that is not an address that can be invited");
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  const { usable, listed, expiresAt } = reply.body;
+  const expires = shownExpiry(expiresAt);
+  if (typeof usable !== "boolean" || typeof listed !== "boolean" || expires === null) {
+    throw new ToolError("unexpected answer to an invite request");
+  }
+  ctx.say(
+    "No email is sent in this version. Tell the person yourself: they sign in with a code as usual.",
+  );
+  if (!usable) {
+    // Not an error: the address already had a way in.
+    ctx.say(
+      "This invitation is void and cannot be used, which is expected when the address is already a member or is already invited elsewhere by you. Nothing else was changed.",
+    );
+  } else {
+    ctx.say(`The invitation is usable (expires ${expires}).`);
+  }
+  if (!listed) {
+    ctx.say(
+      "WARNING: that address is not on ALLOWED_EMAILS, so the person cannot sign in until you add it there or delete the list.",
+    );
+  }
+  return 0;
+}
+
+async function cmdInviteCancel(base: Context, args: string[], opts: Options): Promise<number> {
+  const email = addressArg(args);
+  if (opts.yes !== true) {
+    throw new UsageError(
+      "invite cancel withdraws every pending invitation for that address in the household; nothing was sent. Run it again with --yes to go ahead.",
+    );
+  }
+  const ctx = await scoped(base, opts, true);
+  const reply = await ctx.client().post("/api/admin/invite/cancel", { email }, 0);
+  if (reply.status === 404 && reply.body.error === "not_invited") {
+    ctx.say("That address has no pending invitation in that household.");
+    return 1;
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (!isCount(reply.body.cancelled)) throw new ToolError("unexpected answer to an invite cancel");
+  ctx.say(`Cancelled ${reply.body.cancelled} pending invitation(s).`);
+  return 0;
+}
+
+async function cmdMember(base: Context, args: string[], opts: Options): Promise<number> {
+  const [sub, ...rest] = args;
+  if (sub !== "remove") throw new UsageError("member takes remove <address> --yes");
+  const email = addressArg(rest);
+  if (opts.yes !== true) {
+    throw new UsageError(
+      "member remove deletes the member's account, sessions and connector key; nothing was sent. Run it again with --yes to go ahead.",
+    );
+  }
+  const ctx = await scoped(base, opts, true);
+  const reply = await ctx.client().post("/api/admin/member/remove", { email }, 0);
+  if (reply.status === 404 && reply.body.error === "not_a_member") {
+    ctx.say("That address is not a member of that household.");
+    return 1;
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (reply.body.removed !== true) throw new ToolError("unexpected answer to a member removal");
+  ctx.say("Member removed: their account, sessions and connector key are deleted.");
+  return 0;
+}
+
 // ---- main --------------------------------------------------------------------------------------
 
 class UsageError extends Error {}
@@ -1122,8 +1443,23 @@ interface Options {
   out?: string;
   report?: string;
   "warm-up"?: string;
+  household?: string;
+  yes?: boolean;
   help?: boolean;
 }
+
+/** The commands that work on one household's data, and so take --household. */
+const HOUSEHOLD_COMMANDS = new Set([
+  "init",
+  "import",
+  "export",
+  "restore",
+  "check",
+  "rekey",
+  "members",
+  "invite",
+  "member",
+]);
 
 /** Runs the tool. Returns the exit code: 0 done, 1 failed, 2 wrong usage. */
 export async function main(
@@ -1168,6 +1504,8 @@ export async function main(
         out: { type: "string" },
         report: { type: "string" },
         "warm-up": { type: "string" },
+        household: { type: "string" },
+        yes: { type: "boolean" },
         help: { type: "boolean" },
       },
     }) as { values: Options; positionals: string[] };
@@ -1180,6 +1518,18 @@ export async function main(
   if (opts.help || command === undefined) {
     out(USAGE);
     return command === undefined && !opts.help ? 2 : 0;
+  }
+
+  // Refused before anything is sent: --household only means something to a household command.
+  if (opts.household !== undefined) {
+    if (!HOUSEHOLD_COMMANDS.has(command)) {
+      err(`--household is not used by ${printable(command)}.\n${USAGE}`);
+      return 2;
+    }
+    if (!ID_PATTERN.test(opts.household)) {
+      err(`--household must be a household id, as listed by the households command.\n${USAGE}`);
+      return 2;
+    }
   }
 
   let client: Client | undefined;
@@ -1202,18 +1552,26 @@ export async function main(
   try {
     switch (command) {
       case "init":
-        return await cmdInit(ctx, args);
+        return await cmdInit(ctx, args, opts);
       case "import":
         return await cmdImport(ctx, args, opts);
       case "export":
         if (args.length > 0) throw new UsageError("export takes no arguments");
         return await cmdExport(ctx, opts);
       case "restore":
-        return await cmdRestore(ctx, args);
+        return await cmdRestore(ctx, args, opts);
       case "check":
-        return await cmdCheck(ctx);
+        return await cmdCheckCommand(ctx, opts);
       case "rekey":
-        return await cmdRekey(ctx, args);
+        return await cmdRekey(ctx, args, opts);
+      case "households":
+        return await cmdHouseholds(ctx, args);
+      case "members":
+        return await cmdMembers(ctx, args, opts);
+      case "invite":
+        return await cmdInvite(ctx, args, opts);
+      case "member":
+        return await cmdMember(ctx, args, opts);
       case "end-sessions":
         return await cmdEndSessions(ctx, args);
       case "sign-in-code":

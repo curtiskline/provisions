@@ -1,11 +1,12 @@
 // POST /api/mcp: the Claude connector, a stateless remote MCP server over Streamable HTTP.
 //
-// Mounted before requireSession and exempt from csrfGuard, as /api/admin is: it takes an API key
+// Mounted before requireHousehold and exempt from csrfGuard, as /api/admin is: it takes an API key
 // (worker/connector-keys.ts), never a cookie, so there is no ambient credential a cross-site page
 // could ride on. Like the admin routes it decides by the RAW path.
 //
 //   any method but POST             405 { error: "method_not_allowed" }, Allow: POST (no stream, no session)
-//   no / malformed / unknown / revoked key, or an address no longer on the allow-list
+//   no / malformed / unknown / revoked key, an address the allow-list no longer permits, or an
+//   address with no account that is a member of a household
 //                                   401 { error: "unauthorized" }, WWW-Authenticate: Bearer, the same
 //                                   answer for every reason
 //   body over MAX_REQUEST_BYTES     413 { error: "too_large" }
@@ -26,7 +27,7 @@ import type { Context } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
 import { MAX_REQUEST_BYTES } from "../shared/limits.ts";
 import { authenticateKey } from "./connector-keys.ts";
-import { HOUSEHOLD_NAME } from "./household.ts";
+import { householdStub } from "./household-ref.ts";
 import { type AppEnv, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
 
@@ -98,7 +99,7 @@ export async function handleConnector(c: Context<AppEnv>): Promise<Response> {
 
   const lib = await import("@modelcontextprotocol/server");
   const { buildServer } = await import("./connector-server.ts");
-  const household = c.env.HOUSEHOLD.getByName(HOUSEHOLD_NAME);
+  const household = householdStub(c.env, holder.household);
   const deviceId = deviceIdFor(holder.hash);
   // A fresh server for every request: nothing is kept between calls.
   const factory = () =>

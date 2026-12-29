@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { isAllowed, parseAllowList } from "../../worker/allowlist.ts";
+import { isAllowed, listPermits, parseAllowList } from "../../worker/allowlist.ts";
 
 describe("allow-list", () => {
   const raw = " First@Example.com , second@example.com,, ";
@@ -25,5 +25,27 @@ describe("allow-list", () => {
     expect([...parseAllowList(raw)]).toEqual(["first@example.com", "second@example.com"]);
     expect(isAllowed(raw, undefined)).toBe(false);
     expect(isAllowed(raw, 42)).toBe(false);
+  });
+});
+
+describe("listPermits (the allow-list as a secondary gate)", () => {
+  test("a non-empty list permits exactly what isAllowed does", () => {
+    const raw = " First@Example.com ,second@example.com";
+    expect(listPermits(raw, "first@example.com")).toBe(true);
+    expect(listPermits(raw, "  SECOND@example.com ")).toBe(true);
+    expect(listPermits(raw, "third@example.com")).toBe(false);
+    expect(listPermits(raw, "first+x@example.com")).toBe(false);
+    expect(listPermits(raw, 42)).toBe(false);
+  });
+
+  test("an empty, blank or unset list permits everyone (membership decides)", () => {
+    for (const raw of ["", " , ,", undefined, null]) {
+      expect(listPermits(raw, "anyone@example.com")).toBe(true);
+    }
+  });
+
+  test("something that is not an address is never permitted", () => {
+    expect(listPermits("", undefined)).toBe(false);
+    expect(listPermits("a@example.com", null)).toBe(false);
   });
 });

@@ -34,6 +34,8 @@ const TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) =>
 ).join("");
 const URL_OK = "https://list.example.com";
 
+const serverHandlers = new WeakSet<Handler>();
+
 let root: string; // a scratch folder OUTSIDE the repository
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "provisions-cli-"));
@@ -44,6 +46,8 @@ afterEach(() => {
 
 interface Call {
   path: string;
+  /** The query string, such as "?household=household" (empty when there is none). */
+  query: string;
   body: Record<string, unknown>;
   init: RequestInit;
 }
@@ -57,11 +61,14 @@ interface RunOptions {
   repoRoot?: string;
   now?: Date;
   deps?: Partial<Deps>;
+  /** True when `handler` answers the households route itself; otherwise it is answered for it. */
+  handlesHouseholds?: boolean;
 }
 
 /** Runs the tool with a fake fetch and captured output. HOME and the XDG folders are inside `root`. */
 async function run(argv: string[], options: RunOptions = {}) {
   const calls: Call[] = [];
+  let handled = 0;
   let out = "";
   let err = "";
   const env = {
@@ -80,11 +87,21 @@ async function run(argv: string[], options: RunOptions = {}) {
     const url = new URL(String(input));
     const call: Call = {
       path: url.pathname,
+      query: url.search,
       body: JSON.parse(String(init?.body ?? "{}")),
       init: init ?? {},
     };
     calls.push(call);
-    const answer = await (options.handler ?? serverFor())(call, calls.length);
+    // A custom handler is about the data routes; the one-household answer is supplied for it, and
+    // `n` counts only the calls the handler sees.
+    const own =
+      options.handler === undefined ||
+      options.handlesHouseholds === true ||
+      serverHandlers.has(options.handler);
+    const answer =
+      !own && call.path === "/api/admin/households"
+        ? { body: { households: [HOUSEHOLD] } }
+        : await (options.handler ?? serverFor())(call, own ? calls.length : ++handled);
     return new Response(answer.raw ?? JSON.stringify(answer.body ?? {}), {
       status: answer.status ?? 200,
     });
@@ -123,6 +140,7 @@ const ROWS: ExportRows = {
   purchases: [{ id: "p1", itemId: "i1", date: "2026-01-02" }],
   stores: [{ id: "s1", name: "Corner Shop", nameStamp: stamp, removedStamp: null }],
 };
+const HOUSEHOLD = { id: "household", name: "Home", createdAt: 1_700_000_000_000, memberCount: 2 };
 const TABLES = ["items", "pointers", "adds", "purchases", "stores"] as const;
 
 /** A small fake deployment: every table in one page. */
@@ -133,6 +151,7 @@ function serverFor(
     wipePages?: number;
     /** A server from before stores: its export ends after purchases and has no stores page. */
     noStoresPage?: boolean;
+    households?: { id: string; name: string; createdAt: number; memberCount: number }[];
   } = {},
 ): Handler {
   const tables: readonly (typeof TABLES)[number][] = options.noStoresPage
@@ -140,8 +159,23 @@ function serverFor(
     : TABLES;
   let exportPage = 0;
   let wipeCalls = 0;
-  return ({ path, body }) => {
+  const handler: Handler = ({ path, body }) => {
     switch (path) {
+      case "/api/admin/households":
+        return { body: { households: options.households ?? [HOUSEHOLD] } };
+      case "/api/admin/members":
+        return {
+          body: {
+            members: [{ email: "owner@example.com", role: "owner", joinedAt: 1_700_000_000_000 }],
+            invitations: [],
+          },
+        };
+      case "/api/admin/invite":
+        return { body: { usable: true, listed: true, expiresAt: 1_700_600_000_000 } };
+      case "/api/admin/invite/cancel":
+        return { body: { cancelled: 1 } };
+      case "/api/admin/member/remove":
+        return { body: { removed: true } };
       case "/api/admin/status":
         return {
           body: { state: "ready", epoch: "e1", sequence: 5, hasData: options.hasData ?? false },
@@ -187,6 +221,8 @@ function serverFor(
         return { status: 404, body: { error: "not_found" } };
     }
   };
+  serverHandlers.add(handler);
+  return handler;
 }
 
 function repoLikeFolder(): string {
@@ -674,11 +710,13 @@ describe("import (real run)", () => {
     const result = await run(["import", file, "--timezone", "America/Denver"]);
     expect(result.code).toBe(0);
     const paths = result.calls.map((c) => c.path);
-    expect(paths[0]).toBe("/api/admin/import/begin");
-    expect(result.calls[0]?.body).toEqual({});
+    // The household is resolved first, once; then the original sequence follows.
+    expect(paths[0]).toBe("/api/admin/households");
+    expect(paths[1]).toBe("/api/admin/import/begin");
+    expect(result.calls[1]?.body).toEqual({});
     expect(paths.at(-1)).toBe("/api/admin/import/finish");
     const batches = result.calls.filter((c) => c.path === "/api/admin/import/batch");
-    expect(paths.slice(1, -1).every((p) => p === "/api/admin/import/batch")).toBe(true);
+    expect(paths.slice(2, -1).every((p) => p === "/api/admin/import/batch")).toBe(true);
     const planned = await planImport(SAMPLE, { timeZone: "America/Denver" });
     if (!planned.ok) throw new Error(planned.error);
     const sent = (name: string) =>
@@ -707,7 +745,10 @@ describe("import (real run)", () => {
     });
     expect(result.code).toBe(1);
     expect(result.err).toMatch(/--wipe/);
-    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/import/begin"]);
+    expect(result.calls.map((c) => c.path)).toEqual([
+      "/api/admin/households",
+      "/api/admin/import/begin",
+    ]);
   });
 
   test("a run that fails partway stops with an error; the same command run again completes", async () => {
@@ -908,7 +949,7 @@ describe("the small commands", () => {
     });
     expect(result.code).toBe(0);
     expect(result.out).toBe("Set up: the list is ready and empty.\n");
-    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/init"]);
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households", "/api/admin/init"]);
     expect(result.calls[0]?.init.method).toBe("POST");
   });
 
@@ -963,7 +1004,7 @@ describe("the small commands", () => {
     });
     expect(result.code).toBe(0);
     expect(result.out).toBe("Checked 12 items: 3 re-keyed.\n");
-    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/rekey"]);
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households", "/api/admin/rekey"]);
     expect(result.calls[0]?.init.method).toBe("POST");
   });
 
@@ -2033,7 +2074,10 @@ describe("an interrupted wipe", () => {
     expect(result.err).toMatch(
       /earlier wipe did not finish; run the same command again with --wipe/,
     );
-    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/import/begin"]);
+    expect(result.calls.map((c) => c.path)).toEqual([
+      "/api/admin/households",
+      "/api/admin/import/begin",
+    ]);
   });
 
   test("batch and finish refusals with wipe_incomplete give the same message", async () => {
@@ -2194,8 +2238,13 @@ describe("stores in the export, the restore and the wipe safety export", () => {
       expect(result.code).toBe(1);
       expect(result.err).toMatch(/server is older than this tool and cannot hold them/);
       expect(result.err).toMatch(/deploy the current version first/);
-      expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/export"]);
-      expect(result.calls[0]?.body).toEqual({ cursor: { table: "stores", after: "" } });
+      // The household is resolved first, then the one stores probe, and nothing else.
+      expect(result.calls.map((c) => c.path)).toEqual([
+        "/api/admin/households",
+        "/api/admin/export",
+      ]);
+      expect(result.calls[1]?.body).toEqual({ cursor: { table: "stores", after: "" } });
+      expect(result.calls[1]?.query).toBe("?household=household");
       expect(beyondProbe(result.calls)).toEqual([]);
       expect(existsSync(dataDir())).toBe(false);
     });
@@ -2334,7 +2383,759 @@ describe("stores in the export, the restore and the wipe safety export", () => {
     expect(result.out).toMatch(/store-malformed: 1 \(ids: s-bad\)/);
     expect(result.out).toMatch(/store-name-duplicate: 2 \(ids: s-a, s-b\)/);
     expect(result.out).toMatch(/store-row-limit: 1 \(ids: stores\)/);
-    const asked = result.calls.map((c) => (c.body.cursor as { phase: string }).phase);
+    const asked = result.calls
+      .filter((c) => c.path === "/api/admin/check")
+      .map((c) => (c.body.cursor as { phase: string }).phase);
     expect(asked).toEqual(phases);
+  });
+});
+
+// ---- households --------------------------------------------------------------------------------
+
+const HOME_QUERY = "?household=household";
+const households = (calls: Call[]) => calls.filter((c) => c.path === "/api/admin/households");
+const OTHER = { id: "second", name: "Cabin", createdAt: 1_700_100_000_000, memberCount: 1 };
+
+/** A check that takes three pages, to prove every page carries the household. */
+const pagedCheck: Handler = (call, n) => {
+  if (call.path === "/api/admin/households") return { body: { households: [HOUSEHOLD] } };
+  const phases = ["items", "keys", "pointers"];
+  const index = n - 2;
+  return {
+    body: {
+      phase: phases[index],
+      checked: 1,
+      counts: {},
+      ids: {},
+      next: index === 2 ? null : { phase: phases[index + 1], after: "" },
+    },
+  };
+};
+
+describe("the households command", () => {
+  test("prints one line per household, oldest first, and sends no household parameter", async () => {
+    const result = await run(["households"], {
+      handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(
+      "household  Home  created 2023-11-14  2 members\nsecond  Cabin  created 2023-11-16  1 members\n",
+    );
+    expect(result.calls.map((c) => [c.path, c.query])).toEqual([["/api/admin/households", ""]]);
+  });
+
+  test("says so when there are none", async () => {
+    const result = await run(["households"], { handler: serverFor({ households: [] }) });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe("No households.\n");
+  });
+
+  test("an answer of the wrong shape is refused, and a name is printed safely", async () => {
+    for (const body of [
+      {},
+      { households: [{ id: "bad id!", name: "x", createdAt: 1, memberCount: 1 }] },
+      { households: [{ id: "a", name: "x", createdAt: "no", memberCount: 1 }] },
+      { households: [{ id: "a", name: 5, createdAt: 1, memberCount: 1 }] },
+      { households: [{ id: "a", name: "x", createdAt: 1, memberCount: -1 }] },
+    ]) {
+      const result = await run(["households"], {
+        handler: () => ({ body }),
+        handlesHouseholds: true,
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/unexpected answer to a households request/);
+    }
+    const hostile = await run(["households"], {
+      handlesHouseholds: true,
+      handler: () => ({
+        body: { households: [{ ...HOUSEHOLD, name: "Home\u001b]52;c;eA==\u0007" }] },
+      }),
+    });
+    expect(hostile.out).not.toContain("\u001b");
+    expect(hostile.out).toContain("Home?]52;c;eA==?");
+  });
+});
+
+/** A named household is still checked against the server first: one unscoped `households` probe. */
+function afterProbe(calls: Call[]): Call[] {
+  expect(calls[0]?.path).toBe("/api/admin/households");
+  expect(calls[0]?.query).toBe("");
+  return calls.slice(1);
+}
+
+describe("choosing the household", () => {
+  test("a command resolves the only household once, and every request carries it", async () => {
+    const result = await run(["export"]);
+    expect(result.code).toBe(0);
+    expect(households(result.calls)).toHaveLength(1);
+    expect(result.calls[0]?.path).toBe("/api/admin/households");
+    expect(result.calls[0]?.query).toBe("");
+    const rest = result.calls.slice(1);
+    expect(rest.map((c) => c.path)).toEqual(
+      ["items", "pointers", "adds", "purchases", "stores"].map(() => "/api/admin/export"),
+    );
+    expect(rest.every((c) => c.query === HOME_QUERY)).toBe(true);
+  });
+
+  test("--household is used as given (after one probe that it exists on this server) on every request of a multi-page export", async () => {
+    const result = await run(["export", "--household", "second"], {
+      handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
+    });
+    expect(result.code).toBe(0);
+    const rest = afterProbe(result.calls);
+    expect(rest).toHaveLength(5);
+    expect(rest.every((c) => c.query === "?household=second")).toBe(true);
+  });
+
+  test("a multi-page check resolves once and sends the household on every page", async () => {
+    const result = await run(["check"], { handler: pagedCheck, handlesHouseholds: true });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Checked 3 rows/);
+    expect(households(result.calls)).toHaveLength(1);
+    const pages = result.calls.filter((c) => c.path === "/api/admin/check");
+    expect(pages).toHaveLength(3);
+    expect(pages.every((c) => c.query === HOME_QUERY)).toBe(true);
+  });
+
+  test("import --wipe: the status, safety export, wipe calls, batches and finish all carry it, resolved once", async () => {
+    const file = copyFixtureOutside();
+    const result = await run(["import", file, "--wipe", "--household", "second"], {
+      handler: serverFor({ hasData: true, wipePages: 3, households: [HOUSEHOLD, OTHER] }),
+    });
+    expect(result.code).toBe(0);
+    const sent = afterProbe(result.calls);
+    const paths = new Set(sent.map((c) => c.path));
+    for (const path of [
+      "/api/admin/status",
+      "/api/admin/export",
+      "/api/admin/import/begin",
+      "/api/admin/import/batch",
+      "/api/admin/import/finish",
+    ]) {
+      expect(paths.has(path), path).toBe(true);
+    }
+    expect(sent.filter((c) => c.path === "/api/admin/import/begin")).toHaveLength(3);
+    expect(sent.every((c) => c.query === "?household=second")).toBe(true);
+  });
+
+  test("import --wipe without --household resolves exactly once", async () => {
+    const result = await run(["import", copyFixtureOutside(), "--wipe"], {
+      handler: serverFor({ hasData: true }),
+    });
+    expect(result.code).toBe(0);
+    expect(households(result.calls)).toHaveLength(1);
+    expect(result.calls[0]?.path).toBe("/api/admin/households");
+    expect(result.calls.slice(1).every((c) => c.query === HOME_QUERY)).toBe(true);
+  });
+
+  test("restore: the safety export, wipe, batches, finish and the final check all carry it, resolved once", async () => {
+    const file = exportFileIn(root);
+    const result = await run(["restore", file], { handler: serverFor({ hasData: true }) });
+    expect(result.code).toBe(0);
+    expect(households(result.calls)).toHaveLength(1);
+    const paths = result.calls.map((c) => c.path);
+    expect(paths.at(-1)).toBe("/api/admin/check");
+    expect(paths).toContain("/api/admin/export");
+    expect(paths).toContain("/api/admin/import/begin");
+    expect(result.calls.slice(1).every((c) => c.query === HOME_QUERY)).toBe(true);
+    const named = await run(["restore", file, "--household", "second"], {
+      handler: serverFor({ hasData: true, households: [HOUSEHOLD, OTHER] }),
+    });
+    expect(named.code).toBe(0);
+    const namedSent = afterProbe(named.calls);
+    expect(namedSent.length).toBeGreaterThan(4);
+    expect(namedSent.every((c) => c.query === "?household=second")).toBe(true);
+  });
+
+  test("init, rekey and check take the household too", async () => {
+    for (const command of ["init", "rekey", "check"]) {
+      const result = await run([command, "--household", "second"], {
+        handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
+      });
+      const sent = afterProbe(result.calls);
+      expect(sent, command).toHaveLength(1);
+      expect(sent[0]?.query, command).toBe("?household=second");
+    }
+  });
+
+  test("no household at all: the message says to set ALLOWED_EMAILS, and nothing else is sent", async () => {
+    const result = await run(["check"], { handler: serverFor({ households: [] }) });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("There is no household yet. Set ALLOWED_EMAILS");
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households"]);
+  });
+
+  test("several households: lists each id and name, says to pass --household, and sends nothing else", async () => {
+    const result = await run(["export"], {
+      handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("--household <id>");
+    expect(result.err).toContain("household  Home");
+    expect(result.err).toContain("second  Cabin");
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households"]);
+    const bad = await run(["export"], {
+      handler: () => ({ body: { households: [{ ...HOUSEHOLD, id: "x y" }, OTHER] } }),
+      handlesHouseholds: true,
+    });
+    expect(bad.code).toBe(1);
+    expect(bad.err).toMatch(/unexpected answer to a households request/);
+  });
+
+  test("a 404 no_household from a route prints the no-household message", async () => {
+    for (const argv of [["init"], ["rekey"], ["import", copyFixtureOutside()]]) {
+      const result = await run(argv, {
+        handler: ({ path }) =>
+          path === "/api/admin/init" ||
+          path === "/api/admin/rekey" ||
+          path === "/api/admin/import/begin"
+            ? { status: 404, body: { error: "no_household" } }
+            : {},
+      });
+      expect(result.code, argv[0]).toBe(1);
+      expect(result.err, argv[0]).toContain("There is no household yet. Set ALLOWED_EMAILS");
+    }
+  });
+
+  test("a bad --household id sends nothing and is a usage error", async () => {
+    for (const bad of ["a b", "x/y", "", "a".repeat(65), "id?x=1", "é"]) {
+      for (const argv of [
+        ["export"],
+        ["check"],
+        ["init"],
+        ["rekey"],
+        ["members"],
+        ["invite", "a@example.com"],
+        ["member", "remove", "a@example.com", "--yes"],
+        ["import", copyFixtureOutside()],
+        ["restore", exportFileIn(root)],
+      ]) {
+        const result = await run([...argv, "--household", bad]);
+        expect(result.code, `${argv[0]} ${bad}`).toBe(2);
+        expect(result.calls, `${argv[0]} ${bad}`).toEqual([]);
+      }
+    }
+  });
+
+  test("--household on a deployment-wide command is a usage error and sends nothing", async () => {
+    for (const argv of [
+      ["end-sessions", "a@example.com"],
+      ["sign-in-code", "a@example.com"],
+      ["connector-key", "list"],
+      ["connector-key", "create", "a@example.com"],
+      ["households"],
+    ]) {
+      const result = await run([...argv, "--household", "household"]);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+  });
+
+  test("deployment-wide commands never send the parameter", async () => {
+    for (const argv of [
+      ["end-sessions", "a@example.com"],
+      ["sign-in-code", "a@example.com"],
+      ["connector-key", "list"],
+      ["connector-key", "revoke", "a@example.com"],
+    ]) {
+      const result = await run(argv, { handler: () => ({ body: { keys: [], revoked: true } }) });
+      expect(result.calls.length, argv.join(" ")).toBeGreaterThan(0);
+      expect(
+        result.calls.every((c) => c.query === ""),
+        argv.join(" "),
+      ).toBe(true);
+    }
+  });
+
+  test("import --dry-run sends nothing and does not resolve, with or without --household", async () => {
+    const file = copyFixtureOutside();
+    for (const extra of [[], ["--household", "second"]]) {
+      const result = await run(["import", file, "--dry-run", ...extra], {
+        env: { PROVISIONS_ADMIN_TOKEN: undefined, PROVISIONS_URL: undefined },
+        fetchThrows: new Error("the network must not be touched"),
+      });
+      expect(result.code).toBe(0);
+      expect(result.calls).toEqual([]);
+    }
+  });
+
+  test("the token is read lazily and is still scrubbed through the scoped client", async () => {
+    const result = await run(["export"], {
+      handler: () => ({ status: 400, body: { error: TOKEN } }),
+      handlesHouseholds: true,
+    });
+    expect(result.code).toBe(1);
+    expect(result.all).not.toContain(TOKEN);
+    const none = await run(["export", "--household", "second"], {
+      env: { PROVISIONS_ADMIN_TOKEN: undefined },
+    });
+    expect(none.code).toBe(1);
+    expect(none.calls).toEqual([]);
+  });
+});
+
+// ---- members, invitations -----------------------------------------------------------------------
+
+describe("the members command", () => {
+  test("lists members and pending invitations with dates, and 'never' for no expiry", async () => {
+    const result = await run(["members", "--household", "second"], {
+      handler: ({ path }) =>
+        path === "/api/admin/members"
+          ? {
+              body: {
+                members: [
+                  { email: "owner@example.com", role: "owner", joinedAt: 1_700_000_000_000 },
+                  { email: "kid@example.com", role: "member", joinedAt: 1_700_100_000_000 },
+                ],
+                invitations: [
+                  { email: "new@example.com", createdAt: 1_700_200_000_000, expiresAt: null },
+                  {
+                    email: "later@example.com",
+                    createdAt: 1_700_200_000_000,
+                    expiresAt: 1_700_800_000_000,
+                  },
+                ],
+              },
+            }
+          : {},
+    });
+    expect(result.code).toBe(0);
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.query).toBe("?household=second");
+    expect(sent[0]?.body).toEqual({});
+    expect(result.out).toContain("owner@example.com  owner  joined 2023-11-14");
+    expect(result.out).toContain("kid@example.com  member  joined 2023-11-16");
+    expect(result.out).toContain("new@example.com  invited 2023-11-17  expires never");
+    expect(result.out).toContain("later@example.com  invited 2023-11-17  expires 2023-11-24");
+    expect(result.out).not.toContain("No pending invitations.");
+  });
+
+  test("says when there are no pending invitations, and resolves the only household", async () => {
+    const result = await run(["members"]);
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("owner@example.com  owner");
+    expect(result.out).toContain("No pending invitations.");
+    expect(result.calls.map((c) => [c.path, c.query])).toEqual([
+      ["/api/admin/households", ""],
+      ["/api/admin/members", HOME_QUERY],
+    ]);
+  });
+
+  test("a malformed answer is refused, and takes no arguments", async () => {
+    for (const body of [
+      {},
+      { members: [], invitations: 3 },
+      { members: [{ email: "a@example.com", role: "boss", joinedAt: 1 }], invitations: [] },
+      { members: [{ email: "a@example.com", role: "owner", joinedAt: "x" }], invitations: [] },
+      {
+        members: [],
+        invitations: [{ email: "a@example.com", createdAt: 1, expiresAt: "soon" }],
+      },
+    ]) {
+      const result = await run(["members"], {
+        handler: ({ path }) => (path === "/api/admin/members" ? { body } : {}),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(/unexpected answer to a members request/);
+    }
+    expect((await run(["members", "extra"])).code).toBe(2);
+  });
+});
+
+describe("the invite command", () => {
+  const usable = (expiresAt: number | null) => (call: Call) =>
+    call.path === "/api/admin/invite" ? { body: { usable: true, listed: true, expiresAt } } : {};
+
+  test("says NO email is sent, that the person signs in with a code, and exits 0 when usable", async () => {
+    const result = await run(["invite", "new@example.com", "--household", "second"], {
+      handler: usable(1_700_600_000_000),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/No email is sent/);
+    expect(result.out).toMatch(/sign in with a code/);
+    expect(result.out).toContain("usable");
+    expect(result.out).toContain("2023-11-21");
+    expect(result.all).not.toContain("new@example.com");
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ email: "new@example.com" });
+    expect(sent[0]?.query).toBe("?household=second");
+  });
+
+  test("a usable invitation that never expires says never", async () => {
+    const result = await run(["invite", "new@example.com"], { handler: usable(null) });
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("never");
+  });
+
+  test("a void invitation says why that can be, and exits 0 (it is not an error)", async () => {
+    const result = await run(["invite", "new@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite"
+          ? { body: { usable: false, listed: true, expiresAt: null } }
+          : {},
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/No email is sent/);
+    expect(result.out).toMatch(/void/);
+    expect(result.out).toMatch(/already a member/);
+    expect(result.out).toMatch(/already invited elsewhere/);
+    expect(result.all).not.toContain("new@example.com");
+  });
+
+  test("is never retried, even when the server fails", async () => {
+    const result = await run(["invite", "new@example.com"], {
+      handler: (call) => (call.path === "/api/admin/invite" ? { status: 503, body: {} } : {}),
+    });
+    expect(result.code).toBe(1);
+    expect(result.calls.filter((c) => c.path === "/api/admin/invite")).toHaveLength(1);
+  });
+
+  test("the daily limit, a bad address and no household each get a clear message", async () => {
+    const answer = (status: number, error: string) => (call: Call) =>
+      call.path === "/api/admin/invite" ? { status, body: { error } } : {};
+    const limit = await run(["invite", "a@example.com"], { handler: answer(409, "limit") });
+    expect(limit.code).toBe(1);
+    expect(limit.err).toMatch(/daily limit/);
+    const bad = await run(["invite", "a@example.com"], { handler: answer(400, "bad_request") });
+    expect(bad.code).toBe(1);
+    expect(bad.err).toMatch(/cannot be invited|can be invited/);
+    const none = await run(["invite", "a@example.com"], { handler: answer(404, "no_household") });
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("There is no household yet. Set ALLOWED_EMAILS");
+    for (const result of [limit, bad, none]) expect(result.all).not.toContain("a@example.com");
+  });
+
+  test("needs exactly one address, and an answer of the wrong shape is refused", async () => {
+    for (const argv of [
+      ["invite"],
+      ["invite", "nobody"],
+      ["invite", "a@example.com", "b@example.com"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+    const odd = await run(["invite", "a@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite" ? { body: { usable: "yes", expiresAt: 1 } } : {},
+    });
+    expect(odd.code).toBe(1);
+    expect(odd.err).toMatch(/unexpected answer to an invite request/);
+  });
+});
+
+describe("the member remove command", () => {
+  test("without --yes it sends nothing, exits 2 and says to add --yes", async () => {
+    const result = await run(["member", "remove", "kid@example.com"]);
+    expect(result.code).toBe(2);
+    expect(result.calls).toEqual([]);
+    expect(result.err).toMatch(/--yes/);
+    expect(result.all).not.toContain("kid@example.com");
+  });
+
+  test("with --yes it removes, says what is deleted, and carries the household", async () => {
+    const result = await run(
+      ["member", "remove", "kid@example.com", "--yes", "--household", "second"],
+      {
+        handler: (call) =>
+          call.path === "/api/admin/member/remove" ? { body: { removed: true } } : {},
+      },
+    );
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/account, sessions and connector key/);
+    expect(result.all).not.toContain("kid@example.com");
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ email: "kid@example.com" });
+    expect(sent[0]?.query).toBe("?household=second");
+  });
+
+  test("resolves the only household first when none is given", async () => {
+    const result = await run(["member", "remove", "kid@example.com", "--yes"]);
+    expect(result.code).toBe(0);
+    expect(result.calls.map((c) => [c.path, c.query])).toEqual([
+      ["/api/admin/households", ""],
+      ["/api/admin/member/remove", HOME_QUERY],
+    ]);
+  });
+
+  test("not_a_member says that address is not a member of that household; no_household says so too", async () => {
+    const notMember = await run(["member", "remove", "kid@example.com", "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/member/remove"
+          ? { status: 404, body: { error: "not_a_member" } }
+          : {},
+    });
+    expect(notMember.code).toBe(1);
+    expect(notMember.out).toContain("That address is not a member of that household.");
+    expect(notMember.all).not.toContain("kid@example.com");
+    const none = await run(["member", "remove", "kid@example.com", "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/member/remove"
+          ? { status: 404, body: { error: "no_household" } }
+          : {},
+    });
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("There is no household yet.");
+  });
+
+  test("is not retried, and needs the remove word and one address", async () => {
+    const failed = await run(["member", "remove", "kid@example.com", "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/member/remove" ? { status: 503, body: {} } : {},
+    });
+    expect(failed.code).toBe(1);
+    expect(failed.calls.filter((c) => c.path === "/api/admin/member/remove")).toHaveLength(1);
+    for (const argv of [
+      ["member"],
+      ["member", "add", "a@example.com"],
+      ["member", "remove", "--yes"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+  });
+});
+
+describe("sign-in-code and connector-key create for an address that is not a member", () => {
+  test("say so without echoing the address, and exit 1", async () => {
+    const refuse = () => ({ status: 403, body: { error: "not_listed" } });
+    const code = await run(["sign-in-code", "who@example.com"], { handler: refuse });
+    expect(code.code).toBe(1);
+    expect(code.out).toContain("not a member of a household, or has no invitation");
+    expect(code.out).toContain("no code was made");
+    expect(code.all).not.toContain("who@example.com");
+    const key = await run(["connector-key", "create", "who@example.com"], { handler: refuse });
+    expect(key.code).toBe(1);
+    expect(key.out).toContain("not a member of a household, or has no invitation");
+    expect(key.out).toContain("no key was made");
+    expect(key.all).not.toContain("who@example.com");
+  });
+});
+
+describe("the usage text", () => {
+  test("lists the household commands, --household and --yes", async () => {
+    const result = await run(["--help"]);
+    expect(result.code).toBe(0);
+    for (const word of [
+      "households",
+      "members",
+      "invite",
+      "member remove",
+      "--yes",
+      "--household",
+    ]) {
+      expect(result.out, word).toContain(word);
+    }
+    expect(result.out).toMatch(/only household/);
+    expect(result.out).toMatch(/NO email is sent/);
+  });
+});
+
+describe("the allow-list as a gate: members, invite and invite cancel", () => {
+  const members = (listed: (boolean | undefined)[]) => (call: Call) =>
+    call.path === "/api/admin/members"
+      ? {
+          body: {
+            members: [
+              {
+                email: "a@example.com",
+                role: "owner",
+                joinedAt: 1_700_000_000_000,
+                ...flag(listed[0]),
+              },
+              {
+                email: "b@example.com",
+                role: "member",
+                joinedAt: 1_700_000_000_000,
+                ...flag(listed[1]),
+              },
+            ],
+            invitations: [
+              {
+                email: "c@example.com",
+                createdAt: 1_700_000_000_000,
+                expiresAt: null,
+                ...flag(listed[2]),
+              },
+            ],
+          },
+        }
+      : {};
+  const flag = (value: boolean | undefined) => (value === undefined ? {} : { listed: value });
+
+  test("members marks the people and invitations the list blocks and ends with a warning", async () => {
+    const result = await run(["members"], { handler: members([true, false, false]) });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/b@example.com .*NOT ON ALLOWED_EMAILS/);
+    expect(result.out).toMatch(/c@example.com .*NOT ON ALLOWED_EMAILS/);
+    expect(result.out).not.toMatch(/a@example.com .*NOT ON/);
+    expect(result.out).toMatch(/WARNING: 2 of these are not on ALLOWED_EMAILS/);
+    expect(result.out).toMatch(/member remove/);
+    expect(result.out).toMatch(/invite cancel/);
+  });
+
+  test("members with no list (no field) or everyone listed prints no warning", async () => {
+    for (const listed of [
+      [undefined, undefined, undefined],
+      [true, true, true],
+    ]) {
+      const result = await run(["members"], { handler: members(listed) });
+      expect(result.code).toBe(0);
+      expect(result.out).not.toMatch(/NOT ON|WARNING/);
+    }
+  });
+
+  test("invite warns when the address is not on the list, and a void one is exit 0", async () => {
+    const result = await run(["invite", "new@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite"
+          ? { body: { usable: true, listed: false, expiresAt: 1_700_600_000_000 } }
+          : {},
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/WARNING: that address is not on ALLOWED_EMAILS/);
+    expect(result.out).toMatch(/cannot sign in until/);
+    const voided = await run(["invite", "new@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite"
+          ? { body: { usable: false, listed: false, expiresAt: null } }
+          : {},
+    });
+    expect(voided.code).toBe(0);
+    expect(voided.out).toMatch(/void/);
+    expect(voided.all).not.toContain("new@example.com");
+  });
+
+  test("invite cancel needs --yes (nothing sent without it), sends the household, and reports the count", async () => {
+    const refused = await run(["invite", "cancel", "new@example.com"]);
+    expect(refused.code).toBe(2);
+    expect(refused.calls).toEqual([]);
+    const result = await run([
+      "invite",
+      "cancel",
+      "new@example.com",
+      "--yes",
+      "--household",
+      "second",
+    ]);
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/Cancelled 1 pending invitation/);
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.path).toBe("/api/admin/invite/cancel");
+    expect(sent[0]?.query).toBe("?household=second");
+    expect(sent[0]?.body).toEqual({ email: "new@example.com" });
+    expect(result.all).not.toContain("new@example.com");
+  });
+
+  test("invite cancel: not_invited is said plainly and exits 1", async () => {
+    const result = await run(["invite", "cancel", "new@example.com", "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite/cancel"
+          ? { status: 404, body: { error: "not_invited" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/no pending invitation/);
+  });
+});
+
+describe("a server from before households", () => {
+  /** An old server: it has no `households` route (a plain 404), and answers the rest as before. */
+  const old =
+    (inner: Handler = serverFor({ hasData: false })): Handler =>
+    (call, n) =>
+      call.path === "/api/admin/households" ||
+      [
+        "/api/admin/members",
+        "/api/admin/invite",
+        "/api/admin/invite/cancel",
+        "/api/admin/member/remove",
+      ].includes(call.path)
+        ? { status: 404, body: { error: "not_found" } }
+        : inner(call, n);
+
+  test("export, check and init go on without a household: no household parameter on any request", async () => {
+    for (const argv of [["export"], ["check"], ["init"]]) {
+      const inner: Handler = (call, n) =>
+        call.path === "/api/admin/init"
+          ? { body: { state: "ready", created: false } }
+          : serverFor({ hasData: false })(call, n);
+      const result = await run(argv, { handler: old(inner), handlesHouseholds: true });
+      expect(result.code, argv[0]).toBe(0);
+      expect(result.calls[0]?.path).toBe("/api/admin/households");
+      expect(result.calls.slice(1).length).toBeGreaterThan(0);
+      expect(
+        result.calls.every((c) => c.query === ""),
+        argv[0],
+      ).toBe(true);
+      expect(result.all).not.toMatch(/no admin routes/);
+    }
+  });
+
+  test("the commands that only exist on a new server say the server is older than the tool", async () => {
+    for (const argv of [
+      ["households"],
+      ["members"],
+      ["invite", "a@example.com"],
+      ["invite", "cancel", "a@example.com", "--yes"],
+      ["member", "remove", "a@example.com", "--yes"],
+    ]) {
+      const result = await run(argv, { handler: old(), handlesHouseholds: true });
+      expect(result.code, argv.join(" ")).toBe(1);
+      expect(result.err, argv.join(" ")).toMatch(/older than this tool/);
+      expect(result.err).not.toMatch(/no admin routes/);
+    }
+  });
+
+  test("--household against an old server stops after the one probe: nothing is wiped or sent", async () => {
+    const file = exportFileIn(root);
+    for (const argv of [
+      ["restore", file, "--household", "second"],
+      ["import", copyFixtureOutside(), "--wipe", "--household", "second"],
+      ["init", "--household", "second"],
+      ["export", "--household", "second"],
+    ]) {
+      const result = await run(argv, { handler: old(), handlesHouseholds: true });
+      expect(result.code, argv[0]).not.toBe(0);
+      expect(
+        result.calls.map((c) => c.path),
+        argv[0],
+      ).toEqual(["/api/admin/households"]);
+      expect(result.err, argv[0]).toMatch(/older than this tool/);
+      expect(result.err, argv[0]).toMatch(/without --household/);
+    }
+  });
+
+  test("a 401 or a no_household 404 from the households call is NOT taken for an old server", async () => {
+    const unauthorized = await run(["export"], {
+      handler: () => ({ status: 401, body: {} }),
+      handlesHouseholds: true,
+    });
+    expect(unauthorized.code).toBe(1);
+    expect(unauthorized.err).toMatch(/refused the admin token/);
+    expect(unauthorized.calls).toHaveLength(1);
+    const none = await run(["export"], {
+      handler: () => ({ status: 404, body: { error: "no_household" } }),
+      handlesHouseholds: true,
+    });
+    expect(none.code).toBe(1);
+    expect(none.calls).toHaveLength(1);
+  });
+});
+
+describe("no_household when --household was named", () => {
+  test("says there is no household with that id and points at the households command", async () => {
+    const result = await run(["export", "--household", "ghost"], {
+      handler: () => ({ status: 404, body: { error: "no_household" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/no household with that id/);
+    expect(result.err).toMatch(/households command/);
+    expect(result.err).not.toMatch(/no household yet/);
   });
 });

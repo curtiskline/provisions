@@ -15,7 +15,7 @@ import { authenticateKey, hashKey } from "../../worker/connector-keys.ts";
 import { type AddResult as Reported, settleResults } from "../../worker/household-connector.ts";
 import app from "../../worker/index.ts";
 import { op } from "../shared/op-helpers.ts";
-import { admin, adminJson, runCheck, TOKEN } from "./admin-helpers.ts";
+import { admin, adminJson, becomeMember, runCheck, TOKEN } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -60,6 +60,8 @@ function workerFetch(
 }
 
 async function makeKey(email = LISTED): Promise<string> {
+  // A key is only made for a member, so the address signs in first (as a person would).
+  await becomeMember(email);
   const { key } = await adminJson<{ key: string }>("/connector-key/create", { email });
   return key;
 }
@@ -282,6 +284,7 @@ describe("who may call /api/mcp", () => {
 
 describe("connector keys", () => {
   test("create makes a key of the right shape and stores only its hash", async () => {
+    await becomeMember();
     const res = await admin("/connector-key/create", { email: ` ${LISTED.toUpperCase()} ` });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { key: string; email: string; replaced: boolean };
