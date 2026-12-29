@@ -92,6 +92,7 @@ describe("the review sheet", () => {
     await pasteInto(m.el, "flour\n2 cups flour\n1 onion\n2 onions\nmilk");
     expect(rows(m.el)).toHaveLength(3);
     await click(button(dialogOf(m.el) as HTMLElement, "Add 3 items"));
+    await settleUntil(() => announced(m.el).includes("Added 3 items"));
     expect(dialogOf(m.el)).toBeNull();
     expect(announced(m.el)).toContain("Added 3 items");
     const notes = Object.fromEntries(store.getList().map((l) => [l.name, l.note]));

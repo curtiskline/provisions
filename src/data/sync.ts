@@ -7,6 +7,11 @@
 //    coalesce into exactly one follow-up) and across tabs (Web Locks, `ifAvailable`).
 //  - After a merge that changed something and reached disk, other tabs are told over a
 //    BroadcastChannel and reload from disk. A tab that reloaded does not announce.
+//  - The phone is bound to one household (the store records which). Every request names it; the
+//    server answers "wrong-household" with the caller's own when it is not theirs, and then the
+//    phone binds (it had none) or starts over (it held another household's data). A response is
+//    only applied if the phone is still bound to the household it was asked under. A tab that
+//    changes the household tells the others, which stop, reload from disk and start again.
 //  - Every answer is classified (classifyResponse). Only a JSON 401 `{ "error": "unauthorized" }`
 //    pauses sync for sign-in; our own server's refusals are "server problem"; everything else
 //    (network error, timeout, redirect, HTML, unknown JSON, other status) is "offline". In every
@@ -14,13 +19,25 @@
 //
 // Everything outside the page is injected (SyncEnvironment) so tests use fakes and never sleep.
 
-import { buildRequest, type MergeResult, mergeResponse } from "../../shared/client-merge.ts";
+import {
+  buildRequest,
+  type HouseholdChange,
+  type MergeResult,
+  mergeResponse,
+} from "../../shared/client-merge.ts";
+import { isHouseholdId } from "../../shared/household-rules.ts";
 import {
   MAX_OPERATIONS_PER_REQUEST,
   MAX_PAGE_SIZE,
   MAX_REQUEST_BYTES,
 } from "../../shared/limits.ts";
-import type { ServerProblemReason, SyncOk, SyncResponse } from "../../shared/protocol.ts";
+import type {
+  ServerProblemReason,
+  SyncOk,
+  SyncRequest,
+  SyncResponse,
+  WrongHousehold,
+} from "../../shared/protocol.ts";
 import { StoreError } from "./db.ts";
 import type { LocalStore } from "./store.ts";
 
@@ -56,6 +73,8 @@ function asSyncResponse(value: unknown): SyncResponse | null {
         : null;
     case "epoch-changed":
       return typeof value.epoch === "string" ? (value as unknown as SyncResponse) : null;
+    case "wrong-household":
+      return isHouseholdId(value.householdId) ? (value as unknown as SyncResponse) : null;
     case "update-required":
       return isCount(value.minProtocol) ? (value as unknown as SyncResponse) : null;
     case "server-problem":
@@ -303,6 +322,20 @@ export class SyncEngine {
   private maxBodyBytes = MAX_REQUEST_BYTES;
   /** How many operations the last refused request carried; a repeat at that size is a loop. */
   private lastRefusedCount = Number.POSITIVE_INFINITY;
+  /**
+   * How many "wrong-household" answers came in a row, with no answer of any other kind between.
+   * The third in a row (or one naming the household the request already carried) is a loop, not a
+   * reason to delete everything again; the count starts afresh after that, so a retry is never stuck.
+   */
+  private wrongRun = 0;
+  /**
+   * How many times the guard tripped since the last "ok" answer. Only an "ok" resets it (not
+   * succeed(), not another answer kind, not a trip), so a server that keeps flipping is waited for
+   * longer and longer, up to the backoff cap, instead of being wiped for twice every few seconds.
+   */
+  private tripCount = 0;
+  private stopCount = 0;
+  private householdListener: (() => void) | null = null;
 
   private chain: Promise<void> | null = null;
   /** The running chain was started by the timer while the flag says offline. */
@@ -384,6 +417,7 @@ export class SyncEngine {
    */
   async stop(): Promise<void> {
     this.running = false;
+    this.stopCount += 1;
     this.clearPoll();
     this.clearDebounce();
     for (const unsubscribe of this.unsubscribers) unsubscribe();
@@ -542,11 +576,8 @@ export class SyncEngine {
     }, this.timing.debounceMs);
   }
 
-  private backoff(): number {
-    const nominal = Math.min(
-      this.timing.backoffCapMs,
-      this.timing.backoffBaseMs * 2 ** (this.failures - 1),
-    );
+  private backoff(exponent = this.failures - 1): number {
+    const nominal = Math.min(this.timing.backoffCapMs, this.timing.backoffBaseMs * 2 ** exponent);
     return Math.round(nominal * (0.75 + 0.25 * this.env.random()));
   }
 
@@ -610,8 +641,82 @@ export class SyncEngine {
 
   /** Another tab merged: read what it wrote. Serialised; never announces. */
   private onRemote(data: unknown): void {
-    if (!isRecord(data) || data.type !== "synced" || data.from === this.tabId) return;
-    this.reload();
+    if (!isRecord(data) || data.from === this.tabId) return;
+    if (data.type === "synced") this.reload();
+    else if (data.type === "household-changed") this.restartAfterHouseholdChange();
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  /** Called whenever this tab changed the phone's household (the session controller tells other tabs). */
+  onHouseholdChange(listener: () => void): void {
+    this.householdListener = listener;
+  }
+
+  /**
+   * Another tab changed the household and this engine is not running (so it heard nothing on the
+   * sync channel): still read the disk, so the old household's rows do not stay in memory.
+   */
+  async reloadAfterHouseholdChange(): Promise<void> {
+    if (this.running) return;
+    const snap = this.store.getSnapshot();
+    if (snap.error !== null || snap.phase === "opening") return;
+    try {
+      await this.store.reloadFromDisk();
+    } catch (error) {
+      if (!(error instanceof StoreError)) this.unexpected();
+    }
+  }
+
+  private restarting: Promise<void> | null = null;
+
+  /**
+   * Another tab bound or rebound the database: stop, read what it wrote, start again. Nothing this
+   * tab holds in memory about the old household is sent after this point.
+   */
+  private restartAfterHouseholdChange(): void {
+    if (this.restarting !== null || !this.running) return;
+    this.restarting = (async () => {
+      // Anyone else who stops the engine meanwhile (a sign-out) means it must stay stopped: only the
+      // one stop made here is expected.
+      const mine = this.stopCount + 1;
+      await this.stop();
+      const usable = () => {
+        const snap = this.store.getSnapshot();
+        return this.stopCount === mine && snap.error === null && snap.phase !== "opening";
+      };
+      if (!usable()) return;
+      try {
+        await this.store.reloadFromDisk();
+      } catch (error) {
+        if (error instanceof StoreError) this.setStoreError(error);
+        else this.unexpected();
+      }
+      if (!usable()) return;
+      this.wrongRun = 0;
+      this.lastQueueLength = this.store.getSnapshot().queueLength;
+      this.start();
+    })().finally(() => {
+      this.restarting = null;
+    });
+  }
+
+  /**
+   * The session answer named the caller's household. Binds or rebinds the phone (see
+   * LocalStore.learnHousehold), tells the other tabs when that changed anything, and syncs. Nothing
+   * is sent in between: a round re-reads the queue after the store settles.
+   */
+  async learnHousehold(householdId: string): Promise<HouseholdChange> {
+    const change = await this.store.learnHousehold(householdId);
+    if (change !== "same") {
+      this.announceHouseholdChange();
+      this.lastQueueLength = this.store.getSnapshot().queueLength;
+      this.emit();
+      void this.syncNow();
+    }
+    return change;
   }
 
   /** Re-read the database (serialised with other reloads and with rounds). Never announces. */
@@ -641,6 +746,18 @@ export class SyncEngine {
     }
   }
 
+  private announceHouseholdChange(): void {
+    this.householdListener?.();
+    // Before start() there is no channel yet: use one just for this message.
+    const channel = this.channel ?? this.env.createChannel(`${this.scope}-sync`);
+    try {
+      channel?.postMessage({ type: "household-changed", from: this.tabId });
+    } catch {
+      // other tabs then find out from the server's answer, or when they next read the disk
+    }
+    if (channel !== this.channel) channel?.close();
+  }
+
   private unexpected(): void {
     console.error("sync.unexpected");
   }
@@ -650,6 +767,7 @@ export class SyncEngine {
   private async runChain(): Promise<void> {
     await Promise.resolve();
     let epochContinues = 0;
+    let householdContinues = 0;
     try {
       do {
         this.rerun = false;
@@ -661,6 +779,7 @@ export class SyncEngine {
             if (verdict === "stop") return;
             if (verdict === "continue") {
               if (this.lastWasEpochChange && ++epochContinues > 1) return;
+              if (this.lastWasHouseholdChange && ++householdContinues > 2) return;
               continue;
             }
             return;
@@ -680,6 +799,7 @@ export class SyncEngine {
   }
 
   private lastWasEpochChange = false;
+  private lastWasHouseholdChange = false;
 
   /** Run `fn` holding the cross-tab lock. False when another tab holds it (nothing was run). */
   private async withLock(fn: () => Promise<void>): Promise<boolean> {
@@ -722,6 +842,7 @@ export class SyncEngine {
   /** One request and its merge. */
   private async round(): Promise<Verdict> {
     this.lastWasEpochChange = false;
+    this.lastWasHouseholdChange = false;
     try {
       // Only operations that are on disk are sent: wait until nothing is queued, and check once
       // more that nothing was queued in the instant between that and building the request.
@@ -738,6 +859,7 @@ export class SyncEngine {
         return "stop";
       }
       const pullOnly = this.outcome === "update-required";
+      const generation = this.store.householdGeneration;
       const request = buildRequest(this.store, {
         deviceId: this.store.getDeviceId(),
         maxOperations: pullOnly ? 0 : this.maxOperations,
@@ -767,6 +889,24 @@ export class SyncEngine {
       }
 
       const response = classified.response;
+      // Any answer that is not "wrong-household" ends a run of them.
+      if (response.kind !== "wrong-household") this.wrongRun = 0;
+      if (response.kind === "ok") this.tripCount = 0;
+      // The answer belongs to the household the request was made under. If the phone has been
+      // bound or rebound since (this tab's session answer, or another tab), applying it could put
+      // one household's rows into another's list: drop it, and ask again under the current one.
+      if (
+        this.store.getHouseholdId() !== request.householdId ||
+        this.store.householdGeneration !== generation
+      ) {
+        this.succeed();
+        this.lastWasHouseholdChange = true;
+        return "continue";
+      }
+      if (response.kind === "wrong-household") {
+        const refused = await this.beforeWrongHousehold(request, response);
+        if (refused !== null) return refused;
+      }
       const cursorBefore = this.store.getCursor();
       let result: MergeResult;
       try {
@@ -778,6 +918,10 @@ export class SyncEngine {
         return this.fail("server-problem");
       }
       await this.store.whenPersisted();
+      // A first binding stamped, on disk, operations another tab queued while unbound.
+      if (result.kind === "wrong-household" && result.change === "bound") {
+        await this.store.reloadFromDisk();
+      }
       return this.afterMerge(result, response, request.operations.length, pullOnly, cursorBefore);
     } catch (error) {
       if (error instanceof StoreError) {
@@ -789,6 +933,33 @@ export class SyncEngine {
     } finally {
       this.emit();
     }
+  }
+
+  /**
+   * A "wrong-household" answer is about to be merged. Returns a verdict to stop instead, or null.
+   *  - It names the household the request carried: the server contradicts itself. A server problem.
+   *  - It is the third "wrong-household" answer in a row, with no answer of another kind between: a
+   *    loop (flipping between households). A server problem; nothing is deleted a third time, and the
+   *    count starts afresh for the retry after the backoff.
+   * Otherwise the stored household is read from disk once more, so a tab that finds another tab
+   * already rebound the database takes that over instead of deleting again.
+   */
+  private async beforeWrongHousehold(
+    request: SyncRequest,
+    response: WrongHousehold,
+  ): Promise<Verdict | null> {
+    if (response.householdId === request.householdId || this.wrongRun >= 2) {
+      this.wrongRun = 0;
+      const verdict = this.fail("server-problem");
+      // The wait grows with each trip since the last ok answer (the next wrong-household answer's
+      // succeed() clears `failures`, so the ordinary backoff alone would stay at its first step).
+      this.retryDelay = this.backoff(this.tripCount);
+      this.tripCount += 1;
+      return verdict;
+    }
+    this.wrongRun += 1;
+    await this.store.readHouseholdFromDisk(response.householdId);
+    return null;
   }
 
   private afterMerge(
@@ -823,6 +994,16 @@ export class SyncEngine {
         this.succeed();
         this.lastWasEpochChange = true;
         this.announce();
+        return "continue";
+      case "wrong-household":
+        this.succeed();
+        this.lastWasHouseholdChange = true;
+        // "same": another tab rebound the database while this request was on its way, and the
+        // read above took that over. Either way the next request carries the household now held.
+        if (result.change !== "same") {
+          this.lastQueueLength = this.store.getSnapshot().queueLength;
+          this.announceHouseholdChange();
+        }
         return "continue";
       case "update-required":
         this.failures = 0;

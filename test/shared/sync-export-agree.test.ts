@@ -20,7 +20,14 @@ const at = (seconds: number) => NOW + seconds * 1000;
 function send(store: MemoryServerStore, ops: Op[]): SyncOk {
   const response = applySync(
     store,
-    { protocol: PROTOCOL_VERSION, epoch: "epoch-1", deviceId: A, operations: ops, cursor: 0 },
+    {
+      protocol: PROTOCOL_VERSION,
+      epoch: "epoch-1",
+      deviceId: A,
+      householdId: "",
+      operations: ops,
+      cursor: 0,
+    },
     { now: NOW },
   );
   if (response.kind !== "ok") throw new Error(`expected ok, got ${response.kind}`);

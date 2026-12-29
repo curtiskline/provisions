@@ -4,14 +4,20 @@ import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "../../s
 import type { Op } from "../../shared/ops.ts";
 import { MemoryStore, type Snapshot } from "./memory-store.ts";
 
+interface QueuedOp {
+  op: Op;
+  householdId: string;
+}
+
 interface Captured {
+  householdId: string;
   rows: Snapshot;
   purchases: PurchaseRow[];
   cursor: number;
   epoch: string;
   initialised: boolean;
   clock: ClockState;
-  queue: Op[];
+  queue: QueuedOp[];
   marks: Mark[];
   status: SyncStatus;
 }
@@ -24,11 +30,12 @@ export interface ClientSnapshot extends Snapshot {
 export class MemoryClientState implements ClientState {
   private rows = new MemoryStore();
   private purchases = new Map<string, PurchaseRow>();
+  private householdId = "";
   private cursor = 0;
   private epoch = "";
   private initialised = false;
   private clock: ClockState = INITIAL_CLOCK;
-  private queue: Op[] = [];
+  private queue: QueuedOp[] = [];
   private marks = new Map<string, Mark>();
   private status: SyncStatus = "ok";
 
@@ -113,15 +120,37 @@ export class MemoryClientState implements ClientState {
     this.clock = { ...clock };
   }
 
+  getHouseholdId(): string {
+    return this.householdId;
+  }
+  bindHousehold(id: string): void {
+    this.householdId = id;
+    this.queue = this.queue.map((entry) =>
+      entry.householdId === "" ? { ...entry, householdId: id } : entry,
+    );
+  }
+  resetForHousehold(id: string): void {
+    this.clearRows();
+    this.queue = [];
+    this.marks = new Map();
+    this.epoch = "";
+    this.cursor = 0;
+    this.initialised = false;
+    this.status = "ok";
+    this.householdId = id;
+  }
+
   getQueue(): Op[] {
-    return structuredClone(this.queue);
+    return structuredClone(
+      this.queue.filter((entry) => entry.householdId === this.householdId).map((entry) => entry.op),
+    );
   }
   enqueue(op: Op): void {
-    this.queue.push(structuredClone(op));
+    this.queue.push({ op: structuredClone(op), householdId: this.householdId });
   }
   removeFromQueue(opIds: string[]): void {
     const gone = new Set(opIds);
-    this.queue = this.queue.filter((op) => !gone.has(op.id));
+    this.queue = this.queue.filter((entry) => !gone.has(entry.op.id));
   }
 
   getMarks(): Mark[] {
@@ -153,6 +182,7 @@ export class MemoryClientState implements ClientState {
 
   private capture(): Captured {
     return {
+      householdId: this.householdId,
       rows: this.rows.snapshot(),
       purchases: this.listPurchases(),
       cursor: this.cursor,
@@ -166,6 +196,7 @@ export class MemoryClientState implements ClientState {
   }
 
   private rollback(before: Captured): void {
+    this.householdId = before.householdId;
     this.rows.restore(before.rows);
     this.purchases = new Map(before.purchases.map((row) => [row.id, row]));
     this.cursor = before.cursor;

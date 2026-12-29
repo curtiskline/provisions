@@ -144,6 +144,7 @@ describe("version 2 operations", () => {
       protocol: PROTOCOL_VERSION,
       epoch: store.getEpoch(),
       deviceId: "device-a",
+      householdId: "household",
       operations: ops,
       cursor: 0,
     };

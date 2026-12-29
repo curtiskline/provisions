@@ -61,7 +61,7 @@ describe("an expired session (F1, F4)", () => {
       await new Promise<void>((resolve) => {
         answer = resolve;
       });
-      return { kind: "signed-in", email: "alex@example.com" } as const;
+      return { kind: "signed-in", email: "alex@example.com", householdId: null } as const;
     });
     const started = app.session.start();
     await settle();

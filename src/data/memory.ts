@@ -17,6 +17,8 @@ import type { DiskSnapshot, MetaKey, Write } from "./db.ts";
 interface QueueEntry {
   key: string;
   op: Op;
+  /** The household the operation was made under ("" before the phone was bound). */
+  householdId: string;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -51,6 +53,8 @@ export abstract class JournaledState implements ClientState {
   private keys = new Map<string, string>();
   private queue: QueueEntry[] = [];
   private marks = new Map<string, Mark>();
+  /** The household every row and queued operation belongs to; "" until the phone learns it. */
+  private householdId = "";
   private epoch = "";
   private cursor = 0;
   private initialised = false;
@@ -65,11 +69,16 @@ export abstract class JournaledState implements ClientState {
   private journal: Array<() => void> = [];
   private writes: Write[] = [];
   private dataTouched = false;
+  /** The household memory held when the running transaction began (what disk must still say). */
+  private householdAtStart = "";
 
   /** Throws when writes are not allowed (not open, error state). */
   protected abstract assertWritable(): void;
-  /** A transaction succeeded: queue its writes for disk. Must not throw. */
-  protected abstract onCommitted(writes: Write[], dataTouched: boolean): void;
+  /**
+   * A transaction succeeded: queue its writes for disk. Must not throw. `household` is the one
+   * memory belonged to when the transaction began; disk must still agree when the writes land.
+   */
+  protected abstract onCommitted(writes: Write[], dataTouched: boolean, household: string): void;
 
   protected inTransaction(): boolean {
     return this.depth > 0;
@@ -96,10 +105,20 @@ export abstract class JournaledState implements ClientState {
     this.purchases = new Map(snapshot.purchases.map((row) => [row.id, deepFreeze(row)]));
     this.stores = new Map(snapshot.stores.map((row) => [row.id, deepFreeze(row)]));
     this.marks = new Map(snapshot.marks.map((mark) => [mark.opId, deepFreeze(mark)]));
+    const meta = snapshot.meta;
+    const loadedHousehold = typeof meta.householdId === "string" ? meta.householdId : "";
+    // A reload that finds ANOTHER household (another tab rebound the database) invalidates every
+    // answer still on its way, like a bind here does. One that finds the same household must not.
+    if (loadedHousehold !== this.householdId) this.householdGeneration += 1;
+    this.householdId = loadedHousehold;
     this.queue = [...snapshot.queue]
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-      .map((record) => ({ key: record.key, op: deepFreeze(record.op) }));
-    const meta = snapshot.meta;
+      .map((record) => ({
+        key: record.key,
+        op: deepFreeze(record.op),
+        // A record from before households has none: it belongs to wherever the database does.
+        householdId: typeof record.householdId === "string" ? record.householdId : this.householdId,
+      }));
     this.epoch = typeof meta.epoch === "string" ? meta.epoch : "";
     this.cursor = typeof meta.cursor === "number" ? meta.cursor : 0;
     this.initialised = meta.initialised === true;
@@ -150,6 +169,7 @@ export abstract class JournaledState implements ClientState {
     this.journal = [];
     this.writes = [];
     this.dataTouched = false;
+    this.householdAtStart = this.householdId;
     let result: T;
     try {
       result = fn();
@@ -161,9 +181,10 @@ export abstract class JournaledState implements ClientState {
     }
     const writes = this.writes;
     const touched = this.dataTouched;
+    const household = this.householdAtStart;
     this.journal = [];
     this.writes = [];
-    if (writes.length > 0) this.commitWrites(writes, touched);
+    if (writes.length > 0) this.commitWrites(writes, touched, household);
     return result;
   }
 
@@ -173,7 +194,7 @@ export abstract class JournaledState implements ClientState {
    * The clock rides with the next real write. A stamp is only ever ISSUED together with the
    * operation that carries it, so the clock on disk is never behind a stamp that exists.
    */
-  private commitWrites(writes: Write[], touched: boolean): void {
+  private commitWrites(writes: Write[], touched: boolean, household: string): void {
     const isClock = (write: Write) => write.kind === "meta" && write.key === "clock";
     if (writes.every(isClock)) {
       this.clockUnsaved = true;
@@ -183,7 +204,7 @@ export abstract class JournaledState implements ClientState {
       writes.push({ kind: "meta", key: "clock", value: { ...this.clock } });
     }
     this.clockUnsaved = false;
-    this.onCommitted(writes, touched);
+    this.onCommitted(writes, touched, household);
   }
 
   /** Run a write on its own if no transaction is open. */
@@ -371,6 +392,71 @@ export abstract class JournaledState implements ClientState {
     });
   }
 
+  // ---------------------------------------------------------------- household
+
+  getHouseholdId(): string {
+    return this.householdId;
+  }
+
+  /** Counts every bind and rebind made in this tab: an answer to a request made before one is stale. */
+  householdGeneration = 0;
+
+  /**
+   * First binding: the phone learned its household while unbound. Everything it holds is kept; the
+   * operations made while unbound are stamped with the household and go to it.
+   */
+  bindHousehold(id: string): void {
+    this.mutate(() => {
+      const previous = this.householdId;
+      const before = this.queue;
+      this.householdGeneration += 1;
+      this.householdId = id;
+      this.queue = before.map((entry) =>
+        entry.householdId === "" ? { ...entry, householdId: id } : entry,
+      );
+      this.journal.push(() => {
+        this.householdId = previous;
+        this.queue = before;
+      });
+      // On disk EVERY record without a household is stamped, including ones another tab queued
+      // that this tab has not read: they cannot be left hidden for ever.
+      this.record({ kind: "stamp-unbound", householdId: id }, true);
+      this.record({ kind: "meta", key: "householdId", value: id }, true);
+    });
+  }
+
+  /**
+   * The phone learned it belongs to ANOTHER household than the one its data came from. Everything
+   * of the old household goes in one transaction: rows, the queue, notices, epoch and cursor. The
+   * device identity and the clock stay (stamps must keep rising on this device).
+   */
+  resetForHousehold(id: string): void {
+    this.mutate(() => {
+      this.clearRows();
+      const queue = this.queue;
+      const marks = this.marks;
+      this.queue = [];
+      this.marks = new Map();
+      this.journal.push(() => {
+        this.queue = queue;
+        this.marks = marks;
+      });
+      this.record({ kind: "clear", store: "queue" }, true);
+      this.record({ kind: "clear", store: "marks" }, true);
+      this.setEpoch("");
+      this.setCursor(0);
+      this.setInitialised(false);
+      this.setStatus("ok");
+      const previous = this.householdId;
+      this.householdId = id;
+      this.householdGeneration += 1;
+      this.journal.push(() => {
+        this.householdId = previous;
+      });
+      this.record({ kind: "meta", key: "householdId", value: id }, true);
+    });
+  }
+
   // ---------------------------------------------------------------- scalars
 
   getEpoch(): string {
@@ -446,8 +532,14 @@ export abstract class JournaledState implements ClientState {
 
   // ---------------------------------------------------------------- queue and marks
 
+  /**
+   * The operations that may be sent: those made under the household the phone is bound to now. The
+   * rest cannot be sent, shown or answered; a rebinding deletes them (`resetForHousehold`).
+   */
   getQueue(): Op[] {
-    return this.queue.map((entry) => structuredClone(entry.op));
+    return this.queue
+      .filter((entry) => entry.householdId === this.householdId)
+      .map((entry) => structuredClone(entry.op));
   }
 
   enqueue(op: Op): void {
@@ -455,12 +547,13 @@ export abstract class JournaledState implements ClientState {
       this.enqueued += 1;
       const stored = keep(op);
       const key = `${op.stamp}|${String(this.enqueued).padStart(9, "0")}|${op.id}`;
+      const householdId = this.householdId;
       const before = this.queue;
-      this.queue = [...before, { key, op: stored }];
+      this.queue = [...before, { key, op: stored, householdId }];
       this.journal.push(() => {
         this.queue = before;
       });
-      this.record({ kind: "put", store: "queue", value: { key, op: stored } }, true);
+      this.record({ kind: "put", store: "queue", value: { key, op: stored, householdId } }, true);
     });
   }
 

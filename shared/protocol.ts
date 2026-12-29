@@ -24,6 +24,13 @@
 // update and keeps its queue. The gate is per request: operations queued under version 2 and sent
 // inside a version 3 request are applied like any other.
 //
+// Version 4 binds a phone to its household. Every request carries `householdId`, the household its
+// local data and queue belong to, and the Worker answers "wrong-household" (applying nothing) when
+// that is not the caller's own. Without it, a phone that held one household's unsent operations and
+// was then signed in as a member of another would resend them there. A phone on version 3 does not
+// know which household its data belongs to, so the floor went up with it; it is told to update and
+// keeps its queue, which the update then stamps (src/data/db.ts, IndexedDB version 3).
+//
 // How versions meet:
 //  - An older phone that gets a row of a kind, or an outcome of a status, it
 //    does not know changes nothing, keeps its queue and asks for an update
@@ -36,13 +43,14 @@
 //    means is not: both sides would apply it differently, so raise
 //    MIN_SUPPORTED_PROTOCOL.
 
+import { isHouseholdId } from "./household-rules.ts";
 import type { AddRow, ItemRow, PointerRow, PurchaseRow, StoreRow } from "./model.ts";
 import type { Op } from "./ops.ts";
 import type { NotAppliedReason } from "./result.ts";
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 /** The oldest protocol the server still serves. */
-export const MIN_SUPPORTED_PROTOCOL = 3;
+export const MIN_SUPPORTED_PROTOCOL = 4;
 
 export type WireTable = "add" | "item" | "pointer" | "purchase" | "store";
 
@@ -63,6 +71,11 @@ export interface SyncRequest {
   /** The epoch the phone's rows and cursor belong to; "" before it has met the server. */
   epoch: string;
   deviceId: string;
+  /**
+   * The household the phone's rows, cursor and queue belong to; "" before the phone has learned its
+   * household. The Worker compares it with the caller's own before it reaches any object.
+   */
+  householdId: string;
   /** Queued operations, oldest first. The server applies them in this order. */
   operations: Op[];
   /** Highest row sequence the phone already holds (0 on a first pull). */
@@ -117,6 +130,16 @@ export interface EpochChanged {
   epoch: string;
 }
 
+/**
+ * The request named a household that is not the caller's own (or none). Nothing was applied and no
+ * object was reached. `householdId` is the caller's own: the phone binds to it, or, if it held data
+ * of another household, starts over.
+ */
+export interface WrongHousehold {
+  kind: "wrong-household";
+  householdId: string;
+}
+
 export interface UpdateRequired {
   kind: "update-required";
   minProtocol: number;
@@ -141,7 +164,13 @@ export interface TooManyOperations {
 
 /** Everything but "ok" applied nothing. */
 export type SyncResponse =
-  SyncOk | EpochChanged | UpdateRequired | ServerProblem | TooLarge | TooManyOperations;
+  | SyncOk
+  | EpochChanged
+  | WrongHousehold
+  | UpdateRequired
+  | ServerProblem
+  | TooLarge
+  | TooManyOperations;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -154,9 +183,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function parseSyncRequest(value: unknown): SyncRequest | null {
   if (!isRecord(value)) return null;
-  const { protocol, epoch, deviceId, operations, cursor, pageSize } = value;
+  const { protocol, epoch, deviceId, householdId, operations, cursor, pageSize } = value;
   if (!Number.isInteger(protocol)) return null;
   if (typeof epoch !== "string" || typeof deviceId !== "string" || deviceId === "") return null;
+  // Empty is a shape the server answers ("wrong-household"); anything else must look like an id.
+  if (typeof householdId !== "string" || (householdId !== "" && !isHouseholdId(householdId))) {
+    return null;
+  }
   if (!Array.isArray(operations)) return null;
   if (!Number.isInteger(cursor) || (cursor as number) < 0) return null;
   if (pageSize !== undefined && !Number.isInteger(pageSize)) return null;
