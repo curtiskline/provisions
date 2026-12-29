@@ -238,7 +238,8 @@ verified with it. You need a domain whose DNS you control, and there is no way r
 3. Add the DNS records Plunk shows at your DNS provider.
 4. Wait until Plunk shows the domain as verified. This can take a while.
 5. Copy the project's secret API key (not the public one). This is `PLUNK_API_KEY`.
-6. The sender, `EMAIL_FROM`, can be any address on that verified domain.
+6. The sender, `EMAIL_FROM`, can be any address on that verified domain. Emails show the app's name
+   (`APP_NAME`, "Provisions" unless you changed it) as the sender's name, with `EMAIL_FROM` as the address.
 
 For Plunk's limits and cost, see its pricing page (useplunk.com).
 

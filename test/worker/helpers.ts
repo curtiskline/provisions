@@ -74,7 +74,13 @@ export async function call(path: string, opts: CallOptions = {}): Promise<Respon
 export type PlunkCall = {
   url: string;
   authorization: string | null;
-  payload: { to: string; from: string; subject: string; body: string; subscribed: boolean };
+  payload: {
+    to: string;
+    from: { name: string; email: string };
+    subject: string;
+    body: string;
+    subscribed: boolean;
+  };
 };
 
 export type FakePlunk = {

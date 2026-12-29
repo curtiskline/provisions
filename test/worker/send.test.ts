@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { sendSignInCode, signInCodeEmail } from "../../worker/email/send.ts";
+import { emailAppName, sendSignInCode, signInCodeEmail } from "../../worker/email/send.ts";
 import { installFakePlunk } from "./helpers.ts";
 
 const plunk = installFakePlunk();
@@ -27,12 +27,37 @@ test("sends one Plunk request with the key, the configured sender and a short pl
   const [sent] = plunk.calls;
   expect(sent?.url).toBe("https://next-api.useplunk.com/v1/send");
   expect(sent?.authorization).toBe("Bearer test-plunk-key");
-  expect(sent?.payload).toMatchObject({ to: "someone@example.com", from: "sender@example.com" });
+  expect(sent?.payload).toMatchObject({
+    to: "someone@example.com",
+    from: { name: "Our List", email: "sender@example.com" },
+  });
   expect(sent?.payload.subscribed).toBe(false);
   expect(sent?.payload.subject).toContain("Our List");
   expect(sent?.payload.body).toContain(CODE);
   expect(sent?.payload.body).toContain("10 minutes");
   expect(logged).toEqual([]);
+});
+
+test.each([
+  ["a custom name", "Pantry Pal", "Pantry Pal"],
+  ["unset", undefined, "Provisions"],
+  ["empty", "", "Provisions"],
+  ["only whitespace", "  \t ", "Provisions"],
+  ["only control characters", "\r\n\u0000", "Provisions"],
+  ["a CR and LF", "Our\r\nBcc: x@example.com List", "Our Bcc: x@example.com List"],
+  ["a control character", "Our\u0007List\u007f", "Our List"],
+  ["runs of whitespace", "  Our   \t List ", "Our List"],
+])("the sender's name for %s", async (_what, appName, expected) => {
+  expect(emailAppName({ APP_NAME: appName })).toBe(expected);
+  await sendSignInCode({ ...env, APP_NAME: appName }, "someone@example.com", CODE);
+  expect(plunk.calls.at(-1)?.payload.from).toEqual({ name: expected, email: "sender@example.com" });
+});
+
+test("an over-long app name is cut to 64 characters", async () => {
+  const name = emailAppName({ APP_NAME: "x".repeat(200) });
+  expect(name).toBe("x".repeat(64));
+  await sendSignInCode({ ...env, APP_NAME: "x".repeat(200) }, "someone@example.com", CODE);
+  expect(plunk.calls.at(-1)?.payload.from.name).toBe("x".repeat(64));
 });
 
 test("escapes the app name in the body", () => {

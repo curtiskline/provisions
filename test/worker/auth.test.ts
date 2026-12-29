@@ -51,7 +51,10 @@ describe("requesting a code", () => {
     expect(res.status).toBe(200);
     expect(plunk.calls).toHaveLength(1);
     expect(plunk.calls[0]?.payload.to).toBe(LISTED);
-    expect(plunk.calls[0]?.payload.from).toBe("sender@example.com");
+    expect(plunk.calls[0]?.payload.from).toEqual({
+      name: "Provisions",
+      email: "sender@example.com",
+    });
     expect(plunk.lastCode()).toMatch(CODE_PATTERN);
   });
 
