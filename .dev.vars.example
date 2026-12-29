@@ -11,6 +11,14 @@ APP_URL=
 EMAIL_SENDING=
 # Optional. Only the exact value "on" lets the admin tool's `sign-in-code` hand back a working code.
 ADMIN_SIGN_IN_CODES=
+# Optional (the three below turn on the admin web pages, with ADMIN_HOST from `adminDomain` in
+# .provisions.local.json; all four must be valid or /admin answers 404).
+# The Cloudflare Access team domain, https://<team>.cloudflareaccess.com (that form only).
+ACCESS_TEAM_DOMAIN=
+# The audience tag of the Access application that protects the admin host.
+ACCESS_AUD=
+# The operator addresses allowed into the admin pages, separated by commas or new lines.
+ADMIN_EMAILS=
 PLUNK_API_KEY=
 # The "from" address Plunk sends sign-in codes from. Required.
 EMAIL_FROM=

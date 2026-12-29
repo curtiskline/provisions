@@ -113,3 +113,10 @@ export const MAX_OPEN_LINES_FOR_CONNECTOR = 500;
 export const REQUESTED_SHOWN = 200;
 /** A key's `last_used_at` is written at most this often (ms), to avoid a D1 write on every call. */
 export const LAST_USED_INTERVAL_MS = 60 * 60 * 1000;
+
+// ---- the admin web pages (worker/admin-pages.ts) ------------------------------------------------
+
+/** The most bytes of a form post the admin pages read. More is refused before anything changes. */
+export const MAX_ADMIN_FORM_BYTES = 16 * 1024;
+/** The longest Access token (characters) the admin gate hands to the signature check; real ones are about 1 KiB. */
+export const MAX_ACCESS_TOKEN_LENGTH = 8 * 1024;

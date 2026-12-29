@@ -150,6 +150,8 @@ export interface Answers {
    */
   contactEmail?: string;
   keepWorkersDev?: boolean;
+  /** Kept like keepWorkersDev: dropping it would take the admin pages' host off on the next deploy. */
+  adminDomain?: string;
 }
 
 export interface SecretAnswers {
@@ -496,6 +498,12 @@ async function gatherPlan(run: Run): Promise<Plan> {
     ...(existing.keepWorkersDev === true && customDomain !== undefined
       ? { keepWorkersDev: true }
       : {}),
+    // Needs a custom domain too (validateLocal), and must still differ from it.
+    ...(existing.adminDomain !== undefined &&
+    customDomain !== undefined &&
+    existing.adminDomain !== customDomain
+      ? { adminDomain: existing.adminDomain }
+      : {}),
   };
 
   const saved = existing.d1DatabaseId;
@@ -622,6 +630,7 @@ function localConfigText(answers: Answers, databaseId: string): string {
     ...(answers.customDomain ? { customDomain: answers.customDomain } : {}),
     ...(answers.contactEmail !== undefined ? { contactEmail: answers.contactEmail } : {}),
     ...(answers.keepWorkersDev === true ? { keepWorkersDev: true } : {}),
+    ...(answers.adminDomain !== undefined ? { adminDomain: answers.adminDomain } : {}),
     d1DatabaseId: databaseId,
   };
   return `${JSON.stringify(config, null, 2)}\n`;

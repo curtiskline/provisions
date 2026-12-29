@@ -28,4 +28,15 @@ export type Env = {
   EMAIL_SENDING?: string;
   /** Optional. Only the exact value `on` enables the admin route `sign-in-code` (worker/admin.ts). */
   ADMIN_SIGN_IN_CODES?: string;
+  /**
+   * Optional. The admin pages' own host name (a plain variable from `adminDomain` in
+   * .provisions.local.json). Read it only through `adminPagesConfig` (worker/admin-config.ts).
+   */
+  ADMIN_HOST?: string;
+  /** Optional secret. The Cloudflare Access team domain, `https://<team>.cloudflareaccess.com`. */
+  ACCESS_TEAM_DOMAIN?: string;
+  /** Optional secret. The Access application's audience tag; a token for any other application is refused. */
+  ACCESS_AUD?: string;
+  /** Optional secret. The operator addresses allowed into the admin pages, separated by commas or new lines. */
+  ADMIN_EMAILS?: string;
 };

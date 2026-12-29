@@ -3,7 +3,7 @@
 // wrangler.base.jsonc), the service worker must not answer them with the app shell
 // (navigateFallbackDenylist in vite.config.ts), and the Worker has a route for each.
 
-export const WORKER_PAGES = ["/privacy"] as const;
+export const WORKER_PAGES = ["/privacy", "/admin"] as const;
 
 /** The service worker's denylist: each page, with or without a trailing slash, and anything under it. */
 export const WORKER_PAGE_PATTERNS: RegExp[] = WORKER_PAGES.map(
