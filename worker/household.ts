@@ -43,6 +43,7 @@ import {
   type FoundForQuery,
   findItems,
   type ListedLine,
+  type ListedStore,
   listOpenLines,
   type RequestedItem,
 } from "./household-connector.ts";
@@ -453,10 +454,12 @@ export class Household extends DurableObject<Env> {
   }
 
   /** The lines still to buy, in the order the list shows them. */
-  connectorList(now: number): { ok: true; items: ListedLine[] } | ConnectorFailure {
+  connectorList(
+    now: number,
+  ): { ok: true; items: ListedLine[]; stores: ListedStore[] } | ConnectorFailure {
     return this.serveConnector("get_list", () => ({
       ok: true as const,
-      items: listOpenLines(this.admin, now),
+      ...listOpenLines(this.admin, now),
     }));
   }
 
