@@ -12,7 +12,7 @@ import type { ChannelLike, SyncEngine, SyncSnapshot } from "../../src/data/sync.
 import type { InstallEnvironment, InstallPrompt } from "../../src/pwa/install.ts";
 import { createUpdater, type UpdateDeps, type Updater } from "../../src/pwa/update.ts";
 import { SessionController } from "../../src/session.ts";
-import { dbName, testClock } from "./helpers.ts";
+import { dbName, isHeld, isIdle, registerStoreIdle, testClock } from "./helpers.ts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -51,22 +51,39 @@ export async function cleanupMounted(): Promise<void> {
   document.body.replaceChildren();
 }
 
-/** Let pending promises and timers settle inside act. */
-export async function settle(times = 4): Promise<void> {
-  for (let i = 0; i < times; i++) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+const MIN_TURNS = 3;
+const MAX_TURNS = 3000;
+
+const turn = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+/**
+ * Wait until the app under test is idle: a few turns for promises and timers, then as many more as
+ * it takes for every registered store to have its queued writes on the disk double (see
+ * `registerIdle` in helpers.ts), React flushed inside act each time. While a disk double is
+ * deliberately holding writes back, nothing can become idle, so only the few turns are run and the
+ * test goes on to assert the "not yet" state. Fails loudly if idleness is never reached.
+ */
+export async function settle(): Promise<void> {
+  for (let i = 0; i < MIN_TURNS; i++) await turn();
+  for (let i = 0; !isHeld() && !isIdle(); i++) {
+    if (i >= MAX_TURNS) throw new Error(`settle: the app was still busy after ${MAX_TURNS} turns`);
+    await turn();
   }
 }
 
 /**
- * Settles until `ready` is true, for work whose length depends on the machine (a hundred writes
- * reaching the disk double). A fixed number of turns passes on a fast machine and fails on a busy
- * one; this waits as long as it takes, up to a generous limit, and the caller's assertion follows.
+ * Settles until `ready` is true, for an outcome that does not come from a store write (a timer in
+ * the code under test). Fails loudly instead of letting a later assertion report the old state.
  */
 export async function settleUntil(ready: () => boolean, turns = 400): Promise<void> {
-  for (let i = 0; i < turns && !ready(); i++) await settle(1);
+  for (let i = 0; !ready(); i++) {
+    if (i >= turns)
+      throw new Error(`settleUntil: the condition was still false after ${turns} turns`);
+    await settle();
+  }
 }
 
 export async function click(el: Element | null): Promise<void> {
@@ -74,8 +91,8 @@ export async function click(el: Element | null): Promise<void> {
   await act(async () => {
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
-  // What an action changes is shown once it is on disk (a few ticks of the test database).
-  await settle(3);
+  // What an action changes is shown once it is on disk.
+  await settle();
 }
 
 export async function type(input: Element | null, value: string): Promise<void> {
@@ -270,6 +287,7 @@ export interface TestAppOptions {
 export function makeApp(options: TestAppOptions = {}): TestApp {
   const calls = options.calls ?? [];
   const store = options.store ?? new LocalStore({ name: dbName(), clock: testClock() });
+  registerStoreIdle(store);
   const original = store.destroy.bind(store);
   const destroySpy = vi.spyOn(store, "destroy");
   destroySpy.mockImplementation(async () => {

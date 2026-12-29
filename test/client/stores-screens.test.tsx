@@ -175,7 +175,7 @@ async function press(key: string, init: KeyboardEventInit = {}): Promise<void> {
     target.dispatchEvent(up);
     if (key === " " && !up.defaultPrevented && target instanceof HTMLButtonElement) target.click();
   });
-  await settle(3);
+  await settle();
 }
 
 const openEditor = async (m: { el: HTMLElement }, name: string) => {

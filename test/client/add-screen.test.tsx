@@ -149,7 +149,7 @@ describe("tapping a tile", () => {
     expect(store.getList()).toEqual([]);
     gate.holding = false;
     while (gate.pending() > 0) gate.releaseOne();
-    await settle(5);
+    await settle();
     expect(tile(m.el, "Bread").getAttribute("aria-pressed")).toBe("false");
     expect(queueTypes(store)).toEqual(["add", "remove"]);
   });
