@@ -13,7 +13,7 @@ real problem fixed as time allows.
 ## What is in scope
 
 - The Worker and its API: sign-in, sessions, households, membership and invitations, the sync
-  routes, the admin routes and the connector route and its keys.
+  routes, the admin routes, the optional admin web pages and the connector route and its keys.
 - The admin tool and the setup script, for example a way to make them print or store a secret, or
   write household data inside the repository.
 - The app, for example a way to read or change another household's list, to get past sign-in, or to
@@ -73,6 +73,16 @@ it like a root password.
   make a new token, set it as the secret, sign everyone out, and compare exports.
 - If you host other people's households, see [Hosting for other households](docs/hosting-for-others.md)
   for what you may and may not do with it.
+
+## The admin web pages
+
+The optional admin pages (see [Admin pages](docs/hosting-for-others.md#admin-pages-optional)) are off
+unless an admin host name and the Access settings are all set. They sit on their own host name behind
+Cloudflare Access, and the Worker does not rely on Access alone: on every request it verifies the
+Access token (signature, issuer, audience, expiry) and checks the address against its own
+`ADMIN_EMAILS` list, and every refusal is the same plain 404. They show counts and dates, never what
+is on a list. Someone who controls your Cloudflare Access settings and `ADMIN_EMAILS` is out of
+scope, like the Cloudflare account itself.
 
 ## Looking after your own deployment
 

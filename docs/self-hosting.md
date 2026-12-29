@@ -51,7 +51,8 @@ when there are several it stops and lists the ids, so a command never guesses. `
 
 Nothing else runs. The Worker's only request to anywhere else is to Plunk, to send an email. If you
 mean to host people outside your own family, read [Hosting for other households](hosting-for-others.md)
-as well.
+as well. A deployment can also have optional admin web pages for the operator; a household that hosts
+only itself rarely needs them (see [Admin pages](hosting-for-others.md#admin-pages-optional)).
 
 ## What you need first
 
@@ -417,6 +418,7 @@ Optional secrets. Unset is a normal state for each:
 | `APP_URL` | The site's own address, `https://host` with no path. Used only to write the link in an invitation email (never taken from a request). Setup sets it after the first deploy. | Missing or not a plain `https://host`: invitations are recorded but not emailed, and the tool says so. Set it before you invite anyone. |
 | `EMAIL_SENDING` | The exact value `off` stops every email the Worker would send, invitations and sign-in codes alike. | Anything else, or unset, sends. For testing only. Setup never sets it. |
 | `ADMIN_SIGN_IN_CODES` | The exact value `on` lets the admin tool's `sign-in-code` command work. | Anything else: the route answers as if it did not exist and the tool says codes are switched off. Setup never sets it. Leave it off if you host other people. |
+| `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ADMIN_EMAILS` | Only for the optional admin web pages: the Cloudflare Access team domain, the application's audience tag, and the operator's address list. With `adminDomain` all must be set, or `/admin` answers 404. | See [Admin pages](hosting-for-others.md#admin-pages-optional). |
 | `ALLOWED_EMAILS` | Old deployments only: addresses separated by commas, an extra gate on who may sign in. A new deployment never has it. | Read once to make the first household when a deployment is upgraded, then still a gate while it is set. See [a deployment that has `ALLOWED_EMAILS`](#a-deployment-that-has-allowed_emails). |
 
 Plain variables. They are not secrets and are set by the generated Wrangler configuration, so
@@ -468,6 +470,7 @@ optional.
 | `d1DatabaseId` | The D1 database. Setup fills it in. |
 | `customDomain` | A custom domain for the app (see [the address is permanent](#the-address-is-permanent)). |
 | `contactEmail` | Becomes `CONTACT_EMAIL`. One plain email address. |
+| `adminDomain` | A host name for the operator's optional admin pages (see [Admin pages](hosting-for-others.md#admin-pages-optional)). Becomes `ADMIN_HOST`. Needs `customDomain` and must differ from it. |
 | `keepWorkersDev` | A JSON `true` (not the text `"true"`) keeps the `workers.dev` address on next to `customDomain`, for [a move between the two](hosting-for-others.md#moving-to-a-custom-domain). Refused without `customDomain`. |
 
 ## Connector keys

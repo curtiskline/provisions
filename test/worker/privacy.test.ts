@@ -108,6 +108,30 @@ describe("GET /privacy", () => {
     expect(body).toContain("A few records that name your address");
   });
 
+  test("says what the operator's admin pages show and never show, in the who-can-see-what list", () => {
+    const body = renderPrivacyPage({ APP_NAME: "X" });
+    const section = body.slice(
+      body.indexOf("<h2>Who can see what</h2>"),
+      body.indexOf("<h2>What is not done</h2>"),
+    );
+    expect(section).toContain("has switched on its admin web pages");
+    expect(section).toContain(
+      "the email address, the role, the day the member was last active, how many phones or browsers the member is signed in on, and whether the member has a Claude connector key, with the days it was made and last used.",
+    );
+    expect(section).toContain(
+      "how many items were ever added, how many items and stores it knows, and how big it is.",
+    );
+    expect(section).toContain(
+      "The admin pages never show what is on a list (no item names, notes or store names), and they do not show network addresses or browser details.",
+    );
+    expect(section).toContain("It does not limit what the person who runs the service can reach");
+    // The older sentence about what the operator can technically reach is still there.
+    expect(section).toContain(
+      "The person who runs this service can read any household's list and everyone's email address.",
+    );
+    expect(PRIVACY_CHANGED).toBe("29 December 2026");
+  });
+
   test("is a plain GET route outside /api/, so no sign-in rule reaches it", () => {
     expect(app.routes.some((r) => r.method === "GET" && r.path === "/privacy")).toBe(true);
   });
