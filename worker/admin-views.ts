@@ -15,8 +15,10 @@ import {
   layout,
   notFoundPage,
   notice,
+  postForm,
   raw,
   table,
+  textInput,
 } from "./admin-render.ts";
 import {
   countsFor,
@@ -24,6 +26,7 @@ import {
   type HouseholdDetail,
   householdDetail,
   householdRows,
+  type MemberDetail,
 } from "./admin-stats.ts";
 import type { HouseholdCounts } from "./household.ts";
 import { APP_VERSION } from "./version.ts";
@@ -145,9 +148,24 @@ export const households: AdminHandler = async (ctx) => {
         : "";
     pager = `<p class="pager">${prev}<span>Page ${result.page} of ${result.pages}</span>${next}</p>`;
   }
-  const body = `<h1>Households</h1>${content}${pager}<p class="note">${esc(LAST_ACTIVE_NOTE_HOUSEHOLDS)}</p>`;
+  const body = `<h1>Households</h1><p><a href="/admin/households/new">New household</a></p>${content}${pager}<p class="note">${esc(LAST_ACTIVE_NOTE_HOUSEHOLDS)}</p>`;
   return page(ctx, "Households", "households", body);
 };
+
+/** The per-member buttons: each its own form with one hidden id, named for the person it acts on. */
+function memberActions(householdId: string, m: MemberDetail): Cell {
+  const base = `/admin/households/${householdId}`;
+  const one = (path: string, label: string, danger = false) =>
+    postForm(`${base}/${path}`, [["user", m.userId]], label, {
+      danger,
+      ariaLabel: `${label}: ${m.email}`,
+    });
+  return raw(
+    `<div class="actions">${one("sign-out", "Sign out everywhere")}` +
+      `${m.connectorKey === null ? "" : one("revoke-key", "Revoke connector key", true)}` +
+      `${one("remove-member", "Remove", true)}</div>`,
+  );
+}
 
 function membersTable(detail: HouseholdDetail): string {
   if (detail.members.length === 0) return "<p>No members.</p>";
@@ -160,7 +178,8 @@ function membersTable(detail: HouseholdDetail): string {
       { label: "Joined" },
       { label: "Last active" },
       { label: "Devices signed in", numeric: true },
-      { label: "Claude connector" },
+      { label: "Claude connector", wrap: true },
+      { label: "Actions", actions: true },
     ],
     detail.members.map((m) => [
       m.email,
@@ -175,6 +194,7 @@ function membersTable(detail: HouseholdDetail): string {
               ? "never used"
               : `last used ${m.connectorKey.lastUsedDay}`
           }`,
+      memberActions(detail.household.id, m),
     ]),
   );
 }
@@ -197,6 +217,7 @@ function invitationsTable(detail: HouseholdDetail): string {
         { label: "Ends on" },
         { label: "Status" },
         { label: "Sent by" },
+        { label: "Actions", actions: true },
       ],
       detail.invitations.map((i) => [
         i.email,
@@ -208,8 +229,29 @@ function invitationsTable(detail: HouseholdDetail): string {
               `<span title="${esc("Made for an address that was already invited or already a member, so it can never be used.")}">cannot be used</span>`,
             ),
         i.byMember ? "a member" : "the operator",
+        raw(
+          `<div class="actions">${postForm(`/admin/households/${detail.household.id}/cancel-invitation`, [["invite", i.id]], "Cancel", { danger: true, ariaLabel: `Cancel invitation for ${i.email}` })}</div>`,
+        ),
       ]),
     ) + note
+  );
+}
+
+/** The operator may invite only into a household nobody has joined; members invite people themselves. */
+function inviteSection(detail: HouseholdDetail): string {
+  if (detail.members.length > 0) {
+    return "<p>Members invite people themselves from the app's Household screen.</p>";
+  }
+  return (
+    "<h2>Invite someone</h2>" +
+    postForm(`/admin/households/${detail.household.id}/invite`, [], "Review invitation", {
+      primary: true,
+      fields: textInput("email", "Address to invite", "", {
+        id: "invite-address",
+        maxLength: 254,
+        required: true,
+      }),
+    })
   );
 }
 
@@ -247,7 +289,8 @@ export const householdPage: AdminHandler = async (ctx) => {
     membersTable(detail) +
     `<p class="note">${esc(LAST_ACTIVE_NOTE_PEOPLE)}</p>` +
     "<h2>Invitations</h2>" +
-    invitationsTable(detail);
+    invitationsTable(detail) +
+    inviteSection(detail);
   return page(ctx, detail.household.name, "households", body);
 };
 

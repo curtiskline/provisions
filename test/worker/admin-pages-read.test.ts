@@ -18,7 +18,20 @@ const U2 = "USERID-plugh-2";
 const ITEM = "ITEMNAME-plugh";
 const NOTE = "NOTETEXT-plugh";
 const STORE = "STORENAME-plugh";
-const SECRETS = [IP, AGENT, "Quux", "plugh"]; // "plugh" is in every distinctive value below
+// The user and invitation ids are posted in the household page's action forms by design, so they are
+// swept only in logs (below); everything else must appear nowhere.
+const SECRETS = [
+  IP,
+  AGENT,
+  "Quux",
+  ITEM,
+  NOTE,
+  STORE,
+  "SESSTOKEN-plugh",
+  "SESSID-plugh",
+  "PERSONNAME-plugh",
+  "KEYHASH-plugh",
+];
 
 const logged: string[] = [];
 beforeEach(() => {
@@ -250,11 +263,11 @@ describe("the pages with seeded figures", () => {
     // Members: owner first, with two devices and the connector key's dates.
     expect(html).toContain(
       `<th scope="row">owner-one@example.com</th><td>Owner</td><td>2026-12-02</td><td>${dayAgo(2)}</td>` +
-        `<td class="num">2</td><td>key made 2026-12-01, last used 2026-12-20</td>`,
+        `<td class="num">2</td><td class="wrap">key made 2026-12-01, last used 2026-12-20</td>`,
     );
     expect(html).toContain(
       `<th scope="row">second@example.com</th><td>Member</td><td>2026-12-02</td><td>${dayAgo(20)}</td>` +
-        `<td class="num">1</td><td>none</td>`,
+        `<td class="num">1</td><td class="wrap">none</td>`,
     );
     // Invitations.
     expect(html).toContain(
@@ -279,7 +292,7 @@ describe("the pages with seeded figures", () => {
       .run();
     const html = await body("/admin/households/quiet");
     expect(html).toContain(
-      `<td>no date</td><td class="num">none</td><td>key made 2026-12-03, never used</td>`,
+      `<td>no date</td><td class="num">none</td><td class="wrap">key made 2026-12-03, never used</td>`,
     );
     expect(html).toContain("No invitations waiting.");
   });
@@ -371,6 +384,11 @@ describe("privacy", () => {
     expect(seen.join("").length).toBeGreaterThan(1000);
     for (const text of [...seen, ...logged]) {
       for (const secret of [...SECRETS, "codeaddr-xyzzy"]) {
+        expect(text, secret).not.toContain(secret);
+      }
+    }
+    for (const text of logged) {
+      for (const secret of ["USERID-plugh", "INVITEID-plugh"]) {
         expect(text, secret).not.toContain(secret);
       }
     }
