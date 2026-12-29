@@ -278,7 +278,9 @@ describe("hardening", () => {
     app.onError(onError);
     const res = await gated("/admin/boom", { app });
     expect(res.status).toBe(500);
-    expect(await res.text()).toBe("Something went wrong");
+    expect(await res.text()).toBe(
+      "Something went wrong. If you were making a change, look at the Households page before trying again: part of it may have been done.",
+    );
     for (const [name, value] of Object.entries(ADMIN_HEADERS)) {
       expect(res.headers.get(name), name).toBe(value);
     }
@@ -413,6 +415,13 @@ describe("hosts", () => {
       "GET /admin/admin.css",
       "GET /admin/households",
       "GET /admin/households/:id",
+      "GET /admin/households/new",
+      "POST /admin/households/:id/cancel-invitation",
+      "POST /admin/households/:id/invite",
+      "POST /admin/households/:id/remove-member",
+      "POST /admin/households/:id/revoke-key",
+      "POST /admin/households/:id/sign-out",
+      "POST /admin/households/new",
     ]);
   });
 });
