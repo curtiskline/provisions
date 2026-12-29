@@ -10,6 +10,8 @@
  * MAX_CODES_PER_DAY_INVITED a day, which is all anyone needs to accept an invitation and bounds how
  * much mail one invitation can cause. The statement decides that itself, from the member and invite
  * tables, so a race cannot give a non-member the member's budget.
+ * The same batch drops code_request rows past 24 hours and sign-in records ("session" rows) whose
+ * expiry has passed, so a phone that never comes back does not leave its record for ever.
  * Only codes for addresses that may sign in (permitted by the allow-list while one is set, and a
  * member or invited) ever reach this function.
  */
@@ -51,6 +53,13 @@ export async function claimCodeSlot(
       ),
     // Rows older than 24 hours no longer count; drop them so the table stays tiny.
     db.prepare("DELETE FROM code_request WHERE requested_at <= ?1").bind(now - DAY_MS),
+    // Sign-in records (they hold an IP address and a user agent) that have run out. Better Auth
+    // stores "expiresAt" as ISO-8601 UTC text with milliseconds ("2027-06-27T02:17:17.458Z"), which
+    // sorts like the time it names. The typeof guard keeps a value of any other type (which SQLite
+    // would order before every text) from being treated as long past.
+    db
+      .prepare(`DELETE FROM "session" WHERE typeof("expiresAt") = 'text' AND "expiresAt" <= ?1`)
+      .bind(new Date(now).toISOString()),
   ]);
   return (claim?.meta.changes ?? 0) === 1;
 }

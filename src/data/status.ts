@@ -35,6 +35,10 @@ export function waitingText(count: number): string {
   return `${count} ${count === 1 ? "change" : "changes"} waiting`;
 }
 
+/** True while the app knows it cannot reach the server. The one test the status chip and Settings share. */
+export const isOffline = (engine: Pick<SyncSnapshot, "state" | "online">): boolean =>
+  engine.state === "offline" || !engine.online;
+
 export function deriveStatus(
   store: Pick<StoreSnapshot, "phase" | "queueLength">,
   engine: Pick<SyncSnapshot, "state" | "online"> & { problemReason?: ServerProblemReason | null },
@@ -54,7 +58,7 @@ export function deriveStatus(
     if (engine.problemReason === "importing") return chip("not-set-up", "Being set up");
     return chip("server-problem", "Server problem");
   }
-  if (engine.state === "offline" || !engine.online) {
+  if (isOffline(engine)) {
     return chip("offline", count > 0 ? `Offline \u00b7 ${waitingText(count)}` : "Offline");
   }
   if (store.phase === "opening" || store.phase === "loading") return chip("loading", "Loading");

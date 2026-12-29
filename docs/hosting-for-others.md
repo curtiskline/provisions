@@ -21,8 +21,9 @@ shopping history. Keep them as carefully as you would keep a friend's house keys
    { "contactEmail": "you@example.com" }
    ```
 
-   Then run `npm run deploy`. Without it the page tells people to ask whoever invited them. Use an
-   address you read, and that you are happy for strangers to see.
+   Replace the example address with a real one that you read: the example is not a working address,
+   and people who write to it get no answer. Then run `npm run deploy`. Without it the page tells
+   people to ask whoever invited them. Use an address you are happy for strangers to see.
 3. **Read the privacy page as your users will.** Open `https://<your-address>/privacy` in a browser
    where you are not signed in. Every sentence is a promise you now make. If something there is not
    true of how you run the service, change how you run it.
@@ -51,15 +52,21 @@ your site and sign in with that exact address. The reason is printed next to the
 Choose household names that are plain words. The Worker refuses to email a name that looks like a
 link.
 
-<!-- VERIFY AFTER MERGE -->
 ## What members do themselves
 
-After the owner joins, the household looks after itself in the app's Settings. They can:
+After the owner joins, the household looks after itself in the app's Settings.
 
-- invite people (up to 10 members in a household, up to 10 invitations waiting at once);
-- cancel an invitation that has not been used;
+Any member can:
+
+- invite people (up to 10 members in a household, up to 10 invitations waiting at once, and 10
+  invitations a day from one household);
+- cancel an invitation that has not been used (any of the household's, not only their own).
+
+Only the owner can:
+
 - rename the household;
-- remove a member (the owner decides who stays).
+- remove a member. The owner must have signed in within the last 24 hours, or the app asks for a
+  fresh code first. An owner cannot be removed from Settings; you can do that with the admin tool.
 
 Each member also makes their own Claude connector key in Settings, if they want one. You can only
 list and revoke keys (`node scripts/admin.ts connector-key list` and `connector-key revoke`). You
@@ -67,8 +74,14 @@ cannot read one, because only a scrambled copy is stored.
 
 Once a household has members, the admin tool's `invite` command refuses to add people to it: that
 is the household's own decision. It still works for a household that has no members, such as one you
-made that nobody has joined yet. If a household owner is locked out or gone, `household create` makes
-a new household, and you can restore their list into it from an export.
+made that nobody has joined yet.
+
+If a household's owner is locked out or gone, the household and its list are still there. Remove
+the owner with `node scripts/admin.ts member remove <address> --yes`: if other members remain, the
+one who joined first becomes the owner. If nobody is left, `invite <address>` brings in a new first
+person, and because the household then has no owner, that person becomes its owner when they join.
+To start over in a new household instead, `household create` makes one, and
+`node scripts/admin.ts restore <export-file> --household <id>` puts an export's list into it.
 
 ## Removing a person, or a household
 
@@ -86,7 +99,7 @@ node scripts/admin.ts household delete --household <id> --yes
 ```
 
 **This is permanent.** The list, its history, every member's account, their sign-in records, connector
-keys and invitations go, and nothing brings them back. Export first, and give the owner the export
+keys and invitations go, and the admin tool cannot bring them back. Cloudflare's own recovery copies of the databases expire within 30 days. Export first, and give the owner the export
 if they ask for a copy (the privacy page tells people they can). Delete the export file when it is no
 longer needed.
 
@@ -106,7 +119,8 @@ You can, because you hold the admin token:
 - remove people and delete households;
 - end anyone's sessions.
 
-Do these only when someone has asked you to, or to keep the service running. In particular:
+Do these only when someone has asked you for help, or when it is needed to keep the service
+running. In particular:
 
 - Do not read a household's list out of curiosity.
 - Do not paste addresses, lists or exports into an issue, a chat or an AI tool you have not been
@@ -146,20 +160,31 @@ until they move. Keep both addresses on for a while.
    the file is refused, because the `workers.dev` address is already on. Without `keepWorkersDev`, a
    custom domain turns the `workers.dev` address off at the next deploy.
 2. Run `npm run deploy`. Both addresses now serve the same app and the same households.
-3. Set `APP_URL` to the new address (`npx wrangler secret put APP_URL`), so new invitations link to it.
-4. Tell people. Each person must **sign in again on the new address**, and **reinstall the app from
+3. Open the new address yourself and sign in before you tell anyone. A new domain's DNS and
+   certificate can take a few minutes to start working.
+4. Set `APP_URL` to the new address, so new invitations link to it:
+
+   ```sh
+   echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-name>
+   ```
+
+   Running `npm run setup -- --set-secrets` later sets `APP_URL` again, from `customDomain` in
+   `.provisions.local.json`, so keep that line in the file.
+5. Tell people. Each person must **sign in again on the new address**, and **reinstall the app from
    it** (open the new address, then Add to Home Screen). Each address is a separate website to the
    phone, so it keeps a separate sign-in and a separate copy of the list. The new copy fills from the
    server in a moment.
-5. If someone uses a Claude connector, its address in Claude is the old one (`https://<old
+6. If someone uses a Claude connector, its address in Claude is the old one (`https://<old
    address>/api/mcp`). A connector key does not belong to an address, so the same key works on both.
    Change the address in Claude to the new one before you turn the old one off.
-6. Wait until people have moved. **Anything a phone had not sent yet stays on the old address**: the
+7. Wait until people have moved. **Anything a phone had not sent yet stays on the old address**: the
    app keeps its waiting changes in the browser's storage for that address only, and sends them only
    when the app is opened online. So a phone that was offline must open the OLD app once more,
    online, to send them. Then the new address will show them.
-7. Then remove `keepWorkersDev` (or set it to `false`), and deploy again. The old address stops
-   working. An app still installed from it will show a connection problem.
+8. Then remove `keepWorkersDev` (or set it to `false`), and deploy again. The old address stops
+   working. An app still installed from it will show a connection problem. Anyone who never opened
+   the old app online again loses the changes that were still waiting on that phone once the old
+   address stops.
 
 What needs no change for two addresses: sign-in works on each address by itself, the cross-site guard
 compares each request with the address it arrived on, and the sign-in cookie belongs to one address.
@@ -167,7 +192,7 @@ compares each request with the address it arrived on, and the sign-in cookie bel
 
 ## Costs
 
-Your main cost is Cloudflare's Workers Paid plan, which is a flat monthly fee that includes
+Your main cost is Cloudflare's Workers Paid plan, which is a monthly fee that includes
 allowances well above what a few households use; anything beyond those is billed by use. Plunk
 sends the emails, and has a free allowance and paid tiers; each sign-in and each invitation is one
 email. Check each provider's current pricing page before you invite people, and look at the

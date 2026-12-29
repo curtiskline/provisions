@@ -80,30 +80,30 @@ export function renderPrivacyPage(env: PrivacySettings): string {
 <main class="page">
 <p class="back"><a href="/">Back to the app</a></p>
 <h1>Privacy at ${app}</h1>
-<p>This page says what ${app} keeps about you, who handles it, and what you can ask for. ${app} is a shared shopping list for households. It is free and is run by one person.</p>
+<p>This page says what ${app} keeps about you, who handles it, and what you can ask for. ${app} is a shared shopping list for households.</p>
 
 <h2>What is kept about you</h2>
 <ul>
 <li><strong>Your email address.</strong> It is how you sign in. The people in your household can see it.</li>
-<li><strong>Your household's list and its history.</strong> That means the items, what was bought and when, the notes, and the stores. Everyone in your household shares it.</li>
-<li><strong>Your sign-in records.</strong> Each time you sign in, the service keeps a record so you stay signed in. It holds the time, the network (IP) address you used, and the kind of browser or phone. It stops working after ${sessionDays} days without use, and each day you use the app it is renewed. An old record is deleted when you sign out, when you are removed, or the next time it is used after it ran out.</li>
-<li><strong>Sign-in code requests.</strong> Each time a code is asked for your address, the service notes your address and the time, so it can limit how many codes are sent. A note stops counting after ${CODE_NOTE_HOURS} hours and is deleted the next time anyone asks for a code. The code itself is kept in scrambled form for ${codeMinutes} minutes. The service also counts requests per network address over one minute, to slow down people who guess codes.</li>
-<li><strong>Invitations.</strong> An invitation keeps the address that was invited, the household, who invited it, and the date. It works for ${inviteDays} days. If the person never joins, it simply ends, and the record is deleted once it is ${keepDays} days old (this happens the next time anyone is invited). Sometimes an invitation is made for an address that already belongs to a household or already has an invitation waiting. A record is still kept. It cannot be used, it looks like any other waiting invitation, and it is cleared in the same way.</li>
+<li><strong>Your household's list and its history.</strong> That means the items, what was bought and when, the notes, and the stores. Everyone in your household shares it. Each change is marked with a random number for the phone or browser that made it, not with your name or address.</li>
+<li><strong>Your sign-in records.</strong> Each time you sign in, the service keeps a record so you stay signed in. It holds the time, the network (IP) address you used, and the kind of browser or phone. It stops working after ${sessionDays} days without use, and each day you use the app it is renewed. The record is deleted when you sign out or when you are removed. One that has run out is deleted the next time anyone who is invited or a member asks for a sign-in code.</li>
+<li><strong>Sign-in code requests.</strong> Each time a code is asked for your address, the service notes your address and the time, so it can limit how many codes are sent. A note stops counting after ${CODE_NOTE_HOURS} hours and is deleted the next time someone who is invited or already a member asks for a code. A code works for ${codeMinutes} minutes and is stored only in scrambled form, next to your address. The service also counts requests per network address, to slow down people who guess codes. It keeps the network address and a count. The count starts again after a minute. Old counts are cleared as later requests arrive, so on a quiet service one can stay longer.</li>
+<li><strong>Invitations.</strong> An invitation keeps the address that was invited, the household, which member sent it (if one did), and the date. It works for ${inviteDays} days. If the person never joins, it simply ends, and the record is deleted once it is ${keepDays} days old (this happens the next time anyone is invited). If someone invites an address that is already in use, the invitation does nothing, but it is listed as waiting and is cleared like the others. An invitation created when an older, single-household copy of this service was upgraded has no end date, and stays until it is used or cancelled.</li>
 <li><strong>A Claude connector key, if you make one.</strong> Only a scrambled copy of the key is kept, never the key itself, with the date it was made and roughly when it was last used.</li>
 </ul>
 
 <h2>Who handles it</h2>
 <ul>
-<li><strong>Cloudflare</strong> runs the service and stores everything above.</li>
+<li><strong>Cloudflare</strong> runs the service and stores everything above. It also keeps its own technical records of requests, which can include your network address. The service's own log lines are written to leave out email addresses and list contents.</li>
 <li><strong>Plunk</strong> sends the emails. For a sign-in code it sees your address and the code. For an invitation it sees your address, the household's name, the address of the member who invited you, and the link to this site. Plunk keeps its own records under its own rules.</li>
-<li><strong>Anthropic</strong> is involved only if you connect Claude yourself. Then Claude can read the items still to buy, with their notes and stores, look up the names your household uses for things, and add items. It uses a key made for you. It cannot check things off, change or remove anything, or see what was bought before.</li>
+<li><strong>Anthropic</strong> is involved only if you connect Claude yourself. Then Claude can read the items still to buy (with their notes, their stores and whether they are marked urgent) and your household's store names, look up names of things your household has had on its list before, and add items. It uses a key that you make in Settings. It cannot check things off, change or remove anything, or see when or how often things were bought. What Claude reads is handled by Anthropic under its own rules.</li>
 </ul>
 
 <h2>Who can see what</h2>
 <ul>
 <li>People in your household see the list, each other's email addresses, and the invitations that are waiting.</li>
 <li>Other households see nothing of yours.</li>
-<li>The person who runs this service can read any household's list and everyone's email address. They are meant to look only when doing maintenance you have asked for.</li>
+<li>The person who runs this service can read any household's list and everyone's email address. They are meant to look only when someone has asked for help, or when it is needed to keep the service running. They can also switch on a setting, meant for helping someone who cannot get their sign-in email, that would let them sign in as you.</li>
 </ul>
 
 <h2>What is not done</h2>
@@ -111,12 +111,13 @@ export function renderPrivacyPage(env: PrivacySettings): string {
 <li>There is no advertising, and no tracking or analytics scripts. The app loads nothing from other websites.</li>
 <li>Nothing is sold. Nothing is passed to anyone except the companies named above, and only for the purposes given there.</li>
 <li>There is one cookie, the one that keeps you signed in. There are no others.</li>
-<li>Your phone keeps a copy of your list and any changes not yet sent, so the app works without a connection. While you are signing in it also keeps your email address, so a reload does not lose your place. The app files are kept too.</li>
+<li>Your phone keeps a copy of your list and any changes not yet sent, so the app works without a connection. It also keeps the address you signed in with (or, while you are in the middle of signing in, the address you typed), and a random number that identifies that phone or browser to the service. The app files are kept too.</li>
 </ul>
 
 <h2>Getting a copy, or being removed</h2>
 <ul>
 <li>To be removed, ask your household's owner, or ask the person who runs the service. Removing you deletes your account, your sign-in records and any connector key at once. The items you added stay on your household's list.</li>
+<li>A few records that name your address, such as an invitation sent to you by another household, can remain until they are cleared as described under Invitations.</li>
 <li>To get a copy of your household's list, or to have a whole household deleted, ask the person who runs the service. ${contact}</li>
 <li>Cloudflare also keeps its own recovery copies of the databases. They expire within 30 days.</li>
 <li>A phone that already has your list keeps its copy until that person signs out or clears the site's data.</li>
@@ -124,7 +125,7 @@ export function renderPrivacyPage(env: PrivacySettings): string {
 
 <h2>What to expect</h2>
 <ul>
-<li>${app} is free and is run by one person. There is no promise that it will always be available, or that your data will be kept.</li>
+<li>${app} is free, and comes with no promise that it will always be available or that your data will be kept.</li>
 <li>Keep nothing in it that you cannot afford to lose.</li>
 <li>It is meant for adults.</li>
 </ul>

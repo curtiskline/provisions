@@ -17,6 +17,7 @@ import { type BackRef, useReturnFocus } from "../components/StorePicker.tsx";
 import { StoresSettings } from "../components/StoresSettings.tsx";
 import { STORE_LIMIT, USE_ANOTHER_NAME } from "../components/storeForms.ts";
 import { APP_NAME, APP_VERSION } from "../config.ts";
+import { isOffline } from "../data/status.ts";
 import { type MarkNotice, StoreError } from "../data/store.ts";
 import { Button } from "../ui/Button.tsx";
 import { SettingsIcon } from "../ui/icons.tsx";
@@ -112,6 +113,8 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   const { marks, queueLength } = useStoreSnapshot();
   const engine = useEngineSnapshot();
   const status = useStatus();
+  // The privacy page is written by the server and is not kept on the phone, so offline it is only text.
+  const offline = isOffline(engine);
   const update = useUpdateState();
   const canInstall = useInstallAvailable();
   const stores = useLiveStores();
@@ -217,15 +220,22 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
         >
           <span className="font-medium">Household</span>
         </button>
-        <a
-          href="/privacy"
-          className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3"
-        >
-          <span className="font-medium">Privacy</span>
-          <span className="text-muted" aria-hidden="true">
-            Read
-          </span>
-        </a>
+        {offline ? (
+          <div className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3">
+            <span className="font-medium">Privacy</span>
+            <span className="text-muted">Needs a connection</span>
+          </div>
+        ) : (
+          <a
+            href="/privacy"
+            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3"
+          >
+            <span className="font-medium">Privacy</span>
+            <span className="text-muted" aria-hidden="true">
+              Read
+            </span>
+          </a>
+        )}
 
         <button
           type="button"

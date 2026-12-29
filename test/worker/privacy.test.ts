@@ -94,6 +94,20 @@ describe("GET /privacy", () => {
     expect(body).toContain("30 days");
   });
 
+  test("says what the sign-in records and the notes of requests are", () => {
+    const body = renderPrivacyPage({ APP_NAME: "X" });
+    expect(body).not.toContain("run by one person");
+    expect(body).toContain("X is a shared shopping list for households.");
+    expect(body).toContain(
+      "One that has run out is deleted the next time anyone who is invited or a member asks for a sign-in code.",
+    );
+    expect(body).toContain(
+      `A note stops counting after 24 hours and is deleted the next time someone who is invited or already a member asks for a code.`,
+    );
+    expect(body).toContain("is free, and comes with no promise");
+    expect(body).toContain("A few records that name your address");
+  });
+
   test("is a plain GET route outside /api/, so no sign-in rule reaches it", () => {
     expect(app.routes.some((r) => r.method === "GET" && r.path === "/privacy")).toBe(true);
   });
