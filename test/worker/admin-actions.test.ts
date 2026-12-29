@@ -339,3 +339,35 @@ describe("operatorInvitesSince", () => {
     expect(await existingHouseholdId(env.DB, id)).toBe(id);
   });
 });
+
+describe("inviteAction: the end date cannot be read", () => {
+  test("the invitation is made and emailed, and the result carries the log, a null end date and the thrown value", async () => {
+    const id = await newHousehold();
+    plunk.calls = [];
+    const thrown = new Error("db down");
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (/i\."invited_by" FROM "invite" i/.test(sql)) throw thrown;
+            return target.prepare(sql);
+          };
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as D1Database;
+    const result = await inviteAction(depsWith({ DB: db }), id, GUEST);
+    expect(result).toEqual({
+      ok: true,
+      usable: true,
+      listed: true,
+      expiresAt: null,
+      emailed: true,
+      log: { counts: { invited: 1, usable: 1, listed: 1, emailed: 1 }, household: id },
+      expiryLookupFailed: { error: thrown },
+    });
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual([GUEST]);
+    expect(await rows('SELECT COUNT(*) AS n FROM "invite" WHERE "email" = ?1', GUEST)).toBe(1);
+  });
+});

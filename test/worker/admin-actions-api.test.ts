@@ -508,3 +508,169 @@ describe("connector-key/revoke", () => {
     ]);
   });
 });
+
+// ---- follow-ups: injected failures, rule-invalid addresses, bodies of the wrong shape ------------------
+
+/**
+ * The deployment's D1 with two kinds of injected failure, both at the D1 boundary: `throwOn` makes
+ * `prepare` throw for SQL matching it; `failRollback` makes the next `batch` after the household-row
+ * delete is prepared (the rollback's) reject; `ownerCheckPasses` makes `canOwnNewHousehold`'s query
+ * answer "not blocked" whatever is stored (a lost race).
+ */
+function faultyDb(opts: { throwOn?: RegExp; failRollback?: boolean; ownerCheckPasses?: boolean }) {
+  let armed = false;
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (opts.throwOn?.test(sql)) throw new Error("db down");
+          if (opts.failRollback && sql.includes('DELETE FROM "household" WHERE "id"')) armed = true;
+          if (opts.ownerCheckPasses && sql.includes("AS blocked")) {
+            const answer = { first: async () => ({ blocked: 0 }) };
+            return { bind: () => answer };
+          }
+          return target.prepare(sql);
+        };
+      }
+      if (prop === "batch") {
+        return (statements: D1PreparedStatement[]) =>
+          armed ? Promise.reject(new Error("db down")) : target.batch(statements);
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as D1Database;
+}
+
+describe("invite: the log line survives a failed end-date lookup", () => {
+  test("the line is written once with its fields, then the API answers as an uncaught error (500 internal)", async () => {
+    const made = await create("Alder Family", [OWNER]);
+    logged = [];
+    const db = faultyDb({ throwOn: /i\."invited_by" FROM "invite" i/ });
+    const res = await admin(
+      `/invite?household=${made.body.id}`,
+      { email: GUEST },
+      {
+        env: { ...SITE, DB: db } as never,
+      },
+    );
+    // The old handler logged, then awaited the same lookup inside the route: the throw reached the
+    // app's error handler, which answers exactly this.
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "internal" });
+    expect(adminLines()).toEqual([
+      {
+        event: "admin",
+        action: "invite",
+        household: made.body.id,
+        invited: 1,
+        usable: 1,
+        listed: 1,
+        emailed: 1,
+      },
+    ]);
+    expect(await rows("invite", `WHERE "email" = '${GUEST}'`)).toBe(1);
+    expect(plunk.calls.map((c) => c.payload.to)).toContain(GUEST);
+  });
+});
+
+describe("household/create: a failed rollback is told, in both places it can happen", () => {
+  test("the owner's invitation came out void and the rollback fails: 500 rollback_failed, rolledBack 0", async () => {
+    await householdWithOwner();
+    logged = [];
+    const db = faultyDb({ failRollback: true, ownerCheckPasses: true });
+    const res = await admin(
+      "/household/create",
+      { name: "Birch Family", emails: [OWNER] },
+      {
+        env: { ...SITE, DB: db } as never,
+      },
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "rollback_failed" });
+    expect(adminLines()).toEqual([
+      { event: "admin", action: "household-create", created: 0, rolledBack: 0, ownerVoid: 1 },
+    ]);
+    // The half-made household is still there, as the answer warns.
+    expect(await rows("household")).toBe(2);
+  });
+
+  test("the owner's invitation came out void and the rollback works: 409 owner_unusable, rolledBack 1", async () => {
+    await householdWithOwner();
+    logged = [];
+    const db = faultyDb({ ownerCheckPasses: true });
+    const res = await admin(
+      "/household/create",
+      { name: "Birch Family", emails: [OWNER] },
+      {
+        env: { ...SITE, DB: db } as never,
+      },
+    );
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "owner_unusable" });
+    expect(adminLines()).toEqual([
+      { event: "admin", action: "household-create", created: 0, rolledBack: 1, ownerVoid: 1 },
+    ]);
+    expect(await rows("household")).toBe(1);
+  });
+
+  test("the list cannot be readied and the rollback fails: 500 rollback_failed, rolledBack 0", async () => {
+    const failing = {
+      getByName: () => ({
+        adminInit: async () => {
+          throw new Error("object unreachable");
+        },
+      }),
+    };
+    const db = faultyDb({ failRollback: true });
+    const res = await admin(
+      "/household/create",
+      { name: "Alder Family", emails: [OWNER] },
+      {
+        env: { ...SITE, HOUSEHOLD: failing, DB: db } as never,
+      },
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "rollback_failed" });
+    expect(adminLines()).toEqual([
+      { event: "admin", action: "household-create", created: 0, rolledBack: 0 },
+    ]);
+  });
+});
+
+describe("household/create: addresses shaped like one that the rules refuse", () => {
+  test.each(["a@b.c", "bad name@example.com".replace(" ", "!"), "ünï@example.com"])(
+    "%s is 400 invalid_address from the rules, logged created 0, nothing made",
+    async (address) => {
+      const answer = await create("Alder Family", [address]);
+      expect(answer).toEqual({ status: 400, body: { error: "invalid_address" } });
+      expect(adminLines()).toEqual([{ event: "admin", action: "household-create", created: 0 }]);
+      expect(await rows("household")).toBe(0);
+      expect(await rows("deployment_state")).toBe(0);
+    },
+  );
+});
+
+describe("the five address routes with no address or a number for one", () => {
+  test.each([
+    "/sessions/end",
+    "/invite",
+    "/invite/cancel",
+    "/member/remove",
+    "/connector-key/revoke",
+  ])(
+    "%s answers 400 bad_request for {} and for a numeric email, and logs nothing",
+    async (path) => {
+      await create("Alder Family", [OWNER]);
+      logged = [];
+      for (const body of [{}, { email: 7 }, { email: null }, { email: ["a@example.com"] }]) {
+        const answer = await post(path, body);
+        expect(answer, `${path} ${JSON.stringify(body)}`).toEqual({
+          status: 400,
+          body: { error: "bad_request" },
+        });
+      }
+      expect(adminLines()).toEqual([]);
+    },
+  );
+});

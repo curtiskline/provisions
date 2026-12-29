@@ -59,14 +59,17 @@ export function authForEnv(
  * Cloudflare routes by hostname, so a client cannot choose a hostname that is not ours.
  */
 export function authFor(c: Context<AppEnv>): Auth {
-  let waitUntil: (p: Promise<unknown>) => void;
+  return authForEnv(c.env, new URL(c.req.url).origin, waitUntilOf(c));
+}
+
+/** The request's `ctx.waitUntil`, or (when there is no execution context, as in some tests) a stand-in that swallows a failure. */
+export function waitUntilOf(c: Context<AppEnv>): (promise: Promise<unknown>) => void {
   try {
     const ctx = c.executionCtx;
-    waitUntil = (p) => ctx.waitUntil(p);
+    return (p) => ctx.waitUntil(p);
   } catch {
-    waitUntil = (p) => void p.catch(() => {});
+    return (p) => void p.catch(() => {});
   }
-  return authForEnv(c.env, new URL(c.req.url).origin, waitUntil);
 }
 
 /**

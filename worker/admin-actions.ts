@@ -28,6 +28,7 @@ import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
 import type { Env } from "./env.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
 import {
+  type CreateHouseholdResult as CreateRulesResult,
   cancelInvite,
   canOwnNewHousehold,
   createHousehold,
@@ -61,6 +62,13 @@ export interface ActionLog {
 /** The most addresses one household creation may name. */
 export const MAX_CREATE_ADDRESSES = 10;
 
+/** What `createHousehold` can refuse with, and the error each becomes. Total: a new refusal is a compile error here. */
+const RULE_REFUSALS = {
+  "invalid-name": "invalid_name",
+  "invalid-address": "invalid_address",
+  "no-addresses": "no_addresses",
+} as const satisfies Record<Exclude<CreateRulesResult["outcome"], "created">, CreateHouseholdError>;
+
 /** The longest household name text accepted before the name rules run. */
 const MAX_NAME_INPUT = 200;
 /** The longest address text accepted. */
@@ -75,10 +83,13 @@ export function parseAddress(raw: unknown): string | null {
     : null;
 }
 
+/** Why an invitation's email did not go out: any outcome but `sent`. */
+export type NotEmailedReason = Exclude<InvitationOutcome, "sent">;
+
 /** What the operator is told about one invitation's email. Operator-side only: a member-facing route must not show this. */
-export const emailAnswer = (
-  outcome: InvitationOutcome,
-): { emailed: boolean; reason?: InvitationOutcome } =>
+export type EmailAnswer = { emailed: true } | { emailed: false; reason: NotEmailedReason };
+
+export const emailAnswer = (outcome: InvitationOutcome): EmailAnswer =>
   outcome === "sent" ? { emailed: true } : { emailed: false, reason: outcome };
 
 // ---- create a household ---------------------------------------------------------------------------
@@ -86,7 +97,7 @@ export const emailAnswer = (
 export type CreateInvitationResult =
   | { email: string; outcome: "void" }
   | { email: string; outcome: "emailed" }
-  | { email: string; outcome: "not-emailed"; reason: InvitationOutcome };
+  | { email: string; outcome: "not-emailed"; reason: Exclude<NotEmailedReason, "void"> };
 
 export type CreateHouseholdError =
   | "invalid_name"
@@ -142,7 +153,7 @@ export async function createHouseholdAction(
   if (created.outcome !== "created") {
     return {
       ok: false,
-      error: created.outcome.replace("-", "_") as CreateHouseholdError,
+      error: RULE_REFUSALS[created.outcome],
       log: { counts: { created: 0 } },
     };
   }
@@ -260,19 +271,21 @@ export async function createHouseholdAction(
 export type InviteError = "bad_request" | "has_members" | "limit" | "no_household";
 
 export type InviteResult =
-  | {
+  | ({
       ok: true;
       /** A person can sign in with it (false: the address is a member of, or invited to, another household, or already holds the operator's invitation). */
       usable: boolean;
       /** Whether the allow-list (when non-empty) names the address. */
       listed: boolean;
       expiresAt: number | null;
-      /** Whether the invitation email went out. */
-      emailed: boolean;
-      /** Why not, when it did not. */
-      reason?: InvitationOutcome;
       log: ActionLog;
-    }
+      /**
+       * Set when the invitation was made but reading back its end date threw: `expiresAt` is null
+       * and `error` is what was thrown. The API logs, then rethrows it (as it always did); a page
+       * says the end date could not be read.
+       */
+      expiryLookupFailed?: { error: unknown };
+    } & EmailAnswer)
   | { ok: false; error: InviteError; log?: ActionLog };
 
 /**
@@ -321,15 +334,29 @@ export async function inviteAction(
     },
     household,
   };
-  const pending = (await listPendingInvites(env.DB, household)).find((i) => i.email === email);
-  return {
-    ok: true,
-    usable,
-    listed,
-    expiresAt: pending?.expiresAt ?? null,
-    ...emailAnswer(outcome),
-    log,
-  };
+  // The invitation exists and the email has gone (or been refused) by now: a failure here must not
+  // hide that, so it is carried in the result.
+  try {
+    const pending = (await listPendingInvites(env.DB, household)).find((i) => i.email === email);
+    return {
+      ok: true,
+      usable,
+      listed,
+      expiresAt: pending?.expiresAt ?? null,
+      ...emailAnswer(outcome),
+      log,
+    };
+  } catch (error) {
+    return {
+      ok: true,
+      usable,
+      listed,
+      expiresAt: null,
+      ...emailAnswer(outcome),
+      log,
+      expiryLookupFailed: { error },
+    };
+  }
 }
 
 // ---- cancel an invitation -------------------------------------------------------------------------

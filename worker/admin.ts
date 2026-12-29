@@ -11,6 +11,9 @@
 //   no / wrong / wrong-scheme token           401 { error: "unauthorized" }
 //   anything else not listed below            404 (including a GET to a listed path)
 //
+// The six everyday actions (create a household, invite, cancel an invitation, remove a member, end
+// sessions, revoke a connector key) live in worker/admin-actions.ts, shared with the admin pages.
+//
 // Routes (all POST, JSON body, read under the sync route's byte cap). Each is household-scoped (it
 // acts on one household, named by the query parameter `household`) or deployment-wide (by address, or
 // global). The table below says which (its `scope`), and the one handler resolves the household
@@ -133,7 +136,7 @@ import {
   listPendingInvites,
 } from "./households.ts";
 import { authMembership } from "./membership.ts";
-import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
+import { type AppEnv, authConfigured, authFor, rawPathname, waitUntilOf } from "./session.ts";
 import { readCapped } from "./sync.ts";
 
 /** The most addresses one `household/create` request may name (it lives with the action). */
@@ -212,14 +215,7 @@ const objectFailure = (c: Context<AppEnv>, error: string) =>
 
 /** What the action functions need from this request: the settings, the origin it arrived on, and waitUntil. */
 function depsOf(c: Context<AppEnv>): ActionDeps {
-  let waitUntil: (p: Promise<unknown>) => void;
-  try {
-    const ctx = c.executionCtx;
-    waitUntil = (p) => ctx.waitUntil(p);
-  } catch {
-    waitUntil = (p) => void p.catch(() => {});
-  }
-  return { env: c.env, origin: new URL(c.req.url).origin, waitUntil };
+  return { env: c.env, origin: new URL(c.req.url).origin, waitUntil: waitUntilOf(c) };
 }
 
 /** Emits the one log line an action's result describes, if it describes one. */
@@ -480,12 +476,13 @@ scoped("/invite", "invite", async (c, body, hid) => {
       ? c.json({ error: "no_household" }, 404)
       : c.json({ error: result.error }, 409);
   }
+  // The line is written first; then the failure is let through as it always was (a 500).
+  if (result.expiryLookupFailed !== undefined) throw result.expiryLookupFailed.error;
   return c.json({
     usable: result.usable,
     listed: result.listed,
     expiresAt: result.expiresAt,
-    emailed: result.emailed,
-    ...(result.reason === undefined ? {} : { reason: result.reason }),
+    ...(result.emailed ? { emailed: true } : { emailed: false, reason: result.reason }),
   });
 });
 
@@ -506,7 +503,7 @@ scoped("/member/remove", "member-remove", async (c, body, hid) => {
 });
 
 /** The status each create refusal answers with. */
-const CREATE_STATUS: Record<CreateHouseholdError, 400 | 409 | 500> = {
+const CREATE_STATUS = {
   invalid_name: 400,
   no_addresses: 400,
   too_many_addresses: 400,
@@ -515,7 +512,7 @@ const CREATE_STATUS: Record<CreateHouseholdError, 400 | 409 | 500> = {
   holds_earlier_list: 409,
   rollback_failed: 500,
   internal: 500,
-};
+} as const satisfies Record<CreateHouseholdError, 400 | 409 | 500>;
 
 route("/household/create", "household-create", async (c, body) => {
   const result = await createHouseholdAction(depsOf(c), body.name, body.emails);

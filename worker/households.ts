@@ -791,9 +791,9 @@ export async function canOwnNewHousehold(
 }
 
 /**
- * Read-only: how many invitations the operator has made (`invited_by` IS NULL) at or after `sinceMs`,
- * void and cancelled ones included (each was a request to send). For a ceiling on the invitations
- * sent from the admin web pages.
+ * Read-only: how many invitation rows the operator made (`invited_by` IS NULL) at or after
+ * `sinceMs`: every one, whether made from the command-line tool, by `household create` or from the
+ * admin web pages, void and cancelled ones included. It counts requests to invite, not emails sent.
  */
 export async function operatorInvitesSince(db: D1Database, sinceMs: number): Promise<number> {
   const row = await db
