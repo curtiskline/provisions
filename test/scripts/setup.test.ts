@@ -65,6 +65,13 @@ interface World {
   healthy: boolean;
   /** The deployment already has a household (what `admin households` lists). */
   householdsExist: boolean;
+  /** The names `wrangler secret list` shows; a `secret put` adds one. */
+  secretNames: Set<string>;
+  secretListFails: boolean;
+  /** What `household create` reports for each address ("emailed" or "not-emailed"). */
+  inviteOutcome: "emailed" | "not-emailed";
+  /** What `secret put` does: fail the named secret. */
+  putFails: string | null;
   fetched: string[];
   sleeps: number;
   answers: string[];
@@ -96,6 +103,10 @@ function world(overrides: Partial<World> = {}): World {
     unregistered: 0,
     healthy: true,
     householdsExist: false,
+    secretNames: new Set(),
+    secretListFails: false,
+    inviteOutcome: "emailed",
+    putFails: null,
     fetched: [],
     sleeps: 0,
     answers: [],
@@ -153,9 +164,23 @@ function makeDeps(w: World, env: Record<string, string | undefined> = {}): Setup
           return { status: 1, stdout: "", stderr: w.deployFails };
         }
         w.workerExists = true;
+        if (flag >= 0) {
+          for (const name of ["BETTER_AUTH_SECRET", "ADMIN_TOKEN", "PLUNK_API_KEY", "EMAIL_FROM"])
+            w.secretNames.add(name);
+        }
         return ok("Deployed https://list.fake-account.workers.dev\n");
       }
-      if (joined.startsWith("npx wrangler secret put")) return ok("Success");
+      if (joined.startsWith("npx wrangler secret list")) {
+        if (w.secretListFails) return { status: 1, stdout: "", stderr: "boom" };
+        return ok(
+          JSON.stringify([...w.secretNames].map((name) => ({ name, type: "secret_text" }))),
+        );
+      }
+      if (joined.startsWith("npx wrangler secret put")) {
+        if (w.putFails === args[3]) return { status: 1, stdout: "", stderr: "put failed" };
+        w.secretNames.add(args[3] as string);
+        return ok("Success");
+      }
       if (joined.startsWith("node scripts/admin.ts init")) {
         return ok("Set up: the list is ready and empty.\n");
       }
@@ -168,7 +193,13 @@ function makeDeps(w: World, env: Record<string, string | undefined> = {}): Setup
       }
       if (joined.startsWith("node scripts/admin.ts household create")) {
         w.householdsExist = true;
-        return ok("Household created: household  Home\n  one@example.com  invited, email sent\n");
+        const line =
+          w.inviteOutcome === "emailed"
+            ? "invited, email sent"
+            : "invited, NOT emailed (the server has no APP_URL setting (or it is not a plain https address))";
+        return ok(
+          `Household created: household  Home\n  one@example.com  ${line}\n  two@example.com  ${line}\n`,
+        );
       }
       // config generation, build and the target check
       return ok();
@@ -1087,5 +1118,96 @@ describe("setup: the help text", () => {
     const w = world();
     expect(await runSetup(w, ["--help"])).toBe(0);
     expect(w.out).toContain("--adopt-existing");
+  });
+});
+
+describe("setup: review fixes", () => {
+  const putsOf = (w: World, name: string) =>
+    called(w, "secret put").filter((call) => call.args[3] === name);
+
+  test("a re-run after APP_URL could not be set sets it, then the household is made with emails", async () => {
+    const w = world({ putFails: "APP_URL" });
+    expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(1);
+    expect(w.err).toContain("Step 7");
+    expect(w.secretNames.has("APP_URL")).toBe(false);
+    expect(called(w, "household create")).toHaveLength(0);
+    w.putFails = null;
+    w.out = "";
+    w.err = "";
+    expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(0);
+    expect(w.secretNames.has("APP_URL")).toBe(true);
+    expect(putsOf(w, "APP_URL").at(-1)?.input).toBe("https://list.example.com");
+    expect(called(w, "household create")).toHaveLength(1);
+    expect(w.out).toContain("Setup is finished.");
+  });
+
+  test("a re-run never overwrites an APP_URL that is already there", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    w.calls = [];
+    expect(await runSetup(w, ["--non-interactive"])).toBe(0);
+    expect(called(w, "secret list")).toHaveLength(1);
+    expect(called(w, "secret put")).toHaveLength(0);
+    // --set-secrets is the way to change it.
+    expect(
+      await runSetup(w, ["--non-interactive", "--set-secrets", "--email-from", FROM], {
+        PLUNK_API_KEY: PLUNK_KEY,
+      }),
+    ).toBe(0);
+    expect(putsOf(w, "APP_URL")).toHaveLength(1);
+  });
+
+  test("when the secret names cannot be read, nothing is set and the run says so", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    w.secretNames.delete("APP_URL");
+    w.secretListFails = true;
+    w.calls = [];
+    w.out = "";
+    expect(await runSetup(w, ["--non-interactive"])).toBe(0);
+    expect(called(w, "secret put")).toHaveLength(0);
+    expect(w.out).toContain("APP_URL was not checked or set");
+  });
+
+  test("when invitations were not emailed the last lines say so instead of finished", async () => {
+    const w = world({ inviteOutcome: "not-emailed" });
+    expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(0);
+    expect(w.out).not.toContain("Setup is finished");
+    expect(w.out).toContain("NOT every invitation email was sent");
+    expect(w.out).toContain("invite cancel");
+  });
+
+  test("the household result shows each address's outcome without the addresses", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    expect(w.out).toContain("address 1 invited, email sent");
+    expect(w.out).toContain("address 2 invited, email sent");
+    expect(w.out).not.toContain("<hidden>");
+    expect(everythingPrinted(w)).not.toContain("one@example.com");
+  });
+
+  test("--set-secrets with --emails says the allow-list is unchanged and how to change it", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    w.out = "";
+    await runSetup(
+      w,
+      ["--non-interactive", "--set-secrets", "--emails", EMAILS, "--email-from", FROM],
+      { PLUNK_API_KEY: PLUNK_KEY },
+    );
+    expect(w.out).toContain("--emails does not change the allow-list");
+    expect(w.out).toContain("npx wrangler secret put ALLOWED_EMAILS");
+    // Without --set-secrets there is nothing to say.
+    w.out = "";
+    await runSetup(w, ["--non-interactive", "--emails", EMAILS]);
+    expect(w.out).not.toContain("does not change the allow-list");
+  });
+
+  test("the final text does not claim a household was given when that step was skipped", async () => {
+    const w = world({ householdsExist: true });
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    expect(w.out).toMatch(/\[9\/9\].*: skipped/);
+    expect(w.out).not.toContain("an address you gave for the first household");
+    expect(w.out).toContain("an address that has been invited");
   });
 });

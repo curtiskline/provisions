@@ -3470,3 +3470,141 @@ describe("the sign-in-code command when the deployment switched it off", () => {
     expect(result.out).toContain("123456 (valid for 10 minutes)");
   });
 });
+
+describe("review fixes in the admin tool", () => {
+  const createPath = "/api/admin/household/create";
+
+  test("a household name that looks like the token option is data after --", async () => {
+    for (const name of ["-t", "--token", "--tokenx"]) {
+      const result = await run(["household", "create", "--", name, "a@example.com"], {
+        handler: (call) =>
+          call.path === createPath
+            ? {
+                body: {
+                  id: "cedar-1",
+                  name: "x",
+                  invitations: [{ email: "a@example.com", outcome: "emailed" }],
+                },
+              }
+            : {},
+      });
+      expect(result.code, name).toBe(0);
+      expect(result.calls.find((c) => c.path === createPath)?.body).toMatchObject({ name });
+    }
+    // Before the `--` it is still refused, in every spelling.
+    for (const argv of [
+      ["--token", "x", "households"],
+      ["-t", "x", "households"],
+      ["households", "--token=x"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.err).toContain("never accepted on the command line");
+      expect(result.calls).toEqual([]);
+    }
+  });
+
+  test("a server with households but without the create route says it does not know the command", async () => {
+    const result = await run(["household", "create", "Alder Family", "a@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/households"
+          ? {
+              body: {
+                households: [{ id: "household", name: "Home", createdAt: 1, memberCount: 2 }],
+              },
+            }
+          : { status: 404, body: { error: "not_found" } },
+      handlesHouseholds: true,
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("does not know the household create command");
+    expect(result.err).not.toContain("no households yet");
+  });
+
+  test("a server with households but without the delete route says it does not know the command", async () => {
+    const result = await run(["household", "delete", "--household", "household", "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/delete"
+          ? { status: 404, body: { error: "not_found" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("does not know the household delete command");
+  });
+
+  test("deleting a household twice words the second as already gone or never existed", async () => {
+    for (const handler of [
+      (call: Call) => (call.path === "/api/admin/households" ? { body: { households: [] } } : {}),
+      (call: Call) =>
+        call.path === "/api/admin/households"
+          ? {
+              body: {
+                households: [{ id: "household", name: "Home", createdAt: 1, memberCount: 2 }],
+              },
+            }
+          : { status: 404, body: { error: "no_household" } },
+    ]) {
+      const result = await run(["household", "delete", "--household", "household", "--yes"], {
+        handler,
+        handlesHouseholds: true,
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("already deleted, or it never existed");
+    }
+  });
+
+  test.each([
+    ["holds_earlier_list", /holds a list from before households[\s\S]*ALLOWED_EMAILS/],
+    ["owner_unusable", /first address cannot be the owner of a new household/],
+  ])("household create explains a 409 (%s) and says nothing was made", async (error, words) => {
+    const result = await run(["household", "create", "Alder Family", "a@example.com"], {
+      handler: (call) => (call.path === createPath ? { status: 409, body: { error } } : {}),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(words);
+    expect(result.err.toLowerCase()).toContain("nothing was made");
+  });
+
+  test("a not-listed address is warned about, in household create and in invite", async () => {
+    const created = await run(["household", "create", "Alder Family", "a@example.com"], {
+      handler: (call) =>
+        call.path === createPath
+          ? {
+              body: {
+                id: "cedar-1",
+                name: "Alder Family",
+                invitations: [
+                  { email: "a@example.com", outcome: "not-emailed", reason: "not-listed" },
+                ],
+              },
+            }
+          : {},
+    });
+    expect(created.code).toBe(0);
+    expect(created.out).toContain("NOT emailed (that address is not on ALLOWED_EMAILS");
+    expect(created.out).toContain("WARNING: that address is not on ALLOWED_EMAILS");
+    const invited = await run(["invite", "a@example.com"], {
+      handler: (call) =>
+        call.path === "/api/admin/invite"
+          ? {
+              body: {
+                usable: true,
+                listed: false,
+                expiresAt: 1_700_600_000_000,
+                emailed: false,
+                reason: "not-listed",
+              },
+            }
+          : {},
+    });
+    expect(invited.out).toContain("not on ALLOWED_EMAILS");
+    expect(invited.out).toContain("WARNING");
+  });
+
+  test("the help says how an invited person locked out of codes gets a fresh allowance", async () => {
+    const result = await run(["--help"]);
+    expect(result.out).toContain("fresh allowance");
+    expect(result.out).toContain("invite cancel <address> --yes");
+    expect(result.out).toContain("ADMIN_SIGN_IN_CODES=on");
+  });
+});

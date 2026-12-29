@@ -156,6 +156,10 @@ not go out, and then you tell the person yourself. household create makes a hous
 list and invites the addresses you give (the first becomes its owner); at most 10 addresses.
 member remove deletes the member's account, sessions and connector key, so it refuses to run without
 --yes. invite cancel withdraws the address's pending invitations in that household (also with --yes).
+An invited address (not yet a member) can be sent only 3 sign-in codes a day, which a stranger or
+the invitee can use up; invite and household create give each address they invite a fresh allowance,
+so "invite cancel <address> --yes" then "invite <address>" is the way out (the other is
+ADMIN_SIGN_IN_CODES=on on the server, then sign-in-code).
 
 household delete DELETES a household for good: its list, every member's account, sessions and
 connector keys, and its invitations. EXPORT FIRST (export --household <id>), because nothing brings
@@ -567,6 +571,10 @@ const SERVER_TOO_OLD_FOR_ID = (id: string | undefined): string =>
     : "This server is older than this tool and has no households, so --household cannot apply; run the command again without --household. Nothing was changed.";
 const SERVER_TOO_OLD =
   "This server is older than this tool and has no households yet; deploy the current version first. Nothing was changed.";
+const SERVER_LACKS_COMMAND = (command: string): string =>
+  `This server has households but does not know the ${command} command: it is older than this tool. Deploy the current version first. Nothing was changed.`;
+const DELETE_GONE =
+  "There is no household with that id: it was already deleted, or it never existed. Nothing was changed.";
 const NO_HOUSEHOLD =
   'There is no household yet. Make one with: household create "<name>" <address> [<address>...], then run this again. (A deployment upgraded from one household makes its first from ALLOWED_EMAILS.)';
 
@@ -1440,6 +1448,8 @@ function reasonText(reason: unknown): string {
       return "the email service did not accept it";
     case "refused-name":
       return "the household name or an address cannot be put in an email";
+    case "not-listed":
+      return "that address is not on ALLOWED_EMAILS, so it could not sign in";
     case "void":
       return "the invitation is void";
     default:
@@ -1527,7 +1537,23 @@ async function cmdHouseholdCreate(ctx: Context, args: string[], opts: Options): 
   const reply = await ctx
     .client()
     .post("/api/admin/household/create", { name, emails: addresses }, 0);
-  if (reply.status === 404 && reply.body.error === "not_found") throw new ToolError(SERVER_TOO_OLD);
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    // An old server has no households at all; a newer one that lacks only this route does.
+    const probe = await ctx.client().post("/api/admin/households", {});
+    throw new ToolError(
+      probe.status === 200 ? SERVER_LACKS_COMMAND("household create") : SERVER_TOO_OLD,
+    );
+  }
+  if (reply.status === 409 && reply.body.error === "holds_earlier_list") {
+    throw new ToolError(
+      "this deployment already holds a list from before households, so a new household would open it; nothing was made. To keep that list, set ALLOWED_EMAILS to its members' addresses and make any request (the upgrade step makes its household), then use household create for others.",
+    );
+  }
+  if (reply.status === 409 && reply.body.error === "owner_unusable") {
+    throw new ToolError(
+      "the first address cannot be the owner of a new household (it already belongs to a household or has an invitation); put an address that is new to this deployment first. Nothing was made.",
+    );
+  }
   const refusal =
     typeof reply.body.error === "string" ? CREATE_REFUSALS[reply.body.error] : undefined;
   if (reply.status === 400 && refusal !== undefined)
@@ -1560,6 +1586,11 @@ async function cmdHouseholdCreate(ctx: Context, args: string[], opts: Options): 
     else if (outcome === "not-emailed") {
       notEmailed += 1;
       lines.push(`  ${email}  invited, NOT emailed (${reasonText(reason)})`);
+      if (reason === "not-listed") {
+        lines.push(
+          "    WARNING: that address is not on ALLOWED_EMAILS, so the person cannot sign in until you add it there or delete the list.",
+        );
+      }
     } else if (outcome === "void") {
       lines.push(`  ${email}  void: already a member or already invited, nothing was sent`);
     } else throw bad();
@@ -1588,7 +1619,7 @@ async function cmdHouseholdDelete(base: Context, args: string[], opts: Options):
     throw new ToolError(SERVER_TOO_OLD);
   if (listed.status !== 200) throw new ToolError(failure(listed));
   const row = householdsOf(listed.body).find((entry) => entry.id === id);
-  if (row === undefined) throw new ToolError(NO_SUCH_HOUSEHOLD);
+  if (row === undefined) throw new ToolError(DELETE_GONE);
   if (opts.yes !== true) {
     base.say(
       `household delete would delete the household ${row.name} (${shownId(row.id)}) for good: its list, its ${row.memberCount} member account(s) with their sessions and connector keys, and its invitations. Nothing was deleted.`,
@@ -1599,8 +1630,10 @@ async function cmdHouseholdDelete(base: Context, args: string[], opts: Options):
   }
   const client = base.client().forHousehold(id, true);
   const reply = await client.post("/api/admin/household/delete", { confirm: id }, 0);
-  if (reply.status === 404 && reply.body.error === "no_household")
-    throw new ToolError(NO_SUCH_HOUSEHOLD);
+  if (reply.status === 404 && reply.body.error === "no_household") throw new ToolError(DELETE_GONE);
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    throw new ToolError(SERVER_LACKS_COMMAND("household delete"));
+  }
   if (reply.status === 500) {
     throw new ToolError(
       "the delete did not finish; nothing more can be lost by running the same command again",
@@ -1669,7 +1702,9 @@ export async function main(
   };
 
   // The token is never taken from an argument, in any spelling.
-  if (argv.some((arg) => /^-{1,2}t(oken)?(=|$)/i.test(arg) || /^--token/i.test(arg))) {
+  // Words after a bare `--` are data (a household name may be `-t`), so the scan stops there.
+  const optionWords = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  if (optionWords.some((arg) => /^-{1,2}t(oken)?(=|$)/i.test(arg) || /^--token/i.test(arg))) {
     err(
       "The token is never accepted on the command line. Use the token file or PROVISIONS_ADMIN_TOKEN.\n",
     );

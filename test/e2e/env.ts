@@ -3,9 +3,14 @@
 // values. The email addresses are example.com ones and the sending key is an obvious fake.
 
 import { randomBytes } from "node:crypto";
-import { E2E_FAKE_KEY_PREFIX, E2E_PHONE_A_EMAIL } from "../../scripts/e2e-marks.ts";
+import {
+  E2E_APP_URL,
+  E2E_FAKE_KEY_PREFIX,
+  E2E_PHONE_A_EMAIL,
+  E2E_PORT,
+} from "../../scripts/e2e-marks.ts";
 
-export const E2E_PORT = 4173;
+export { E2E_PORT };
 export const PHONE_A_EMAIL = E2E_PHONE_A_EMAIL;
 export const PHONE_B_EMAIL = "phone-b@example.com";
 // A second household's two people, and an address nobody invited.
@@ -43,8 +48,35 @@ export function e2eSecrets(): Record<string, string> {
     ADMIN_TOKEN: need("E2E_ADMIN_TOKEN"),
     PLUNK_API_KEY: need("E2E_PLUNK_API_KEY"),
     EMAIL_FROM: need("E2E_EMAIL_FROM"),
-    APP_URL: `http://localhost:${E2E_PORT}`,
+    APP_URL: E2E_APP_URL,
     EMAIL_SENDING: "off",
     ADMIN_SIGN_IN_CODES: "on",
   };
+}
+
+/** The text of the `.dev.vars.e2e` file the build is made from (and no other form of it). */
+export function e2eVarsFileText(secrets: Record<string, string> = e2eSecrets()): string {
+  return `${Object.entries(secrets)
+    .map(([name, value]) => `${name}='${value}'`)
+    .join("\n")}\n`;
+}
+
+/** The names and values of a vars file (the one the build copies into dist), or the unreadable lines. */
+export function parseVarsFile(text: string): {
+  found: Map<string, string[]>;
+  unreadable: number;
+} {
+  const found = new Map<string, string[]>();
+  let unreadable = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "") continue;
+    const match = /^([A-Z][A-Z0-9_]*)=(['"`])(.*)\2$/.exec(line);
+    if (match === null) {
+      unreadable += 1;
+      continue;
+    }
+    const [, key, , value] = match as unknown as [string, string, string, string];
+    found.set(key, [...(found.get(key) ?? []), value]);
+  }
+  return { found, unreadable };
 }

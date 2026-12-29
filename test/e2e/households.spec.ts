@@ -12,7 +12,7 @@ import {
   expect,
   guardedContext,
   listHouseholds,
-  signInCode,
+  signIn,
   signInCodeStatus,
   test,
 } from "./helpers.ts";
@@ -84,7 +84,6 @@ test("a phone signed in to one household and then another carries nothing across
   // no later spec uses C.
   const c = await phone(PHONE_C_EMAIL);
   const b = await phone(PHONE_B_EMAIL);
-  const d = await phone(PHONE_D_EMAIL);
 
   // C goes offline and adds an item that is never sent.
   await c.context.setOffline(true);
@@ -101,19 +100,20 @@ test("a phone signed in to one household and then another carries nothing across
 
   // The same phone is then signed in as A, of the other household.
   await c.page.getByRole("button", { name: "Sign in to sync" }).click();
-  await c.page.getByLabel("Email address").fill(PHONE_A_EMAIL);
-  await c.page.getByRole("button", { name: "Send code" }).click();
-  await expect(c.page.getByLabel("Code")).toBeVisible();
-  await c.page.getByLabel("Code").fill(await signInCode(PHONE_A_EMAIL));
-  await c.page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await signIn(c.page, PHONE_A_EMAIL);
   await expect(c.list.addLink()).toBeVisible();
 
-  // Neither the item nor a "waiting" change came with it, here or on the first household's other
-  // phone; and it never reached the household it was made in (its owner never signed back in).
+  // Nothing came with the sign-in: the item is not on this phone and no change is waiting.
   await expect(c.list.openLine(unsent)).toHaveCount(0);
   await expect(c.list.chip(/changes? waiting/)).toHaveCount(0);
-  await c.page.waitForTimeout(4000);
+
+  // This phone now syncs as A. A marker it adds reaches B (the first household's other phone), so
+  // the sync has really run both ways; only then can the item's absence on B mean anything.
+  const marker = named("Leakfig marker");
+  const addMarker = await c.list.openAdd();
+  await addMarker.add(marker);
+  await addMarker.back();
+  await expect(b.list.openLine(marker)).toBeVisible({ timeout: SYNC_WAIT });
   await expect(b.list.openLine(unsent)).toHaveCount(0);
   await expect(c.list.openLine(unsent)).toHaveCount(0);
-  await expect(d.list.openLine(unsent)).toHaveCount(0);
 });

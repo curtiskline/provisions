@@ -15,15 +15,16 @@ import {
   isInvitableAddress,
   normalizeAddress,
 } from "../../shared/household-rules.ts";
+import { listPermits } from "../allowlist.ts";
 import { CODE_LENGTH } from "../auth.ts";
 import type { InviteEmail } from "../households.ts";
 import { deliver, escapeHtml, type MailEnv } from "./send.ts";
 
-export type InvitationEnv = MailEnv & { APP_URL?: string };
+export type InvitationEnv = MailEnv & { APP_URL?: string; ALLOWED_EMAILS?: string };
 
 /** What happened to one invitation's email. Only `sent` means a message went out. */
 export type InvitationOutcome =
-  "sent" | "void" | "no-site-address" | "sending-off" | "failed" | "refused-name";
+  "sent" | "void" | "no-site-address" | "sending-off" | "failed" | "refused-name" | "not-listed";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -77,12 +78,16 @@ function inviterForEmail(address: unknown): string | null {
 
 export interface BuiltInvitation {
   subject: string;
-  text: string;
+  /**
+   * The paragraphs as plain text: the one source the HTML is made from. Plunk's send API takes an
+   * HTML body only (no plain-text alternative), so nothing sends them as text; tests read them.
+   */
+  paragraphs: string[];
   html: string;
 }
 
 /**
- * Subject, plain text and HTML for an invitation. Pure. `ttlMs` is how long the invitation lasts
+ * Subject, paragraphs and HTML for an invitation. Pure. `ttlMs` is how long the invitation lasts
  * (null: it never expires, and the sentence about it is left out). Returns null when the household
  * name or the inviter's address is not fit to appear in an email, so nothing can be built from it.
  */
@@ -102,29 +107,22 @@ export function buildInvitation(
     inviter === null
       ? `You have been invited to the shopping list ${name} on ${app}.`
       : `${inviter} invited you to the shopping list ${name} on ${app}.`;
-  const introHtml =
-    inviter === null
-      ? `You have been invited to the shopping list ${escapeHtml(name)} on ${escapeHtml(app)}.`
-      : `${escapeHtml(inviter)} invited you to the shopping list ${escapeHtml(name)} on ${escapeHtml(app)}.`;
   const rest = `and sign in with this email address. You will get a ${CODE_LENGTH}-digit code by email; there is no password.`;
   const iphone = "On an iPhone, add the site to your Home Screen first and sign in there.";
   const days = ttlMs === null ? null : Math.max(1, Math.round(ttlMs / DAY_MS));
   const lasts =
     days === null ? null : `This invitation lasts ${days} ${days === 1 ? "day" : "days"}.`;
 
-  const text = [intro, `Open ${appUrl} ${rest}`, iphone, ...(lasts === null ? [] : [lasts])].join(
-    "\n\n",
-  );
+  const opening = `Open ${appUrl} ${rest}`;
+  const paragraphs = [intro, opening, iphone, ...(lasts === null ? [] : [lasts])];
   const link = escapeHtml(appUrl);
-  const html = [
-    introHtml,
-    `Open <a href="${link}">${link}</a> ${rest}`,
-    iphone,
-    ...(lasts === null ? [] : [lasts]),
-  ]
-    .map((paragraph) => `<p>${paragraph}</p>`)
+  const html = paragraphs
+    .map((paragraph) => {
+      const escaped = escapeHtml(paragraph);
+      return `<p>${paragraph === opening ? escaped.replace(link, `<a href="${link}">${link}</a>`) : escaped}</p>`;
+    })
     .join("");
-  return { subject: `You're invited to a shopping list on ${app}`, text, html };
+  return { subject: `You're invited to a shopping list on ${app}`, paragraphs, html };
 }
 
 // ---- sending ------------------------------------------------------------------------------------
@@ -164,6 +162,9 @@ async function decide(
   ) {
     return "refused-name";
   }
+  // The allow-list of an older deployment would refuse this address at sign-in, so no code would
+  // ever arrive: an email saying "you are invited" would be a lie.
+  if (!listPermits(env.ALLOWED_EMAILS, address)) return "not-listed";
   const url = siteAddress(env.APP_URL);
   if (url === null) return "no-site-address";
   const built = buildInvitation(invite, url, (env.APP_NAME ?? "").trim() || "Provisions", ttlMs);

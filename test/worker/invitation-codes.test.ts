@@ -94,6 +94,59 @@ describe("who is sent a code", () => {
     expect(new Set(answers).size).toBe(1);
   });
 
+  test("the operator's invite gives an invited address a fresh allowance, after cancel and invite", async () => {
+    await world();
+    const site = { ...NO_LIST, APP_URL: "https://list.example.com" };
+    for (let i = 0; i < 4; i++) await ask(INVITED);
+    expect(plunk.calls).toHaveLength(3);
+    // Used up for the day: the operator cancels and invites again.
+    expect((await admin("/invite/cancel", { email: INVITED }, { env: site })).status).toBe(200);
+    expect((await admin("/invite", { email: INVITED }, { env: site })).status).toBe(200);
+    plunk.calls = [];
+    await ask(INVITED);
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual([INVITED]);
+    // The allowance is the usual three again, not more.
+    for (let i = 0; i < 4; i++) await ask(INVITED);
+    expect(plunk.calls).toHaveLength(3);
+  });
+
+  test("household create gives the same fresh allowance to the addresses it invites", async () => {
+    const made = await createHousehold(env.DB, "Alder Family", [OWNER], "");
+    if (made.outcome !== "created") throw new Error(made.outcome);
+    await env.DB.prepare('INSERT INTO "code_request" ("email","requested_at") VALUES (?1, ?2)')
+      .bind("birch@example.com", Date.now())
+      .run();
+    const res = await admin(
+      "/household/create",
+      { name: "Birch Family", emails: ["birch@example.com"] },
+      { env: { ...NO_LIST, APP_URL: "https://list.example.com" } },
+    );
+    expect(res.status).toBe(200);
+    expect(
+      (
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM "code_request" WHERE "email" = ?1')
+          .bind("birch@example.com")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+  });
+
+  test("an operator invite that comes out void leaves a member's counts alone", async () => {
+    await world();
+    for (let i = 0; i < 2; i++) await ask(OWNER);
+    const before = await count("code_request");
+    const res = await admin("/invite", { email: OWNER }, { env: NO_LIST });
+    expect(await res.json()).toMatchObject({ usable: false });
+    expect(await count("code_request")).toBe(before);
+  });
+
+  test("a member's request does not reset anything: only the operator's routes delete the counts", async () => {
+    await world();
+    for (let i = 0; i < 3; i++) await ask(INVITED);
+    await ask(INVITED);
+    expect(plunk.calls).toHaveLength(3);
+  });
+
   test("a member keeps the members' limits: five in an hour, not three a day", async () => {
     await world();
     for (let i = 0; i < 6; i++) await ask(OWNER);

@@ -525,6 +525,11 @@ async function gatherPlan(run: Run): Promise<Plan> {
     );
   } else if (emailsGiven !== undefined) {
     emails = validateEmails(emailsGiven);
+    if (opts.setSecrets) {
+      run.say(
+        "Note: --emails does not change the allow-list: set-up never touches ALLOWED_EMAILS. An older deployment that still has it changes it by hand: `npx wrangler secret put ALLOWED_EMAILS`.",
+      );
+    }
   }
   if (emails !== null) for (const address of emails) run.hide(address);
   if (needSecrets) {
@@ -624,6 +629,11 @@ const WORKERS_DEV = /https:\/\/[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*\.workers\.
 class Setup {
   databaseId: string | null = null;
   deployedUrl: string | null = null;
+  /** Whether the first household was made by this run, and whether any invitation was not emailed. */
+  householdMade = false;
+  notEmailed = false;
+  /** Set when APP_URL could not be set or checked this run (invitation emails then cannot be sent). */
+  appUrlMissing = false;
 
   readonly run: Run;
   readonly plan: Plan;
@@ -800,7 +810,41 @@ class Setup {
     const result = await this.run.must("npx", ["wrangler", "deploy"]);
     this.deployedUrl = WORKERS_DEV.exec(result.stdout)?.[0] ?? null;
     if (this.run.opts.setSecrets) await this.putAppUrl();
+    else await this.putAppUrlIfAbsent();
     return "done";
+  }
+
+  /**
+   * A re-run on a Worker that exists: sets APP_URL only when the Worker has no such secret (an
+   * earlier run may have stopped before setting it), by looking at the secret NAMES. An APP_URL that
+   * is already there is never overwritten without --set-secrets: a deployment on its own domain keeps
+   * its value. When the names cannot be read, nothing is set and the run says so.
+   */
+  private async putAppUrlIfAbsent(): Promise<void> {
+    const listed = await this.deps.run(
+      "npx",
+      ["wrangler", "secret", "list", "--name", this.plan.answers.workerName, "--format", "json"],
+      { env: this.run.childEnv() },
+    );
+    let names: string[] | null = null;
+    if (listed.status === 0) {
+      try {
+        const parsed: unknown = JSON.parse(listed.stdout);
+        if (Array.isArray(parsed)) {
+          names = parsed.map((entry) => String((entry as { name?: unknown })?.name ?? ""));
+        }
+      } catch {
+        names = null;
+      }
+    }
+    if (names === null) {
+      this.appUrlMissing = true;
+      this.run.say(
+        "Note: could not read the Worker's secret names, so APP_URL was not checked or set. Invitation emails need it: run `npx wrangler secret put APP_URL`.",
+      );
+      return;
+    }
+    if (!names.includes("APP_URL")) await this.putAppUrl();
   }
 
   /**
@@ -812,6 +856,7 @@ class Setup {
   private async putAppUrl(): Promise<void> {
     const url = this.address();
     if (url === null) {
+      this.appUrlMissing = true;
       this.run.say(
         "Note: the deploy output did not show the workers.dev address, so APP_URL was not set and invitation emails will not be sent. Set it with `npx wrangler secret put APP_URL`.",
       );
@@ -884,7 +929,22 @@ class Setup {
       household.name,
       ...household.emails,
     ]);
-    const said = this.run.clean(result.stdout).trim();
+    this.householdMade = true;
+    // The result lines name each address; show them as "address 1", "address 2" (in the order
+    // given) so the outcome is readable without printing more than set-up otherwise prints.
+    let shown = result.stdout;
+    household.emails.forEach((address, index) => {
+      shown = shown
+        .split("\n")
+        .map((line) =>
+          line.startsWith(`  ${address} `)
+            ? `  address ${index + 1} ${line.slice(address.length + 4)}`
+            : line,
+        )
+        .join("\n");
+    });
+    this.notEmailed = /NOT emailed/.test(shown);
+    const said = this.run.clean(shown).trim();
     if (said !== "") this.run.say(`    ${said.split("\n").join("\n    ")}`);
     return "done";
   }
@@ -898,9 +958,21 @@ function nextSteps(run: Run, setup: Setup): void {
   const url = setup.address() ?? "<your-address>";
   const token = tokenFilePath(run.deps.env);
   run.say("");
-  run.say("Setup is finished. Next:");
+  if (setup.notEmailed || (setup.householdMade && setup.appUrlMissing)) {
+    run.say(
+      "Setup is done, but NOT every invitation email was sent (see above). Tell those people yourself, or fix the cause and send again:",
+    );
+    run.say(
+      "  make sure APP_URL is set (`npx wrangler secret put APP_URL`), then `npm run admin -- invite cancel <address> --yes` and `npm run admin -- invite <address>`.",
+    );
+    run.say("Next:");
+  } else {
+    run.say("Setup is finished. Next:");
+  }
   run.say(
-    `  1. Open ${url} on a phone and sign in with an address you gave for the first household (the code comes by email).`,
+    setup.householdMade
+      ? `  1. Open ${url} on a phone and sign in with an address you gave for the first household (the code comes by email).`
+      : `  1. Open ${url} on a phone and sign in with an address that has been invited (the code comes by email).`,
   );
   run.say(
     "  2. Add the app to the home screen (Share, then Add to Home Screen on iPhone; the install prompt or menu on Android).",

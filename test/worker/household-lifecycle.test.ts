@@ -133,13 +133,51 @@ describe("household create", () => {
     await create("Alder Family", [OWNER]);
     await becomeMemberWith(OWNER, NO_LIST);
     plunk.calls = [];
-    const { status, body } = await create("Birch Family", [OWNER, OTHER_OWNER]);
+    // Later addresses may be void; the first one (the owner) may not.
+    const { status, body } = await create("Birch Family", [OTHER_OWNER, OWNER]);
     expect(status).toBe(200);
     expect(body.invitations).toEqual([
-      { email: OWNER, outcome: "void" },
       { email: OTHER_OWNER, outcome: "emailed" },
+      { email: OWNER, outcome: "void" },
     ]);
     expect(plunk.calls.map((c) => c.payload.to)).toEqual([OTHER_OWNER]);
+  });
+
+  test("an owner's address that is already a member, or already invited by the operator, is refused and nothing is left", async () => {
+    await create("Alder Family", [OWNER]);
+    await becomeMemberWith(OWNER, NO_LIST);
+    const invited = await admin("/invite", { email: GUEST }, { env: SITE as never });
+    expect(invited.status).toBe(200);
+    plunk.calls = [];
+    const before = [
+      await count("household"),
+      await count("member"),
+      await count("invite"),
+      await count("invite", 'WHERE "cancelled_at" IS NOT NULL'),
+    ];
+    for (const first of [OWNER, GUEST]) {
+      const { status, body } = await create("Birch Family", [first, OTHER_OWNER]);
+      expect(status, first).toBe(409);
+      expect(body.error).toBe("owner_unusable");
+    }
+    expect([
+      await count("household"),
+      await count("member"),
+      await count("invite"),
+      await count("invite", 'WHERE "cancelled_at" IS NOT NULL'),
+    ]).toEqual(before);
+    expect(plunk.calls).toEqual([]);
+  });
+
+  test("an owner's address refused on a fresh deployment leaves no marker, so the next household is still the first", async () => {
+    const { status } = await create("Alder Family", ["a@example.com", "b@example.com"]);
+    expect(status).toBe(200);
+    await env.DB.prepare('DELETE FROM "household"').run();
+    await env.DB.prepare('DELETE FROM "deployment_state"').run();
+    await env.DB.prepare('DELETE FROM "invite"').run();
+    const bad = await create("Alder Family", ["not an address"]);
+    expect(bad.status).toBe(400);
+    expect(await count("deployment_state")).toBe(0);
   });
 
   test("addresses are normalised and repeats are one invitation, answered in the order given", async () => {
@@ -462,6 +500,57 @@ describe("household delete", () => {
   });
 });
 
+describe("household create refuses to adopt an existing list, and undoes a throw", () => {
+  test("on a deployment whose first-id list already holds data, nothing is made and the old list is untouched", async () => {
+    // What an upgraded single-household deployment looks like before any request: no marker, an
+    // empty allow-list, and an object that is already ready (and holds the old family's list).
+    const stub = env.HOUSEHOLD.getByName(FIRST_HOUSEHOLD_ID);
+    expect(await stub.adminInit()).toMatchObject({ ok: true, created: true });
+    const { status, body } = await create("Birch Family", [OTHER_OWNER]);
+    expect(status).toBe(409);
+    expect(body.error).toBe("holds_earlier_list");
+    await nothingMade();
+    expect(await stub.adminStatus()).toMatchObject({ state: "ready" });
+  });
+
+  test("an object that reports data it did not create is refused the same way", async () => {
+    const holding = {
+      getByName: () => ({ adminInit: async () => ({ ok: false, error: "has_data" }) }),
+    };
+    const { status, body } = await create("Birch Family", [OTHER_OWNER], {
+      ...SITE,
+      HOUSEHOLD: holding,
+    });
+    expect(status).toBe(409);
+    expect(body.error).toBe("holds_earlier_list");
+    await nothingMade();
+  });
+
+  test("a genuinely fresh deployment always reports created, so the first household is made", async () => {
+    const { status, body } = await create("Birch Family", [OTHER_OWNER]);
+    expect(status).toBe(200);
+    expect(body.id).toBe(FIRST_HOUSEHOLD_ID);
+  });
+
+  test("an object call that throws takes everything back, and the next household is again the first", async () => {
+    const throwing = {
+      getByName: () => ({
+        adminInit: async () => {
+          throw new Error("object unreachable");
+        },
+      }),
+    };
+    const { status, body } = await create("Alder Family", [OWNER], {
+      ...SITE,
+      HOUSEHOLD: throwing,
+    });
+    expect(status).toBe(500);
+    expect(body.error).toBe("internal");
+    await nothingMade();
+    expect((await create("Alder Family", [OWNER])).body.id).toBe(FIRST_HOUSEHOLD_ID);
+  });
+});
+
 // ---- invite ------------------------------------------------------------------------------------
 
 describe("invite sends the invitation email", () => {
@@ -532,5 +621,41 @@ describe("invite sends the invitation email", () => {
     const text = logged.join("\n");
     expect(text).not.toContain(GUEST);
     expect(text).not.toContain("Alder Family");
+  });
+});
+
+describe("an allow-list that does not name the address", () => {
+  const LIST = { ...SITE, ALLOWED_EMAILS: "alder-owner@example.com" };
+
+  test("invite does not email an address the list would refuse, and says so", async () => {
+    await create("Alder Family", [OWNER], LIST);
+    plunk.calls = [];
+    const res = await admin("/invite", { email: GUEST }, { env: LIST as never });
+    expect(await res.json()).toMatchObject({
+      usable: true,
+      listed: false,
+      emailed: false,
+      reason: "not-listed",
+    });
+    expect(plunk.calls).toEqual([]);
+    // A listed address is still emailed.
+    const listed = await admin(
+      "/invite",
+      { email: "alder-owner@example.com" },
+      { env: LIST as never },
+    );
+    expect(listed.status).toBe(200);
+  });
+
+  test("household create does not email addresses the list would refuse, and says why for each", async () => {
+    // (An address the list names was already invited by the upgrade step, so it comes out void.)
+    const refusing = { ...SITE, ALLOWED_EMAILS: "someone-else@example.com" };
+    const { status, body } = await create("Alder Family", [OWNER, GUEST], refusing);
+    expect(status).toBe(200);
+    expect(body.invitations).toEqual([
+      { email: OWNER, outcome: "not-emailed", reason: "not-listed" },
+      { email: GUEST, outcome: "not-emailed", reason: "not-listed" },
+    ]);
+    expect(plunk.calls).toEqual([]);
   });
 });

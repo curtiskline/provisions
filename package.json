@@ -12,7 +12,7 @@
     "admin": "node scripts/admin.ts",
     "setup": "node scripts/setup.ts",
     "deploy": "npm run build && node scripts/check-deploy-target.ts && wrangler d1 migrations apply DB --remote --config wrangler.jsonc && wrangler deploy",
-    "dev": "npm run config && vite",
+    "dev": "node scripts/config-to-wrangler.ts --local && vite",
     "build": "npm run config && vite build",
     "typecheck": "npm run config && tsc -b",
     "lint": "biome check .",

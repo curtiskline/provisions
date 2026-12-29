@@ -76,7 +76,7 @@
 // the token. The key is returned by create and nowhere else.
 
 import type { Context } from "hono";
-import { isHouseholdId, normalizeAddress } from "../shared/household-rules.ts";
+import { FIRST_HOUSEHOLD_ID, isHouseholdId, normalizeAddress } from "../shared/household-rules.ts";
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
 import { listPermits, normalizeEmail, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
@@ -96,6 +96,7 @@ import {
   listMembers,
   listPendingInvites,
   removeMember,
+  resetCodeAllowance,
   rollBackNewHousehold,
 } from "./households.ts";
 import { authMembership, membershipOfAddress } from "./membership.ts";
@@ -465,6 +466,9 @@ scoped("/invite", "invite", async (c, body, hid) => {
   // stop them (a non-empty list that does not name the address), and whether the email went out.
   const usable = result.serverOnlyEmailToSend !== null;
   const listed = listPermits(c.env.ALLOWED_EMAILS, email);
+  // A usable invitation means the address is not a member: give it a fresh code allowance (the
+  // operator's remedy for an invited person locked out for the day). Never for a void invitation.
+  if (usable) await resetCodeAllowance(c.env.DB, [email]);
   const outcome = await emailInvitation(c.env, hid, result.serverOnlyEmailToSend);
   log(
     "invite",
@@ -538,29 +542,71 @@ route("/household/create", "household-create", async (c, body) => {
     log("household-create", { created: 0 });
     return c.json({ error: created.outcome.replace("-", "_") }, 400);
   }
-  const hid = await existingHouseholdId(c.env.DB, created.id);
-  // Make the new household's object ready, as `init` does. If it cannot be, take the rows back: a
-  // household whose object is unusable would be listed and could take people in.
-  const ready = hid === null ? null : await householdStub(c.env, hid).adminInit();
-  if (hid === null || ready === null || !ready.ok) {
+  const voided = new Set(created.voided);
+  // The ordered, normalised, de-duplicated addresses (the input order, as createHousehold used).
+  const ordered = [...new Set((emails as string[]).map(normalizeAddress))];
+  // The first address becomes the owner. If its invitation is void (already a member, or already
+  // invited by the operator) nobody could own the household: take it all back.
+  if (voided.has(ordered[0] as string)) {
     await rollBackNewHousehold(c.env.DB, created.id);
-    log("household-create", { created: 0, rolledBack: 1 });
-    return c.json({ error: "internal" }, 500);
+    log("household-create", { created: 0, rolledBack: 1, ownerVoid: 1 });
+    return c.json({ error: "owner_unusable" }, 409);
   }
-  const stored = await getHousehold(c.env.DB, hid);
+  // Make the new household's object ready, as `init` does. If it cannot be (or the call throws),
+  // take the rows back: a household whose object is unusable would be listed and could take people in.
+  let hid: HouseholdId | null = null;
+  let stored: Awaited<ReturnType<typeof getHousehold>> = null;
+  let failure: "internal" | "holds_earlier_list" | null = "internal";
+  try {
+    hid = await existingHouseholdId(c.env.DB, created.id);
+    const ready = hid === null ? null : await householdStub(c.env, hid).adminInit();
+    if (hid !== null && ready !== null) {
+      if (ready.ok && ready.created) failure = null;
+      // The id `household` is the one a deployment upgraded from a single household uses for its
+      // old list. If that object is not brand new (or holds data), this household would open that
+      // family's list: refuse. A genuinely fresh deployment always reports `created`.
+      else if (
+        hid === FIRST_HOUSEHOLD_ID &&
+        ((ready.ok && !ready.created) ||
+          (!ready.ok && (ready.error === "has_data" || ready.error === "importing")))
+      ) {
+        failure = "holds_earlier_list";
+      } else if (ready.ok) failure = null;
+    }
+    if (failure === null && hid !== null) stored = await getHousehold(c.env.DB, hid);
+  } catch {
+    failure = "internal";
+  }
+  if (failure !== null || hid === null) {
+    try {
+      await rollBackNewHousehold(c.env.DB, created.id);
+    } catch {
+      // Logged below; the answer is still an error.
+    }
+    log("household-create", { created: 0, rolledBack: 1 });
+    return failure === "holds_earlier_list"
+      ? c.json({ error: "holds_earlier_list" }, 409)
+      : c.json({ error: "internal" }, 500);
+  }
   const householdName = stored?.name ?? "";
+  // The operator gave these addresses a usable invitation: each starts a fresh code allowance.
+  await resetCodeAllowance(c.env.DB, created.toEmail);
   const outcomes = new Map<string, InvitationOutcome>();
   await Promise.all(
     created.toEmail.map(async (address) => {
-      outcomes.set(
-        address,
-        await emailInvitation(c.env, hid, { address, householdName, inviterAddress: null }),
-      );
+      let outcome: InvitationOutcome;
+      try {
+        outcome = await emailInvitation(c.env, hid, {
+          address,
+          householdName,
+          inviterAddress: null,
+        });
+      } catch {
+        outcome = "failed";
+      }
+      outcomes.set(address, outcome);
     }),
   );
-  const voided = new Set(created.voided);
-  // The input order, normalised and without repeats (what createHousehold used).
-  const ordered = [...new Set((emails as string[]).map(normalizeAddress))];
   const invitations = ordered.map((address) => {
     const outcome: InvitationOutcome = voided.has(address)
       ? "void"

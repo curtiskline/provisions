@@ -338,7 +338,9 @@ export async function deleteHouseholdRows(
  * Takes back a household that `createHousehold` made a moment ago and could not be finished (its
  * object would not become ready): `deleteHouseholdRows`, and, when it was the very first household,
  * the first-household marker too, so the next one made is again the first and gets the id
- * `household`. The marker goes only while no household exists. Leaves nothing of it behind.
+ * `household`. The marker goes only while no household exists. Leaves nothing of it behind. One
+ * thing is not restored (accepted): an invitation a MEMBER made for one of the addresses, which
+ * `createHousehold` cancelled so the operator's would be the usable one.
  */
 export async function rollBackNewHousehold(
   db: D1Database,
@@ -706,6 +708,22 @@ export type CreateHouseholdResult =
       /** The addresses whose invitation came out void (already a member, or a usable operator-made invitation), in input order. */
       voided: string[];
     };
+
+/**
+ * OPERATOR ONLY. Forgets the sign-in code requests of these addresses, so that each starts a fresh
+ * daily allowance (an invited address gets only a few a day, and a stranger or the invitee
+ * themselves can use them up). Called only for addresses the operator has just given a NON-void
+ * invitation, which means they are not members: a member's counts are never touched. No
+ * non-operator path calls this.
+ */
+export async function resetCodeAllowance(db: D1Database, addresses: string[]): Promise<void> {
+  if (addresses.length === 0) return;
+  await db.batch(
+    addresses.map((address) =>
+      db.prepare('DELETE FROM "code_request" WHERE "email" = ?1').bind(normalizeAddress(address)),
+    ),
+  );
+}
 
 const isConstraintError = (error: unknown) =>
   error instanceof Error && /constraint/i.test(error.message);

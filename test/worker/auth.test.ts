@@ -149,7 +149,7 @@ describe("requesting a code", () => {
 
 describe("the per-address limit", () => {
   // These are the MEMBERS' limits (5 an hour, 10 a day). An address that is only invited gets fewer
-  // codes (test/worker/invitations.test.ts), so the address is made a member first.
+  // codes (test/worker/invitation-codes.test.ts), so the address is made a member first.
   beforeEach(async () => {
     await becomeMember();
   });

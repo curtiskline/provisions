@@ -105,7 +105,7 @@ describe("fix 1: every sign-in failure looks the same", () => {
 });
 
 describe("fix 2: the guessing budget", () => {
-  // The members' limits; an address that is only invited gets fewer (test/worker/invitations.test.ts).
+  // The members' limits; an address that is only invited gets fewer (test/worker/invitation-codes.test.ts).
   beforeEach(async () => {
     await becomeMember();
   });

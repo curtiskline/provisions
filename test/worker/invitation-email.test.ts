@@ -48,7 +48,7 @@ describe("the words", () => {
   });
 
   test("from a member: the exact text", () => {
-    expect(buildInvitation(MEMBER_INVITE, URL_OK, "Provisions")?.text).toBe(
+    expect(buildInvitation(MEMBER_INVITE, URL_OK, "Provisions")?.paragraphs.join("\n\n")).toBe(
       [
         "owner@example.com invited you to the shopping list Alder Family on Provisions.",
         "Open https://list.example.com and sign in with this email address. You will get a 6-digit code by email; there is no password.",
@@ -59,7 +59,7 @@ describe("the words", () => {
   });
 
   test("from the operator: the exact text", () => {
-    expect(buildInvitation(OPERATOR_INVITE, URL_OK, "Provisions")?.text).toBe(
+    expect(buildInvitation(OPERATOR_INVITE, URL_OK, "Provisions")?.paragraphs.join("\n\n")).toBe(
       [
         "You have been invited to the shopping list Alder Family on Provisions.",
         "Open https://list.example.com and sign in with this email address. You will get a 6-digit code by email; there is no password.",
@@ -72,10 +72,10 @@ describe("the words", () => {
   test("the days come from the rules' constant, and an invitation that never expires omits the sentence", () => {
     expect(INVITE_TTL_MS).toBe(7 * 24 * 60 * 60 * 1000);
     const forever = buildInvitation(OPERATOR_INVITE, URL_OK, "Provisions", null);
-    expect(forever?.text).not.toContain("lasts");
+    expect(forever?.paragraphs.join("\n\n")).not.toContain("lasts");
     expect(forever?.html).not.toContain("lasts");
     const oneDay = buildInvitation(OPERATOR_INVITE, URL_OK, "Provisions", 24 * 60 * 60 * 1000);
-    expect(oneDay?.text).toContain("This invitation lasts 1 day.");
+    expect(oneDay?.paragraphs.join("\n\n")).toContain("This invitation lasts 1 day.");
   });
 
   test("the HTML says the same, the link is the site address, and the variable text is escaped", () => {
@@ -93,7 +93,7 @@ describe("the words", () => {
     expect(built?.html).toContain(`<a href="${URL_OK}">${URL_OK}</a>`);
     expect(built?.html.match(/<a /g)).toHaveLength(1);
     // The text part is plain: nothing is escaped there.
-    expect(built?.text).toContain("Tom & Jerry's");
+    expect(built?.paragraphs.join("\n\n")).toContain("Tom & Jerry's");
   });
 });
 

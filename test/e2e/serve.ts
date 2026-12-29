@@ -21,7 +21,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { E2E_PORT, e2eSecrets, ensureE2eEnvironment } from "./env.ts";
+import {
+  E2E_PORT,
+  e2eSecrets,
+  e2eVarsFileText,
+  ensureE2eEnvironment,
+  parseVarsFile,
+} from "./env.ts";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const stateDir = path.join(root, ".wrangler", "e2e-state");
@@ -43,14 +49,8 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 function proveSecrets(): void {
   if (!existsSync(builtVars))
     fail("the build produced no vars file, so the Worker would have none");
-  const found = new Map<string, string[]>();
-  for (const line of readFileSync(builtVars, "utf8").split(/\r?\n/)) {
-    if (line.trim() === "") continue;
-    const match = /^([A-Z][A-Z0-9_]*)=(['"`])(.*)\2$/.exec(line);
-    if (match === null) fail("the built vars file has a line this check cannot read");
-    const [, key, , value] = match as unknown as [string, string, string, string];
-    found.set(key, [...(found.get(key) ?? []), value]);
-  }
+  const { found, unreadable } = parseVarsFile(readFileSync(builtVars, "utf8"));
+  if (unreadable > 0) fail("the built vars file has a line this check cannot read");
   const expected = Object.keys(secrets).sort();
   const names = [...found.keys()].sort();
   if (names.join(",") !== expected.join(",")) {
@@ -83,16 +83,12 @@ const env: NodeJS.ProcessEnv = {
 // Nothing for the real sending service may leak in through the shell.
 delete env.PLUNK_API_KEY;
 
-writeFileSync(
-  varsFile,
-  `${Object.entries(secrets)
-    .map(([name, value]) => `${name}='${value}'`)
-    .join("\n")}\n`,
-  { mode: 0o600 },
-);
+writeFileSync(varsFile, e2eVarsFileText(secrets), { mode: 0o600 });
 chmodSync(varsFile, 0o600);
 
-run("node", ["scripts/config-to-wrangler.ts"], env);
+// The LOCAL form of the config: it declares the optional settings, so the build loads them from
+// the vars file (Wrangler drops every name `secrets.required` does not list).
+run("node", ["scripts/config-to-wrangler.ts", "--local"], env);
 run("npx", ["vite", "build"], env);
 // The plugin has copied what it needs into dist; the source file is no longer wanted.
 rmSync(varsFile, { force: true });
