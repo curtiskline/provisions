@@ -15,10 +15,11 @@ import {
   isInvitableAddress,
   normalizeAddress,
 } from "../../shared/household-rules.ts";
+import { escapeHtml } from "../../shared/html.ts";
 import { listPermits } from "../allowlist.ts";
 import { CODE_LENGTH } from "../auth.ts";
 import type { InviteEmail } from "../households.ts";
-import { deliver, emailAppName, escapeHtml, type MailEnv } from "./send.ts";
+import { deliver, emailAppName, type MailEnv } from "./send.ts";
 
 export type InvitationEnv = MailEnv & { APP_URL?: string; ALLOWED_EMAILS?: string };
 

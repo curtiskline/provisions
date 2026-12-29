@@ -1,3 +1,4 @@
+import { escapeHtml } from "../../shared/html.ts";
 import { type PlunkEmail, plunkSend } from "./plunk.ts";
 
 /** What the sender needs from the environment. */
@@ -35,9 +36,6 @@ export function emailAppName(env: { APP_NAME?: string }): string {
     .trim();
   return Array.from(cleaned).slice(0, APP_NAME_MAX).join("").trim() || DEFAULT_APP_NAME;
 }
-
-export const escapeHtml = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 /** Plain, short sign-in email: the code, its lifetime, the app name. */
 export function signInCodeEmail(

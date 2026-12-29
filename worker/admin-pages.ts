@@ -27,9 +27,11 @@
 // for example { id: isHouseholdId }. A POST handler gets the parsed form in `ctx.form`.
 import type { MiddlewareHandler } from "hono";
 import type { JWTVerifyGetKey } from "jose";
+import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_ADMIN_FORM_BYTES } from "../shared/limits.ts";
 import { verifyAccessToken } from "./access.ts";
 import { type AdminPagesConfig, adminPagesConfig } from "./admin-config.ts";
+import { householdPage, households, overview, stylesheet } from "./admin-views.ts";
 import type { Env } from "./env.ts";
 import { type AppEnv, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
@@ -50,6 +52,8 @@ export type AdminContext = {
   operator: string;
   url: URL;
   params: Record<string, string>;
+  /** Runs work after the response is sent (ctx.waitUntil); in tests with no execution context it just absorbs failures. */
+  waitUntil: (promise: Promise<unknown>) => void;
   /** The parsed form, on POST only. */
   form?: URLSearchParams;
 };
@@ -93,20 +97,13 @@ function matchRoute(entry: AdminRoute, path: string): Record<string, string> | n
   return params;
 }
 
-const html = (body: string) =>
-  new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Admin</title></head><body>${body}</body></html>`,
-    {
-      headers: { "Content-Type": "text/html; charset=utf-8" },
-    },
-  );
-
-const placeholder: AdminHandler = () => html("<h1>Admin</h1><p>The admin pages are set up.</p>");
-
 /** The pages. Later units add to this table; nothing else registers an admin path. */
 export const ADMIN_PAGES: AdminRoute[] = [
-  route("GET", "/admin/", {}, placeholder),
-  route("GET", "/admin", {}, placeholder),
+  route("GET", "/admin/", {}, overview),
+  route("GET", "/admin", {}, overview),
+  route("GET", "/admin/households", {}, households),
+  route("GET", "/admin/households/:id", { id: isHouseholdId }, householdPage),
+  route("GET", "/admin/admin.css", {}, stylesheet),
 ];
 
 const isAdminPath = (path: string) => path === "/admin" || path.startsWith("/admin/");
@@ -227,12 +224,21 @@ export function adminGate(options: AdminGateOptions = {}): MiddlewareHandler<App
     }
     if (found === null) return refuse("not_found");
 
+    let waitUntil: (p: Promise<unknown>) => void;
+    try {
+      const ctx = c.executionCtx;
+      waitUntil = (p) => ctx.waitUntil(p);
+    } catch {
+      waitUntil = (p) => void p.catch(() => {});
+    }
+
     try {
       const res = await found.entry.handler({
         env: c.env,
         operator: verified.email,
         url: new URL(c.req.url),
         params: found.params,
+        waitUntil,
         ...(form !== undefined ? { form } : {}),
       });
       return withHeaders(res, head);
