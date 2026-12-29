@@ -791,6 +791,19 @@ export async function canOwnNewHousehold(
 }
 
 /**
+ * Read-only: how many invitation rows the operator made (`invited_by` IS NULL) at or after
+ * `sinceMs`: every one, whether made from the command-line tool, by `household create` or from the
+ * admin web pages, void and cancelled ones included. It counts requests to invite, not emails sent.
+ */
+export async function operatorInvitesSince(db: D1Database, sinceMs: number): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS n FROM "invite" WHERE "invited_by" IS NULL AND "created_at" >= ?1')
+    .bind(sinceMs)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+/**
  * OPERATOR ONLY. Forgets the sign-in code requests of these addresses, so that each starts a fresh
  * daily allowance (an invited address gets only a few a day, and a stranger or the invitee
  * themselves can use them up). Called only for addresses the operator has just given a NON-void
