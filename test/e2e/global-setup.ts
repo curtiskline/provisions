@@ -1,8 +1,9 @@
 // Runs once after the server is up. Proves a second way that the Worker holds the generated
-// secrets (the random admin token is accepted, a wrong one is not), then brings the freshly
-// created household object out of its "empty" state with the init route.
+// secrets (the random admin token is accepted, a wrong one is not), then makes the first household
+// for the two test addresses with `household/create` (the run has no allow-list). EMAIL_SENDING is
+// off, so the invitations are recorded and no email goes anywhere.
 
-import { E2E_PORT } from "./env.ts";
+import { E2E_PORT, PHONE_A_EMAIL, PHONE_B_EMAIL } from "./env.ts";
 
 const base = `http://localhost:${E2E_PORT}`;
 
@@ -22,17 +23,17 @@ export default async function globalSetup(): Promise<void> {
   const wrong = await admin("status", `${token.slice(0, -1)}${token.endsWith("0") ? "1" : "0"}`);
   if (wrong.status !== 401)
     throw new Error(`a wrong admin token answered ${wrong.status}, not 401`);
-  const status = await admin("status", token);
-  if (status.status !== 200) {
+  const listed = await admin("households", token);
+  if (listed.status !== 200) {
     throw new Error(
-      `the generated admin token was refused (${status.status}): wrong secrets loaded`,
+      `the generated admin token was refused (${listed.status}): wrong secrets loaded`,
     );
   }
-
-  if (status.body.state === "empty") {
-    const init = await admin("init", token);
-    if (init.status !== 200) throw new Error(`init answered ${init.status}`);
-  } else if (status.body.state !== "ready") {
-    throw new Error(`the household is in an unexpected state: ${String(status.body.state)}`);
+  if ((listed.body.households as unknown[]).length === 0) {
+    const made = await admin("household/create", token, {
+      name: "Home",
+      emails: [PHONE_A_EMAIL, PHONE_B_EMAIL],
+    });
+    if (made.status !== 200) throw new Error(`household/create answered ${made.status}`);
   }
 }

@@ -8,8 +8,8 @@
 //   - CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false switches the `.env*` fallback off as well, so a
 //     missing `.dev.vars.e2e` would give a Worker with NO secrets rather than the real ones.
 //   - The plugin copies the values it loaded into `dist/provisions/.dev.vars`, and preview serves
-//     from that copy. `proveSecrets` below checks the copy holds exactly the five generated fake
-//     values and nothing else, and aborts before any test if not. It never prints a value.
+//     from that copy. `proveSecrets` below checks the copy holds exactly the generated fake
+//     secrets and the three fixed settings, and nothing else, and aborts before any test if not. It never prints a value.
 // The plain `.dev.vars` in the repository root is never created, read or changed.
 //
 // State: the local Durable Object and D1 live in `.wrangler/e2e-state`, wiped at the start of every
@@ -39,7 +39,7 @@ function fail(message: string): never {
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
-/** Checks the vars file the build copied into dist: exactly the generated fakes. Prints no value. */
+/** Checks the vars file the build copied into dist: exactly the generated fakes and the settings. Prints no value. */
 function proveSecrets(): void {
   if (!existsSync(builtVars))
     fail("the build produced no vars file, so the Worker would have none");
@@ -60,10 +60,10 @@ function proveSecrets(): void {
     const values = found.get(name) as string[];
     if (values.length !== 1) fail(`${name} appears ${values.length} times in the built vars file`);
     if (sha(values[0] as string) !== sha(value)) {
-      fail(`${name} in the built vars file is not the generated fake value`);
+      fail(`${name} in the built vars file is not the generated value`);
     }
   }
-  console.log("e2e: the built Worker carries exactly the generated fake secrets");
+  console.log("e2e: the built Worker carries exactly the generated fake secrets and settings");
 }
 
 function run(command: string, args: string[], env: NodeJS.ProcessEnv): void {

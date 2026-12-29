@@ -334,6 +334,26 @@ export async function deleteHouseholdRows(
   };
 }
 
+/**
+ * Takes back a household that `createHousehold` made a moment ago and could not be finished (its
+ * object would not become ready): `deleteHouseholdRows`, and, when it was the very first household,
+ * the first-household marker too, so the next one made is again the first and gets the id
+ * `household`. The marker goes only while no household exists. Leaves nothing of it behind.
+ */
+export async function rollBackNewHousehold(
+  db: D1Database,
+  householdId: string,
+  now: number = Date.now(),
+): Promise<void> {
+  await deleteHouseholdRows(db, householdId, now);
+  if (householdId !== FIRST_HOUSEHOLD_ID) return;
+  await db
+    .prepare(
+      'DELETE FROM "deployment_state" WHERE "id" = 1 AND NOT EXISTS (SELECT 1 FROM "household")',
+    )
+    .run();
+}
+
 // ---- Invitations -------------------------------------------------------------------------------
 
 /** An invitation row that can still be used (the time check is the caller's `?now`). */

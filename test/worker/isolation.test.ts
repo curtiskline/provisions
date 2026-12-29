@@ -559,6 +559,55 @@ const ADMIN: Record<string, AdminCase> = {
     status: 404,
     body: (w) => ({ email: w.victim.email }),
   },
+  // Made from the actor's context: a third household appears, with only its own invitation, and
+  // neither existing household changes (the harness compares the victim's snapshot). It runs with
+  // the plain environment, because a new household's object is rightly not the actor's.
+  "POST /api/admin/household/create": {
+    scope: "deployment",
+    status: 200,
+    run: async (w) => {
+      const res = await admin(
+        "/household/create",
+        { name: "Cedar Family", emails: ["cedar-owner@example.com"] },
+        { env: NO_LIST },
+      );
+      const text = await bodyOf(res, 200);
+      const made = (JSON.parse(text) as { id: string }).id;
+      expect([w.actor.householdId, w.victim.householdId]).not.toContain(made);
+      const rows = (
+        await env.DB.prepare('SELECT "household_id" FROM "invite" WHERE "email" = ?1')
+          .bind("cedar-owner@example.com")
+          .all<{ household_id: string }>()
+      ).results;
+      expect(rows.map((r) => r.household_id)).toEqual([made]);
+      return { text };
+    },
+  },
+  // Aimed at the OTHER household with the actor's id in `confirm`: refused, nothing changes. Then the
+  // actor deletes its own household, and the other one is left as it was (the harness compares it).
+  "POST /api/admin/household/delete": {
+    scope: "household",
+    status: 200,
+    run: async (w) => {
+      const wrong = await admin(
+        `/household/delete?household=${w.victim.householdId}`,
+        { confirm: w.actor.householdId },
+        { env: w.env },
+      );
+      let text = await bodyOf(wrong, 400);
+      const own = await admin(
+        `/household/delete?household=${w.actor.householdId}`,
+        { confirm: w.actor.householdId },
+        { env: w.env },
+      );
+      text += await bodyOf(own, 200);
+      const gone = await env.DB.prepare('SELECT COUNT(*) AS n FROM "household" WHERE "id" = ?1')
+        .bind(w.actor.householdId)
+        .first<{ n: number }>();
+      expect(gone?.n).toBe(0);
+      return { text, reachesObject: true };
+    },
+  },
   "POST /api/admin/households": {
     scope: "deployment",
     status: 200,
@@ -689,7 +738,7 @@ describe("the tables cover everything that exists", () => {
     for (const key of enumerated) {
       expect(ADMIN[key]?.scope, key).toBe(ADMIN_ROUTES.get(key)?.scope);
     }
-    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(12);
+    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(13);
   });
 
   test("every tool the connector serves has an exerciser, and none is stale; no resources or prompts exist", async () => {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { checkTarget, E2E_MARKS, main } from "../../scripts/check-deploy-target.ts";
+import { E2E_PHONE_A_EMAIL } from "../../scripts/e2e-marks.ts";
 import { e2eSecrets, ensureE2eEnvironment } from "../e2e/env.ts";
 
 const REAL_ID = "11111111-2222-4333-8444-555555555555";
@@ -118,17 +119,15 @@ describe("deploy target check", () => {
 
   test("also recognises the test build by its test address", () => {
     ready();
-    put(
-      "dist/my-list/.dev.vars",
-      `ALLOWED_EMAILS='${fakeSecrets().ALLOWED_EMAILS.split(",")[0]}'\n`,
-    );
+    put("dist/my-list/.dev.vars", `ALLOWED_EMAILS='${E2E_PHONE_A_EMAIL}'\n`);
     expect(checkTarget(root).join("\n")).toContain("browser-test build");
   });
 
   test("the marks it looks for are what the browser-test run really uses", () => {
     const fake = fakeSecrets();
     expect(E2E_MARKS.some((mark) => fake.PLUNK_API_KEY.includes(mark))).toBe(true);
-    expect(E2E_MARKS.some((mark) => fake.ALLOWED_EMAILS.includes(mark))).toBe(true);
+    // The test build no longer carries an address: its settings and key are what mark it.
+    expect(fake.APP_URL).toBe("http://localhost:4173");
   });
 
   test("main returns the exit code and prints only what is wrong", () => {

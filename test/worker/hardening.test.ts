@@ -4,6 +4,7 @@ import { CODE_LENGTH, createAuth, issueSignInCode } from "../../worker/auth.ts";
 import { claimCodeSlot, MAX_CODES_PER_DAY, MAX_CODES_PER_HOUR } from "../../worker/code-limit.ts";
 import { sendSignInCode } from "../../worker/email/send.ts";
 import { inviteAsOperator } from "../../worker/households.ts";
+import { becomeMember } from "./admin-helpers.ts";
 import {
   CODE_PATTERN,
   call,
@@ -104,6 +105,11 @@ describe("fix 1: every sign-in failure looks the same", () => {
 });
 
 describe("fix 2: the guessing budget", () => {
+  // The members' limits; an address that is only invited gets fewer (test/worker/invitations.test.ts).
+  beforeEach(async () => {
+    await becomeMember();
+  });
+
   test("the limits are exported: 5 an hour, 10 a day", () => {
     expect(MAX_CODES_PER_HOUR).toBe(5);
     expect(MAX_CODES_PER_DAY).toBe(10);

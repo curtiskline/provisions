@@ -63,6 +63,8 @@ interface World {
   terminators: (() => void)[];
   unregistered: number;
   healthy: boolean;
+  /** The deployment already has a household (what `admin households` lists). */
+  householdsExist: boolean;
   fetched: string[];
   sleeps: number;
   answers: string[];
@@ -93,6 +95,7 @@ function world(overrides: Partial<World> = {}): World {
     terminators: [],
     unregistered: 0,
     healthy: true,
+    householdsExist: false,
     fetched: [],
     sleeps: 0,
     answers: [],
@@ -155,6 +158,17 @@ function makeDeps(w: World, env: Record<string, string | undefined> = {}): Setup
       if (joined.startsWith("npx wrangler secret put")) return ok("Success");
       if (joined.startsWith("node scripts/admin.ts init")) {
         return ok("Set up: the list is ready and empty.\n");
+      }
+      if (joined.startsWith("node scripts/admin.ts households")) {
+        return ok(
+          w.householdsExist
+            ? "household  Home  created 2026-12-28  1 members\n"
+            : "No households.\n",
+        );
+      }
+      if (joined.startsWith("node scripts/admin.ts household create")) {
+        w.householdsExist = true;
+        return ok("Household created: household  Home\n  one@example.com  invited, email sent\n");
       }
       // config generation, build and the target check
       return ok();
@@ -251,7 +265,7 @@ describe("setup: a dry run", () => {
     const w = world();
     const code = await runSetup(w, [...ANSWER_FLAGS, "--dry-run"]);
     expect(code).toBe(0);
-    for (let step = 1; step <= 8; step++) expect(w.out).toContain(`[${step}/8]`);
+    for (let step = 1; step <= 9; step++) expect(w.out).toContain(`[${step}/9]`);
     expect(w.out).toContain("would do");
     expect(w.writes).toEqual([]);
     expect(w.files.size).toBe(0);
@@ -264,6 +278,17 @@ describe("setup: a dry run", () => {
       ).toBe(true);
     }
     expect(w.randomCalls).toBe(0);
+  });
+
+  test("shows making the first household as the last step, and sets no allow-list", async () => {
+    const w = world();
+    await runSetup(w, [...ANSWER_FLAGS, "--dry-run"]);
+    const steps = w.out.split("\n").filter((line) => /^\[\d\/9\]/.test(line));
+    expect(steps).toHaveLength(9);
+    expect(steps.at(-1)).toBe("[9/9] Make the first household: would do");
+    expect(w.out).not.toContain("ALLOWED_EMAILS");
+    // A dry run never even reads the deployment's households.
+    expect(called(w, "admin.ts")).toHaveLength(0);
   });
 
   test("does not ask for the Plunk key", async () => {
@@ -279,8 +304,8 @@ describe("setup: a first run", () => {
     const code = await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
     expect(w.err).toBe("");
     expect(code).toBe(0);
-    for (let step = 1; step <= 8; step++)
-      expect(w.out).toMatch(new RegExp(`\\[${step}/8\\].*: done`));
+    for (let step = 1; step <= 9; step++)
+      expect(w.out).toMatch(new RegExp(`\\[${step}/9\\].*: done`));
     expect(w.databases).toEqual([{ name: "my-list-db", uuid: DB_ID }]);
 
     expect(JSON.parse(w.files.get(LOCAL_FILE) as string)).toEqual({
@@ -296,14 +321,105 @@ describe("setup: a first run", () => {
     expect(at("migrations apply")).toBeLessThan(at("run build"));
     expect(at("run build")).toBeLessThan(at("check-deploy-target"));
     expect(at("check-deploy-target")).toBeLessThan(at("wrangler deploy --secrets-file"));
-    expect(at("wrangler deploy --secrets-file")).toBeLessThan(at("admin.ts init"));
-    expect(called(w, "admin.ts init")[0]?.args).toEqual([
+    expect(at("wrangler deploy --secrets-file")).toBeLessThan(at("secret put APP_URL"));
+    expect(at("secret put APP_URL")).toBeLessThan(at("admin.ts households"));
+    expect(at("admin.ts households")).toBeLessThan(at("admin.ts household create"));
+    // The household is the LAST thing set-up does.
+    expect(order.at(-1)).toContain("admin.ts household create");
+    expect(w.fetched).toEqual(["https://list.example.com/api/health"]);
+  });
+
+  test("makes the first household from the addresses, named Home, with the tool", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    expect(called(w, "admin.ts households")[0]?.args).toEqual([
       "scripts/admin.ts",
-      "init",
+      "households",
       "--url",
       "https://list.example.com",
     ]);
-    expect(w.fetched).toEqual(["https://list.example.com/api/health"]);
+    // After `--` every word is data, so no name can be read as an option.
+    expect(called(w, "admin.ts household create")[0]?.args).toEqual([
+      "scripts/admin.ts",
+      "household",
+      "create",
+      "--url",
+      "https://list.example.com",
+      "--",
+      "Home",
+      "one@example.com",
+      "two@example.com",
+    ]);
+    expect(called(w, "admin.ts init")).toHaveLength(0);
+    // The addresses are hidden in what set-up prints, as before.
+    expect(everythingPrinted(w)).not.toContain("one@example.com");
+  });
+
+  test("--household-name (or its environment variable) names it", async () => {
+    const w = world();
+    await runSetup(w, [...ANSWER_FLAGS, "--household-name", "Alder Family"], {
+      PLUNK_API_KEY: PLUNK_KEY,
+    });
+    expect(called(w, "admin.ts household create")[0]?.args).toContain("Alder Family");
+    const e = world();
+    await runSetup(e, ANSWER_FLAGS, {
+      PLUNK_API_KEY: PLUNK_KEY,
+      PROVISIONS_HOUSEHOLD_NAME: "Birch & Co",
+    });
+    expect(called(e, "admin.ts household create")[0]?.args).toContain("Birch & Co");
+  });
+
+  test("a household name the Worker would refuse stops the run before anything is created", async () => {
+    for (const name of ["<b>x</b>", "", "A".repeat(41), "https://x.example"]) {
+      const w = world();
+      const code = await runSetup(w, [...ANSWER_FLAGS, "--household-name", name], {
+        PLUNK_API_KEY: PLUNK_KEY,
+      });
+      expect(code, name).toBe(1);
+      expect(w.err).toContain("household name");
+      expect(w.databases).toEqual([]);
+      expect(w.writes).toEqual([]);
+    }
+  });
+
+  test("a deployment that already has a household is left alone: no second one is made", async () => {
+    const w = world({ householdsExist: true });
+    const code = await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    expect(code).toBe(0);
+    expect(called(w, "admin.ts households")).toHaveLength(1);
+    expect(called(w, "admin.ts household create")).toHaveLength(0);
+    expect(w.out).toMatch(/\[9\/9\].*: skipped/);
+  });
+
+  test("running set-up again after it made the household does not make another", async () => {
+    const w = world();
+    expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(0);
+    expect(called(w, "admin.ts household create")).toHaveLength(1);
+    expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(0);
+    expect(called(w, "admin.ts household create")).toHaveLength(1);
+  });
+
+  test("tells the Worker its own address, as a secret on standard input, and never sets ADMIN_SIGN_IN_CODES or EMAIL_SENDING", async () => {
+    const w = world();
+    await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
+    const puts = called(w, "secret put");
+    expect(puts).toHaveLength(1);
+    expect(puts[0]?.args).toEqual(["wrangler", "secret", "put", "APP_URL", "--name", "my-list"]);
+    expect(puts[0]?.input).toBe("https://list.example.com");
+    const everything = JSON.stringify([w.calls, [...w.files.values()], w.secretsFiles]);
+    expect(everything).not.toContain("ADMIN_SIGN_IN_CODES");
+    expect(everything).not.toContain("EMAIL_SENDING");
+    expect(everything).not.toContain("ALLOWED_EMAILS");
+  });
+
+  test("without a custom domain the address is the workers.dev one from the deploy output", async () => {
+    const w = world();
+    const argv = ANSWER_FLAGS.map((arg) => (arg === "list.example.com" ? "none" : arg));
+    await runSetup(w, argv, { PLUNK_API_KEY: PLUNK_KEY });
+    expect(called(w, "secret put")[0]?.input).toBe("https://list.fake-account.workers.dev");
+    expect(called(w, "admin.ts household create")[0]?.args).toContain(
+      "https://list.fake-account.workers.dev",
+    );
   });
 
   test("the admin token is generated into the owner-only file and never printed", async () => {
@@ -314,7 +430,7 @@ describe("setup: a first run", () => {
     expect(everythingPrinted(w)).not.toContain(token);
   });
 
-  test("the five secrets reach Wrangler only in the file, which is gone afterwards", async () => {
+  test("the secrets reach Wrangler only in the file, which is gone afterwards", async () => {
     const w = world();
     await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
     expect(w.secretsFiles).toHaveLength(1);
@@ -322,9 +438,14 @@ describe("setup: a first run", () => {
     expect(file.path.startsWith(ROOT)).toBe(false);
     expect(file.path.endsWith(".json")).toBe(true);
     const secrets = JSON.parse(file.text) as Record<string, string>;
-    expect(Object.keys(secrets).sort()).toEqual([...SECRET_NAMES].sort());
+    // No allow-list any more, and APP_URL goes after the deploy (a workers.dev address is not known before).
+    expect(Object.keys(secrets).sort()).toEqual([
+      "ADMIN_TOKEN",
+      "BETTER_AUTH_SECRET",
+      "EMAIL_FROM",
+      "PLUNK_API_KEY",
+    ]);
     expect(secrets.PLUNK_API_KEY).toBe(PLUNK_KEY);
-    expect(secrets.ALLOWED_EMAILS).toBe("one@example.com,two@example.com");
     expect(secrets.EMAIL_FROM).toBe(FROM);
     expect(secrets.ADMIN_TOKEN).toBe((w.files.get(TOKEN_FILE) as string).trim());
     expect(w.removed).toEqual(["/fake-tmp/setup-1"]);
@@ -381,10 +502,10 @@ describe("setup: a run after a completed setup", () => {
     const code = await runSetup(w, ["--non-interactive"]);
     expect(w.err).toBe("");
     expect(code).toBe(0);
-    expect(w.out).toMatch(/\[2\/8\].*: skipped/);
-    expect(w.out).toMatch(/\[3\/8\].*: skipped/);
-    expect(w.out).toMatch(/\[4\/8\].*: skipped/);
-    expect(w.out).toMatch(/\[5\/8\].*: skipped/);
+    expect(w.out).toMatch(/\[2\/9\].*: skipped/);
+    expect(w.out).toMatch(/\[3\/9\].*: skipped/);
+    expect(w.out).toMatch(/\[4\/9\].*: skipped/);
+    expect(w.out).toMatch(/\[5\/9\].*: skipped/);
     expect(called(w, "d1 create")).toHaveLength(0);
     expect(w.secretsFiles).toEqual([]);
     expect(called(w, "secret put")).toHaveLength(0);
@@ -392,6 +513,18 @@ describe("setup: a run after a completed setup", () => {
     expect(w.writes).toEqual([]);
     expect(w.files.get(TOKEN_FILE)).toBe(token);
     expect(w.asked).toEqual([]);
+  });
+
+  test("an existing deployment with no household and no addresses given is not given one, and is told how", async () => {
+    const w = await completed();
+    w.householdsExist = false;
+    w.calls = [];
+    w.out = "";
+    const code = await runSetup(w, ["--non-interactive"]);
+    expect(code).toBe(0);
+    expect(called(w, "admin.ts household create")).toHaveLength(0);
+    expect(w.out).toContain("household create");
+    expect(w.out).toMatch(/\[9\/9\].*: skipped/);
   });
 
   test("--set-secrets pipes each secret to wrangler on standard input", async () => {
@@ -412,10 +545,11 @@ describe("setup: a run after a completed setup", () => {
     const puts = called(w, "secret put");
     expect(puts.map((call) => call.args[3]).sort()).toEqual([
       "ADMIN_TOKEN",
-      "ALLOWED_EMAILS",
+      "APP_URL",
       "EMAIL_FROM",
       "PLUNK_API_KEY",
     ]);
+    expect(puts.find((call) => call.args[3] === "APP_URL")?.input).toBe("https://list.example.com");
     const byName = Object.fromEntries(puts.map((call) => [call.args[3], call.input]));
     expect(byName.PLUNK_API_KEY).toBe(PLUNK_KEY);
     expect(byName.ADMIN_TOKEN).toBe(token);
@@ -454,7 +588,7 @@ describe("setup: which database it uses", () => {
     const code = await runSetup(w, ["--non-interactive"]);
     expect(w.err).toBe("");
     expect(code).toBe(0);
-    expect(w.out).toMatch(/\[2\/8\].*: skipped/);
+    expect(w.out).toMatch(/\[2\/9\].*: skipped/);
     expect(called(w, "d1 create")).toHaveLength(0);
     expect(w.databases).toHaveLength(1);
     expect(JSON.parse(w.files.get(LOCAL_FILE) as string).d1DatabaseId).toBe(OLD_ID);
@@ -526,7 +660,7 @@ describe("setup: the token file", () => {
     w.files.set(TOKEN_FILE, existing);
     await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY });
     expect(w.files.get(TOKEN_FILE)).toBe(existing);
-    expect(w.out).toMatch(/\[5\/8\].*: skipped/);
+    expect(w.out).toMatch(/\[5\/9\].*: skipped/);
     const secrets = JSON.parse((w.secretsFiles[0] as { text: string }).text) as Record<
       string,
       string
@@ -683,8 +817,8 @@ describe("setup: a failure", () => {
     w.out = "";
     w.err = "";
     expect(await runSetup(w, ANSWER_FLAGS, { PLUNK_API_KEY: PLUNK_KEY })).toBe(0);
-    expect(w.out).toMatch(/\[2\/8\].*: skipped/);
-    expect(w.out).toMatch(/\[7\/8\].*: done/);
+    expect(w.out).toMatch(/\[2\/9\].*: skipped/);
+    expect(w.out).toMatch(/\[7\/9\].*: done/);
     expect(w.secretsFiles).toHaveLength(2);
   });
 
@@ -738,15 +872,23 @@ describe("setup: the answer rules", () => {
     }
   });
 
-  test("the allow-list is normalised the way the Worker reads it", () => {
-    expect(validateEmails("A@Example.com, b@example.com,a@example.com,")).toBe(
-      "a@example.com,b@example.com",
-    );
+  test("the first household's addresses are normalised the way the Worker reads them", () => {
+    expect(validateEmails("A@Example.com, b@example.com,a@example.com,")).toEqual([
+      "a@example.com",
+      "b@example.com",
+    ]);
     expect(() => validateEmails("a@example.com b@example.com")).toThrow();
     expect(() => validateEmails("")).toThrow();
+    // `household create` takes at most ten.
+    expect(
+      validateEmails(Array.from({ length: 10 }, (_, i) => `p${i}@example.com`).join(",")),
+    ).toHaveLength(10);
     expect(() =>
-      validateEmails(Array.from({ length: 21 }, (_, i) => `p${i}@example.com`).join(",")),
+      validateEmails(Array.from({ length: 11 }, (_, i) => `p${i}@example.com`).join(",")),
     ).toThrow();
+    // An address the Worker would refuse to invite is refused now.
+    expect(() => validateEmails("a@localhost")).toThrow();
+    expect(() => validateEmails("a b@example.com")).toThrow();
   });
 
   test("the sender and the key", () => {

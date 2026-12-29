@@ -22,7 +22,7 @@ export const wrongCode = (right: string) =>
   (right === "0".repeat(CODE_LENGTH) ? "1" : "0").repeat(CODE_LENGTH);
 
 /** The real household rules for a direct `createAuth` / `issueSignInCode` call, as the Worker wires them. */
-export const realMembership = (rawAllowList: string = env.ALLOWED_EMAILS) =>
+export const realMembership = (rawAllowList: string | undefined = env.ALLOWED_EMAILS) =>
   authMembership(env.DB, rawAllowList);
 
 let ipCounter = 0;

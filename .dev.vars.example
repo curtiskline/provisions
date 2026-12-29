@@ -2,8 +2,15 @@
 # A deployed Worker gets these as secrets from `npm run setup`; this file is only for local use.
 # At least 32 random characters. There is no default: without it sign-in answers "not_configured".
 BETTER_AUTH_SECRET=
-# Comma-separated addresses allowed to sign in. Empty admits nobody.
+# Optional. Leave empty on a new deployment: people get in by invitation (see docs/self-hosting.md).
+# When set, it is an extra gate: an address not on it is refused even if invited.
 ALLOWED_EMAILS=
+# Optional. The site's own address (https://host), used only for the link in invitation emails.
+APP_URL=
+# Optional. The exact value "off" stops every outbound email (sign-in codes and invitations).
+EMAIL_SENDING=
+# Optional. Only the exact value "on" lets the admin tool's `sign-in-code` hand back a working code.
+ADMIN_SIGN_IN_CODES=
 PLUNK_API_KEY=
 # The "from" address Plunk sends sign-in codes from. Required.
 EMAIL_FROM=

@@ -8,6 +8,8 @@
 //   node scripts/admin.ts rekey [--household <id>]
 //   node scripts/admin.ts households
 //   node scripts/admin.ts members [--household <id>]
+//   node scripts/admin.ts household create "<name>" <address> [<address>...]
+//   node scripts/admin.ts household delete --household <id> [--yes]
 //   node scripts/admin.ts invite <address> [--household <id>]
 //   node scripts/admin.ts invite cancel <address> --yes [--household <id>]
 //   node scripts/admin.ts member remove <address> --yes [--household <id>]
@@ -21,7 +23,8 @@
 // --household <id>; left out, it means the only household, and it is refused (listing the ids) when
 // there are several. The household is chosen ONCE at the start of a command, and every request that
 // command makes carries it, so one command can never mix households. end-sessions, sign-in-code,
-// connector-key and households are deployment-wide and refuse --household.
+// connector-key, households and household create are deployment-wide and refuse --household.
+// household delete REQUIRES --household, even when only one household exists.
 //
 // Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
 // (https only; plain http for localhost and 127.0.0.1) with the admin token from the owner-only
@@ -127,6 +130,8 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   check
   rekey
   households
+  household create "<name>" <address> [<address>...]
+  household delete --household <id> --yes
   members
   invite <address>
   invite cancel <address> --yes
@@ -139,24 +144,33 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
 
 Common: --url <deployment URL> (or PROVISIONS_URL).
 
-Household: init, import, export, restore, check, rekey, members, invite and member remove work on
-one household. Pass --household <id> (ids are listed by the households command) to choose it; left
+Household: init, import, export, restore, check, rekey, members, invite, member remove and
+household delete work on one household. Pass --household <id> (ids are listed by the households command) to choose it; left
 out, the deployment's only household is used, and the command stops and lists the ids when there are
-several. end-sessions, sign-in-code, connector-key and households are deployment-wide and refuse
---household. import --dry-run sends nothing and ignores the choice.
+several. end-sessions, sign-in-code, connector-key, households and household create are
+deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
 
-invite records an invitation; NO email is sent in this version. The person signs in with a code as
-usual (sign-in-code makes one). member remove deletes the member's account, sessions and connector
-key, so it refuses to run without --yes. invite cancel withdraws the address's pending invitations in
-that household (also with --yes).
+invite records an invitation and emails it (when the server has APP_URL set and email is not
+switched off); the person opens the site and signs in with that address. It says when the email did
+not go out, and then you tell the person yourself. household create makes a household, readies its
+list and invites the addresses you give (the first becomes its owner); at most 10 addresses.
+member remove deletes the member's account, sessions and connector key, so it refuses to run without
+--yes. invite cancel withdraws the address's pending invitations in that household (also with --yes).
+
+household delete DELETES a household for good: its list, every member's account, sessions and
+connector keys, and its invitations. EXPORT FIRST (export --household <id>), because nothing brings
+it back. It needs --household <id> (never "the only household") and --yes; without --yes it only
+shows what would be deleted. Running it again after a failure is safe.
 
 While ALLOWED_EMAILS is set it is a gate on top of membership: an address not on it is refused,
 nothing is deleted. members marks the people and invitations it blocks; remove them (member remove,
 invite cancel) before deleting the list.
 
+sign-in-code only works while the server's ADMIN_SIGN_IN_CODES setting is on.
+
 Against a server older than this tool (before households), init, import, export, restore, check and
-rekey still work, without a household; households, members, invite and member remove say the server
-is too old.
+rekey still work, without a household; households, household, members, invite and member remove say
+the server is too old.
 
 The admin token: keep it in the token FILE ~/.config/provisions/admin-token (mode 600, in a folder
 only you can write, one line). That is the recommended way. PROVISIONS_ADMIN_TOKEN also works, but
@@ -554,7 +568,7 @@ const SERVER_TOO_OLD_FOR_ID = (id: string | undefined): string =>
 const SERVER_TOO_OLD =
   "This server is older than this tool and has no households yet; deploy the current version first. Nothing was changed.";
 const NO_HOUSEHOLD =
-  "There is no household yet. Set ALLOWED_EMAILS to the addresses that may sign in (the first household is made from that list), then run this again.";
+  'There is no household yet. Make one with: household create "<name>" <address> [<address>...], then run this again. (A deployment upgraded from one household makes its first from ALLOWED_EMAILS.)';
 
 /** A message for a refused call: the status and the server's short code, nothing else it sent. */
 function failure(reply: Reply): string {
@@ -1172,6 +1186,13 @@ async function cmdEndSessions(ctx: Context, args: string[]): Promise<number> {
 async function cmdSignInCode(ctx: Context, args: string[]): Promise<number> {
   const email = addressArg(args);
   const reply = await ctx.client().post("/api/admin/sign-in-code", { email }, 0);
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    // A route that is switched off answers exactly as one that does not exist.
+    ctx.say(
+      "Sign-in codes from this tool are switched off on this deployment. Set ADMIN_SIGN_IN_CODES to on there to allow them (the person can still sign in with a code sent by email); no code was made.",
+    );
+    return 1;
+  }
   if (reply.status === 403) {
     ctx.say(
       "That address is not a member of a household, or has no invitation (and is not on the allow-list when one is set); no code was made.",
@@ -1367,21 +1388,38 @@ async function cmdInvite(base: Context, args: string[], opts: Options): Promise<
     throw new ToolError("that is not an address that can be invited");
   }
   if (reply.status !== 200) throw new ToolError(failure(reply));
-  const { usable, listed, expiresAt } = reply.body;
+  const { usable, listed, expiresAt, emailed, reason } = reply.body;
   const expires = shownExpiry(expiresAt);
-  if (typeof usable !== "boolean" || typeof listed !== "boolean" || expires === null) {
+  if (
+    typeof usable !== "boolean" ||
+    typeof listed !== "boolean" ||
+    expires === null ||
+    (emailed !== undefined && typeof emailed !== "boolean")
+  ) {
     throw new ToolError("unexpected answer to an invite request");
   }
-  ctx.say(
-    "No email is sent in this version. Tell the person yourself: they sign in with a code as usual.",
-  );
   if (!usable) {
     // Not an error: the address already had a way in.
     ctx.say(
-      "This invitation is void and cannot be used, which is expected when the address is already a member or is already invited elsewhere by you. Nothing else was changed.",
+      "This invitation is void and cannot be used, which is expected when the address is already a member or is already invited elsewhere by you. No email was sent. Nothing else was changed.",
+    );
+  } else if (emailed === undefined) {
+    // A server from before invitation emails.
+    ctx.say(
+      "No email is sent by this server version. Tell the person yourself: they sign in with a code as usual.",
+      `The invitation is usable (expires ${expires}).`,
     );
   } else {
     ctx.say(`The invitation is usable (expires ${expires}).`);
+    if (emailed) ctx.say("The invitation email was sent.");
+    else {
+      const flag = opts.household === undefined ? "" : ` --household ${opts.household}`;
+      ctx.say(
+        `The invitation email was NOT sent: ${reasonText(reason)}.`,
+        `Tell the person yourself: they open ${ctx.client().origin} and sign in with that address.`,
+        `Or cancel and invite again to send a new one: invite cancel ${email} --yes${flag}, then invite ${email}${flag}.`,
+      );
+    }
   }
   if (!listed) {
     ctx.say(
@@ -1389,6 +1427,24 @@ async function cmdInvite(base: Context, args: string[], opts: Options): Promise<
     );
   }
   return 0;
+}
+
+/** Why an invitation email did not go out, in words for the operator (the server's short code, checked). */
+function reasonText(reason: unknown): string {
+  switch (reason) {
+    case "no-site-address":
+      return "the server has no APP_URL setting (or it is not a plain https address)";
+    case "sending-off":
+      return "email sending is switched off on the server (EMAIL_SENDING=off)";
+    case "failed":
+      return "the email service did not accept it";
+    case "refused-name":
+      return "the household name or an address cannot be put in an email";
+    case "void":
+      return "the invitation is void";
+    default:
+      return "the server gave no reason";
+  }
 }
 
 async function cmdInviteCancel(base: Context, args: string[], opts: Options): Promise<number> {
@@ -1431,6 +1487,135 @@ async function cmdMember(base: Context, args: string[], opts: Options): Promise<
   return 0;
 }
 
+/** The most addresses `household create` takes (the server refuses more). */
+const MAX_CREATE_ADDRESSES = 10;
+
+const CREATE_REFUSALS: Record<string, string> = {
+  invalid_name:
+    "that is not a household name: 1 to 40 letters, digits, spaces, apostrophes, hyphens or ampersands",
+  invalid_address: "one of the addresses cannot be invited",
+  no_addresses: "give at least one address: the first becomes the household's owner",
+  too_many_addresses: `at most ${MAX_CREATE_ADDRESSES} addresses`,
+};
+
+async function cmdHousehold(base: Context, args: string[], opts: Options): Promise<number> {
+  const [sub, ...rest] = args;
+  if (sub === "create") return cmdHouseholdCreate(base, rest, opts);
+  if (sub === "delete") return cmdHouseholdDelete(base, rest, opts);
+  throw new UsageError(
+    'household takes create "<name>" <address>... or delete --household <id> --yes',
+  );
+}
+
+async function cmdHouseholdCreate(ctx: Context, args: string[], opts: Options): Promise<number> {
+  if (opts.household !== undefined) {
+    throw new UsageError("household create makes a new household and takes no --household");
+  }
+  const [name, ...addresses] = args;
+  if (name === undefined || name.trim() === "" || addresses.length === 0) {
+    throw new UsageError(
+      'household create takes a name and at least one address: household create "<name>" <address> [<address>...]',
+    );
+  }
+  if (addresses.length > MAX_CREATE_ADDRESSES) {
+    throw new UsageError(`household create takes at most ${MAX_CREATE_ADDRESSES} addresses`);
+  }
+  if (addresses.some((address) => !address.includes("@"))) {
+    throw new UsageError("every address must be an email address");
+  }
+  // Not retried: a repeat after a lost answer would make a second household.
+  const reply = await ctx
+    .client()
+    .post("/api/admin/household/create", { name, emails: addresses }, 0);
+  if (reply.status === 404 && reply.body.error === "not_found") throw new ToolError(SERVER_TOO_OLD);
+  const refusal =
+    typeof reply.body.error === "string" ? CREATE_REFUSALS[reply.body.error] : undefined;
+  if (reply.status === 400 && refusal !== undefined)
+    throw new ToolError(`${refusal}; nothing was made`);
+  if (reply.status === 500) {
+    throw new ToolError(
+      "the household could not be made ready, so nothing was created and nothing was sent; try again",
+    );
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  const bad = () => new ToolError("unexpected answer to a household create request");
+  const { id, name: madeName, invitations } = reply.body;
+  if (
+    typeof id !== "string" ||
+    !ID_PATTERN.test(id) ||
+    typeof madeName !== "string" ||
+    madeName.length > 200 ||
+    !Array.isArray(invitations) ||
+    invitations.length > MAX_CREATE_ADDRESSES
+  ) {
+    throw bad();
+  }
+  const lines: string[] = [];
+  let notEmailed = 0;
+  for (const entry of invitations as unknown[]) {
+    const row = (typeof entry === "object" && entry !== null ? entry : {}) as Json;
+    const { email, outcome, reason } = row;
+    if (typeof email !== "string" || email.length > 254) throw bad();
+    if (outcome === "emailed") lines.push(`  ${email}  invited, email sent`);
+    else if (outcome === "not-emailed") {
+      notEmailed += 1;
+      lines.push(`  ${email}  invited, NOT emailed (${reasonText(reason)})`);
+    } else if (outcome === "void") {
+      lines.push(`  ${email}  void: already a member or already invited, nothing was sent`);
+    } else throw bad();
+  }
+  ctx.say(`Household created: ${id}  ${madeName}`, ...lines);
+  if (notEmailed > 0) {
+    ctx.say(
+      "",
+      `Tell the people marked NOT emailed yourself: they open ${ctx.client().origin} and sign in with that address.`,
+    );
+  }
+  return 0;
+}
+
+async function cmdHouseholdDelete(base: Context, args: string[], opts: Options): Promise<number> {
+  if (args.length > 0)
+    throw new UsageError("household delete takes no arguments, only --household <id> and --yes");
+  const id = opts.household;
+  if (id === undefined) {
+    throw new UsageError(
+      "household delete needs --household <id>, even when there is only one household (the ids are listed by the households command)",
+    );
+  }
+  const listed = await base.client().post("/api/admin/households", {});
+  if (listed.status === 404 && listed.body.error === "not_found")
+    throw new ToolError(SERVER_TOO_OLD);
+  if (listed.status !== 200) throw new ToolError(failure(listed));
+  const row = householdsOf(listed.body).find((entry) => entry.id === id);
+  if (row === undefined) throw new ToolError(NO_SUCH_HOUSEHOLD);
+  if (opts.yes !== true) {
+    base.say(
+      `household delete would delete the household ${row.name} (${shownId(row.id)}) for good: its list, its ${row.memberCount} member account(s) with their sessions and connector keys, and its invitations. Nothing was deleted.`,
+      `Export it first: node scripts/admin.ts export --household ${shownId(row.id)}`,
+      "Then run the same command again with --yes to go ahead.",
+    );
+    return 2;
+  }
+  const client = base.client().forHousehold(id, true);
+  const reply = await client.post("/api/admin/household/delete", { confirm: id }, 0);
+  if (reply.status === 404 && reply.body.error === "no_household")
+    throw new ToolError(NO_SUCH_HOUSEHOLD);
+  if (reply.status === 500) {
+    throw new ToolError(
+      "the delete did not finish; nothing more can be lost by running the same command again",
+    );
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (reply.body.deleted !== true || !isCount(reply.body.members)) {
+    throw new ToolError("unexpected answer to a household delete");
+  }
+  base.say(
+    `Deleted the household ${row.name} (${shownId(row.id)}): its list, ${reply.body.members} member account(s) and its invitations.`,
+  );
+  return 0;
+}
+
 // ---- main --------------------------------------------------------------------------------------
 
 class UsageError extends Error {}
@@ -1459,6 +1644,7 @@ const HOUSEHOLD_COMMANDS = new Set([
   "members",
   "invite",
   "member",
+  "household",
 ]);
 
 /** Runs the tool. Returns the exit code: 0 done, 1 failed, 2 wrong usage. */
@@ -1566,6 +1752,8 @@ export async function main(
         return await cmdRekey(ctx, args, opts);
       case "households":
         return await cmdHouseholds(ctx, args);
+      case "household":
+        return await cmdHousehold(ctx, args, opts);
       case "members":
         return await cmdMembers(ctx, args, opts);
       case "invite":

@@ -2,7 +2,7 @@
 //
 //   npm run setup [-- --dry-run] [-- --set-secrets]
 //
-// It asks for six answers (or reads them from flags and the environment), checks all of them, and
+// It asks for a few answers (or reads them from flags and the environment), checks all of them, and
 // only then creates anything. Every step reports "done", "skipped" (already there) or, with
 // --dry-run, "would do". It is safe to run again: a failure names the step, and a second run goes
 // on from there. Nothing is ever deleted, and the admin token file is never overwritten.
@@ -11,7 +11,9 @@
 //   --worker-name <name>     environment: PROVISIONS_WORKER_NAME
 //   --app-name <name>        environment: PROVISIONS_APP_NAME
 //   --domain <host|none>     environment: PROVISIONS_DOMAIN (a custom domain; "none" uses workers.dev)
-//   --emails <a,b>           environment: PROVISIONS_ALLOWED_EMAILS (who may sign in)
+//   --emails <a,b>           environment: PROVISIONS_ALLOWED_EMAILS (the first household: the first
+//                            address is its owner; each is invited by email)
+//   --household-name <name>  environment: PROVISIONS_HOUSEHOLD_NAME (default "Home")
 //   --email-from <address>   environment: PROVISIONS_EMAIL_FROM (the sender of sign-in codes)
 //   --set-secrets            on a Worker that already exists, set the secrets again
 //   --adopt-existing         deploy over a Worker of that name that this folder has no record of
@@ -20,6 +22,10 @@
 //   --non-interactive        never prompt; a missing answer is an error
 // The Plunk API key is read from the PLUNK_API_KEY environment variable or asked for without echo.
 // No secret is ever accepted as a flag.
+//
+// The last step makes the first household (only when the deployment has none): the addresses above
+// are invited and emailed. The Worker is also told its own address (APP_URL, a Worker secret like
+// EMAIL_FROM) so the invitation can link to it. ALLOWED_EMAILS is no longer set.
 //
 // Secrets reach Wrangler only in a file in a private folder outside the repository, which is
 // deleted afterwards (first deploy), or on standard input (`--set-secrets`). They are never in an
@@ -46,8 +52,12 @@ import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import {
+  cleanHouseholdName,
+  isInvitableAddress,
+  normalizeAddress,
+} from "../shared/household-rules.ts";
 import { MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
-import { parseAllowList } from "../worker/allowlist.ts";
 import { type LocalConfig, parseJsonc, validateLocal } from "./config-to-wrangler.ts";
 
 // ---- dependencies ------------------------------------------------------------------------------
@@ -100,17 +110,24 @@ export interface SetupDeps {
 
 // ---- answers and their rules -------------------------------------------------------------------
 
+/**
+ * The Worker's secrets by name. None may leak into a child process's environment. ALLOWED_EMAILS is
+ * no longer set by setup but stays here, so one in the environment can never reach Wrangler.
+ */
 export const SECRET_NAMES = [
   "BETTER_AUTH_SECRET",
   "ADMIN_TOKEN",
   "ALLOWED_EMAILS",
   "PLUNK_API_KEY",
   "EMAIL_FROM",
+  "APP_URL",
 ] as const;
 
 export const DEFAULT_WORKER_NAME = "provisions";
 export const DEFAULT_APP_NAME = "Provisions";
-export const MAX_ALLOWED_EMAILS = 20;
+/** The most addresses the first household can be made with (what `household create` accepts). */
+export const MAX_FIRST_HOUSEHOLD_ADDRESSES = 10;
+export const DEFAULT_HOUSEHOLD_NAME = "Home";
 /** Health checks after a deploy: this many tries, this far apart (a new custom domain needs time). */
 export const HEALTH_TRIES = 36;
 export const HEALTH_WAIT_MS = 5000;
@@ -130,9 +147,14 @@ export interface Answers {
 }
 
 export interface SecretAnswers {
-  allowedEmails: string;
   emailFrom: string;
   plunkKey: string;
+}
+
+/** The household set-up makes when the deployment has none. */
+export interface FirstHousehold {
+  name: string;
+  emails: string[];
 }
 
 export function validateWorkerName(value: string): string {
@@ -167,23 +189,36 @@ export function validateDomain(value: string): string | undefined {
   return text;
 }
 
-/** The address list as the Worker will read it (trimmed, lowercased, de-duplicated). */
-export function validateEmails(value: string): string {
+/** The first household's addresses as the Worker will read them (trimmed, lowercased, de-duplicated, each invitable). */
+export function validateEmails(value: string): string[] {
   const parts = value
     .split(",")
     .map((part) => part.trim())
     .filter((part) => part !== "");
-  if (parts.length === 0) throw new SetupError("give at least one address that may sign in");
+  if (parts.length === 0) throw new SetupError("give at least one address for the first household");
   parts.forEach((part, index) => {
-    if (!EMAIL.test(part)) {
+    if (!EMAIL.test(part) || !isInvitableAddress(normalizeAddress(part))) {
       throw new SetupError(`address number ${index + 1} in the list is not a valid email address`);
     }
   });
-  const list = [...parseAllowList(value)];
-  if (list.length > MAX_ALLOWED_EMAILS) {
-    throw new SetupError(`the list is for a household: at most ${MAX_ALLOWED_EMAILS} addresses`);
+  const list = [...new Set(parts.map(normalizeAddress))];
+  if (list.length > MAX_FIRST_HOUSEHOLD_ADDRESSES) {
+    throw new SetupError(
+      `the first household can start with at most ${MAX_FIRST_HOUSEHOLD_ADDRESSES} addresses; invite the others later`,
+    );
   }
-  return list.join(",");
+  return list;
+}
+
+/** The household's name, by the same rule the Worker applies. */
+export function validateHouseholdName(value: string): string {
+  const name = cleanHouseholdName(value);
+  if (name === null) {
+    throw new SetupError(
+      "the household name must be 1 to 40 letters, digits, spaces, apostrophes, hyphens or ampersands",
+    );
+  }
+  return name;
 }
 
 export function validateSender(value: string): string {
@@ -232,6 +267,7 @@ interface Options {
     domain?: string;
     emails?: string;
     emailFrom?: string;
+    householdName?: string;
   };
 }
 
@@ -243,7 +279,8 @@ const STEP_TITLES = [
   "Find or create the admin token file",
   "Build the app",
   "Deploy the Worker",
-  "Wait for the deployment and set up the list",
+  "Wait for the deployment",
+  "Make the first household",
 ] as const;
 
 const TOTAL = STEP_TITLES.length;
@@ -320,6 +357,8 @@ function notFoundCheck(command: string, result: RunResult): void {
 interface Plan {
   answers: Answers;
   secrets: SecretAnswers | null;
+  /** The household to make when there is none; null when no addresses were given (an existing deployment). */
+  household: FirstHousehold | null;
   workerExists: boolean;
   databaseName: string;
   /** The real database ID in .provisions.local.json, or null when there is none. */
@@ -469,16 +508,26 @@ async function gatherPlan(run: Run): Promise<Plan> {
   const emailsGiven = flags.emails ?? env.PROVISIONS_ALLOWED_EMAILS;
   const fromGiven = flags.emailFrom ?? env.PROVISIONS_EMAIL_FROM;
   const keyGiven = env.PLUNK_API_KEY;
-  if (needSecrets) {
-    const allowedEmails = validateEmails(
+  const nameGiven = flags.householdName ?? env.PROVISIONS_HOUSEHOLD_NAME;
+  const householdName = validateHouseholdName(nameGiven ?? DEFAULT_HOUSEHOLD_NAME);
+  // A new Worker needs the first household's addresses. An existing one needs them only if they are
+  // given (the last step then makes a household only when the deployment has none).
+  let emails: string[] | null = null;
+  if (!exists) {
+    emails = validateEmails(
       await answer(
         run,
         emailsGiven,
-        "Email addresses allowed to sign in (comma separated)",
+        "Email addresses of the first household (comma separated; the first is its owner)",
         undefined,
         "no addresses: pass --emails",
       ),
     );
+  } else if (emailsGiven !== undefined) {
+    emails = validateEmails(emailsGiven);
+  }
+  if (emails !== null) for (const address of emails) run.hide(address);
+  if (needSecrets) {
     const emailFrom = validateSender(
       await answer(
         run,
@@ -503,18 +552,16 @@ async function gatherPlan(run: Run): Promise<Plan> {
       );
       run.hide(plunkKey);
     }
-    secrets = { allowedEmails, emailFrom, plunkKey };
-    run.hide(allowedEmails);
-    for (const address of allowedEmails.split(",")) run.hide(address);
+    secrets = { emailFrom, plunkKey };
     run.hide(emailFrom);
-  } else {
+  } else if (fromGiven !== undefined) {
     // Given but unused: still checked, so a typo is caught now rather than at the next secret change.
-    if (emailsGiven !== undefined) validateEmails(emailsGiven);
-    if (fromGiven !== undefined) validateSender(fromGiven);
+    validateSender(fromGiven);
   }
   return {
     answers,
     secrets,
+    household: emails === null ? null : { name: householdName, emails },
     workerExists: exists,
     databaseName: `${workerName}-db`,
     savedDatabaseId,
@@ -710,7 +757,6 @@ class Setup {
           JSON.stringify({
             BETTER_AUTH_SECRET: authSecret,
             ADMIN_TOKEN: token,
-            ALLOWED_EMAILS: secrets.allowedEmails,
             PLUNK_API_KEY: secrets.plunkKey,
             EMAIL_FROM: secrets.emailFrom,
           }),
@@ -728,6 +774,7 @@ class Setup {
           );
         }
       }
+      await this.putAppUrl();
       return "done";
     }
 
@@ -737,7 +784,6 @@ class Setup {
       if (token === null) throw new SetupError("the admin token file is missing");
       const values: [string, string][] = [
         ["ADMIN_TOKEN", token],
-        ["ALLOWED_EMAILS", secrets.allowedEmails],
         ["PLUNK_API_KEY", secrets.plunkKey],
         ["EMAIL_FROM", secrets.emailFrom],
       ];
@@ -753,7 +799,29 @@ class Setup {
     }
     const result = await this.run.must("npx", ["wrangler", "deploy"]);
     this.deployedUrl = WORKERS_DEV.exec(result.stdout)?.[0] ?? null;
+    if (this.run.opts.setSecrets) await this.putAppUrl();
     return "done";
+  }
+
+  /**
+   * Tells the Worker its own address (the Worker secret APP_URL, set the way EMAIL_FROM is), which
+   * the invitation email links to. After the deploy, because a workers.dev address is only known
+   * from the deploy's output. When the address cannot be told, nothing is set and the invitation
+   * email says so (the operator then tells people themselves).
+   */
+  private async putAppUrl(): Promise<void> {
+    const url = this.address();
+    if (url === null) {
+      this.run.say(
+        "Note: the deploy output did not show the workers.dev address, so APP_URL was not set and invitation emails will not be sent. Set it with `npx wrangler secret put APP_URL`.",
+      );
+      return;
+    }
+    await this.run.must(
+      "npx",
+      ["wrangler", "secret", "put", "APP_URL", "--name", this.plan.answers.workerName],
+      { input: url },
+    );
   }
 
   address(): string | null {
@@ -761,12 +829,12 @@ class Setup {
     return domain ? `https://${domain}` : this.deployedUrl;
   }
 
-  async initialise(): Promise<StepState> {
+  async waitForDeployment(): Promise<StepState> {
     if (this.dry) return "would";
     const url = this.address();
     if (url === null) {
       throw new SetupError(
-        "the deploy output did not show the workers.dev address; run `npm run admin -- init --url <your-address>` once it is live",
+        'the deploy output did not show the workers.dev address; once it is live, run `npm run admin -- households --url <your-address>` and, if there is none, `npm run admin -- household create "Home" <address> --url <your-address>`',
       );
     }
     let healthy = false;
@@ -784,7 +852,38 @@ class Setup {
         `${url} did not answer /api/health in time; a new custom domain can take a few minutes`,
       );
     }
-    const result = await this.run.must("node", ["scripts/admin.ts", "init", "--url", url]);
+    return "done";
+  }
+
+  /**
+   * The last step: looks at the deployment's households through the admin tool, and only when there
+   * are none makes the first one from the given addresses (the tool readies its list and the Worker
+   * emails each person). A deployment that has a household is left exactly as it is.
+   */
+  async firstHousehold(): Promise<StepState> {
+    if (this.dry) return "would";
+    const url = this.address();
+    if (url === null) throw new SetupError("the deployment's address is not known");
+    const listed = await this.run.must("node", ["scripts/admin.ts", "households", "--url", url]);
+    if (!/^No households\.$/m.test(listed.stdout)) return "skipped";
+    const { household } = this.plan;
+    if (household === null) {
+      this.run.say(
+        '    There is no household yet. Make one with: npm run admin -- household create "<name>" <address>',
+      );
+      return "skipped";
+    }
+    const result = await this.run.must("node", [
+      "scripts/admin.ts",
+      "household",
+      "create",
+      "--url",
+      url,
+      // After `--` every word is data, so a name that starts with a hyphen is not read as an option.
+      "--",
+      household.name,
+      ...household.emails,
+    ]);
     const said = this.run.clean(result.stdout).trim();
     if (said !== "") this.run.say(`    ${said.split("\n").join("\n    ")}`);
     return "done";
@@ -801,7 +900,7 @@ function nextSteps(run: Run, setup: Setup): void {
   run.say("");
   run.say("Setup is finished. Next:");
   run.say(
-    `  1. Open ${url} on a phone and sign in with an address you listed (the code comes by email).`,
+    `  1. Open ${url} on a phone and sign in with an address you gave for the first household (the code comes by email).`,
   );
   run.say(
     "  2. Add the app to the home screen (Share, then Add to Home Screen on iPhone; the install prompt or menu on Android).",
@@ -831,6 +930,7 @@ export async function main(argv: string[], deps: SetupDeps): Promise<number> {
         domain: { type: "string" },
         emails: { type: "string" },
         "email-from": { type: "string" },
+        "household-name": { type: "string" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -845,6 +945,8 @@ export async function main(argv: string[], deps: SetupDeps): Promise<number> {
       "Usage: npm run setup -- [--dry-run] [--set-secrets] [--adopt-existing] [--non-interactive]\n" +
         "         [--worker-name <name>]\n" +
         "         [--app-name <name>] [--domain <host|none>] [--emails <a,b>] [--email-from <address>]\n" +
+        "         [--household-name <name>]\n" +
+        "--emails: the first household's addresses (the first is its owner); each is invited by email.\n" +
         "--adopt-existing: deploy over a Worker of that name that this folder has no record of.\n" +
         "The Plunk API key is read from PLUNK_API_KEY or asked for without echo.\n",
     );
@@ -861,6 +963,7 @@ export async function main(argv: string[], deps: SetupDeps): Promise<number> {
   set("domain", str("domain"));
   set("emails", str("emails"));
   set("emailFrom", str("email-from"));
+  set("householdName", str("household-name"));
   const opts: Options = {
     dryRun: values["dry-run"] === true,
     setSecrets: values["set-secrets"] === true,
@@ -894,7 +997,8 @@ export async function main(argv: string[], deps: SetupDeps): Promise<number> {
       () => setup.adminToken(),
       () => setup.build(),
       () => setup.deploy(),
-      () => setup.initialise(),
+      () => setup.waitForDeployment(),
+      () => setup.firstHousehold(),
     ];
     for (const [offset, runStep] of steps.entries()) {
       step = offset + 2;

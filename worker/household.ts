@@ -6,7 +6,8 @@
 // Its RPC surface is reachable only through the Durable Object stub from Worker code:
 //   sync(request, now, bodyBytes)  serve one sync round (called by worker/sync.ts)
 //   adminStatus, adminInit, adminImportBegin, adminImportBatch, adminImportFinish, adminExportPage,
-//   adminCheckPage, adminRekey     the admin routes (worker/admin.ts); they return a result
+//   adminCheckPage, adminRekey,
+//   destroy                        the admin routes (worker/admin.ts); they return a result
 //                                  object instead of throwing, so a refusal or a stored row that
 //                                  cannot be read is not an uncaught error
 //   connectorAdd, connectorList, connectorFind
@@ -128,7 +129,7 @@ export class Household extends DurableObject<Env> {
   /** Exposed so the admin methods and the tests use the same store. */
   readonly store: HouseholdStore;
   private readonly admin: AdminSql;
-  private readonly compatible: boolean;
+  private compatible: boolean;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -249,6 +250,36 @@ export class Household extends DurableObject<Env> {
         }),
       { ok: false, error: "internal" },
     );
+  }
+
+  /**
+   * Deletes everything this object stores (`deleteAll`), then prepares the schema again so the same
+   * instance still answers: the next call finds an empty, valid household (state "empty", no epoch,
+   * sequence 0), exactly as for an object nobody has used. This is the object half of deleting a
+   * household (the Worker deletes the D1 rows after it succeeds). Running it again changes nothing.
+   * It runs with other requests held back, so none can read the half-emptied storage. A failure is
+   * answered, not thrown, and logged by name only.
+   */
+  async destroy(): Promise<{ ok: true } | { ok: false; error: "internal" }> {
+    try {
+      await this.ctx.blockConcurrencyWhile(async () => {
+        await this.ctx.storage.deleteAll();
+        this.compatible = prepareSchema(this.ctx.storage.sql, (fn) =>
+          this.ctx.storage.transactionSync(fn),
+        );
+      });
+      return { ok: true };
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "admin.error",
+          household: this.householdId(),
+          action: "destroy",
+          what: error instanceof Error ? error.name : "other",
+        }),
+      );
+      return { ok: false, error: "internal" };
+    }
   }
 
   /**

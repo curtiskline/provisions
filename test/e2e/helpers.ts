@@ -42,6 +42,37 @@ export async function signInCode(email: string): Promise<string> {
   return (await adminPost<{ code: string }>("sign-in-code", { email })).code;
 }
 
+/** What the sign-in-code route answers for an address (403 when it is neither a member nor invited). */
+export async function signInCodeStatus(email: string): Promise<number> {
+  const token = process.env.E2E_ADMIN_TOKEN;
+  const res = await fetch(`${BASE}/api/admin/sign-in-code`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  return res.status;
+}
+
+export interface HouseholdSummary {
+  id: string;
+  name: string;
+  memberCount: number;
+}
+
+export async function listHouseholds(): Promise<HouseholdSummary[]> {
+  return (await adminPost<{ households: HouseholdSummary[] }>("households", {})).households;
+}
+
+/**
+ * Makes a household of the given addresses unless one of that name exists (a retried test meets
+ * the one its first attempt made). No email is sent: the run has EMAIL_SENDING=off.
+ */
+export async function ensureHousehold(name: string, emails: string[]): Promise<string> {
+  const found = (await listHouseholds()).find((household) => household.name === name);
+  if (found) return found.id;
+  return (await adminPost<{ id: string }>("household/create", { name, emails })).id;
+}
+
 /** Ends every session of an address, as the deployer would. */
 export async function endSessions(email: string): Promise<void> {
   await adminPost("sessions/end", { email });
