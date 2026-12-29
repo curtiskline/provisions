@@ -78,7 +78,8 @@ const addItemsInput = z.object({
           .describe(
             "The NAME of a store from get_list's stores, such as 'Drugstore'. Used only when the " +
               "household has never had this item; otherwise the item stays at its own store. " +
-              "Optional: left out, a new item goes to the default store.",
+              "Optional: leave it out when no store is meant (an empty string makes the entry invalid); " +
+              "then a new item goes to the default store.",
           ),
       }),
     )
@@ -192,7 +193,7 @@ function addSummary(results: AddResult[]): string {
   const names = (status: string) =>
     results
       .filter((r) => r.status === status)
-      .map((r) => oneLine(r.name))
+      .map((r) => `${oneLine(r.name)}${r.store === undefined ? "" : ` (${oneLine(r.store)})`}`)
       .join(", ");
   const parts: string[] = [];
   const kept = results.filter((r) => r.keptStore !== undefined);
@@ -218,9 +219,12 @@ function addSummary(results: AddResult[]): string {
   }
   if (notFound.length > 0) {
     parts.push(
-      `No such store (the app adds stores), so the default store was used: ${notFound
-        .map((r) => `"${oneLine(r.storeNotFound ?? "")}" for ${oneLine(r.name)}`)
-        .join(", ")}.`,
+      `Store not found (the app adds stores): ${notFound
+        .map(
+          (r) =>
+            `"${oneLine(r.storeNotFound ?? "")}" for ${oneLine(r.name)}, which is at ${oneLine(r.store ?? "")}`,
+        )
+        .join("; ")}.`,
     );
   }
   return parts.join(" ");
@@ -302,17 +306,19 @@ export function buildServer(deps: ConnectorDeps): McpServer {
         logCall("get_list", { count: items.length });
         const defaultStore = stores.find((s) => s.isDefault)?.name;
         // The text is one line per item; a note's own line breaks must not add lines of their own.
-        const text =
+        const lines =
           items.length === 0
-            ? "The list is empty."
-            : items
-                .map((i) => {
-                  const note = oneLine(i.note);
-                  return `${oneLine(i.name)}${note === "" ? "" : ` (${note})`}${i.urgent ? " [urgent]" : ""}${
-                    i.store === defaultStore ? "" : ` [store: ${oneLine(i.store)}]`
-                  }`;
-                })
-                .join("\n");
+            ? ["The list is empty."]
+            : items.map((i) => {
+                const note = oneLine(i.note);
+                return `${oneLine(i.name)}${note === "" ? "" : ` (${note})`}${i.urgent ? " [urgent]" : ""}${
+                  i.store === defaultStore ? "" : ` [store: ${oneLine(i.store)}]`
+                }`;
+              });
+        const storeLine = `Stores: ${stores
+          .map((s) => `${oneLine(s.name)}${s.isDefault ? " (default)" : ""}`)
+          .join(", ")}`;
+        const text = [...lines, storeLine].join("\n");
         return {
           content: [{ type: "text", text }],
           structuredContent: { items, stores, count: items.length },
