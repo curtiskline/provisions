@@ -573,3 +573,75 @@ describe("Stores view focus and status", () => {
     expect(items()).toHaveLength(1);
   });
 });
+
+// Escape is handled on the keydown, so a browser that limits how often `cancel` may be prevented
+// never sees a close request for a press we used.
+describe("Escape key handling in the Sheet", () => {
+  const pressKey = async (dialog: HTMLElement, init: KeyboardEventInit = {}): Promise<boolean> => {
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    await act(async () => void dialog.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+  const renameFormOpen = (dialog: HTMLElement) =>
+    dialog.querySelector("form input[value='Target']") !== null;
+
+  it("Escape keydown with an inner step open closes the step, is prevented, and the sheet stays", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    expect(await pressKey(dialog)).toBe(true);
+    expect(renameFormOpen(dialog)).toBe(false);
+    expect(storesView(dialog)).toBeDefined();
+    expect(settingsOpen(m.el)).toBe(true);
+    expect(await pressKey(dialog)).toBe(true); // now leaves the Stores view
+    expect(storesView(dialog)).toBeUndefined();
+    expect(settingsOpen(m.el)).toBe(true);
+  });
+
+  it("Escape keydown with nothing inner open is not prevented (the browser closes the dialog)", async () => {
+    const { m } = await renderList(() => undefined);
+    await click(button(m.el, /^Settings/));
+    expect(await pressKey(settings(m.el))).toBe(false);
+  });
+
+  it("a keydown that is not a plain Escape is ignored", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    for (const init of [
+      { shiftKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { metaKey: true },
+      { isComposing: true },
+      { keyCode: 229 },
+      { key: "a" },
+    ]) {
+      expect(await pressKey(dialog, init)).toBe(false);
+      expect(renameFormOpen(dialog)).toBe(true);
+    }
+  });
+
+  it("a non-cancelable cancel does not ask onBack and prevents nothing", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    const event = new Event("cancel", { cancelable: false });
+    await act(async () => void dialog.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(false);
+    expect(renameFormOpen(dialog)).toBe(true); // the step was not touched
+  });
+
+  it("a cancelable cancel (the Android route) still closes the step first", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(renameFormOpen(dialog)).toBe(false);
+  });
+});

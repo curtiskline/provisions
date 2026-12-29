@@ -4,9 +4,9 @@ import { CloseIcon } from "./icons.tsx";
 let entries = 0;
 
 /**
- * A bottom sheet on the native <dialog> element: modal, focus trapped, Escape closes it. The system
- * back gesture closes it too (it takes one history entry while open). Content mounts only while
- * open.
+ * A bottom sheet on the native <dialog> element: modal, focus trapped, Escape closes it (handled on
+ * the keydown, so the browser never counts it as a prevented close request). The system back
+ * gesture closes it too (it takes one history entry while open). Content mounts only while open.
  */
 export function Sheet({
   open,
@@ -54,7 +54,22 @@ export function Sheet({
     let entryActive = true;
 
     const closed = () => onCloseRef.current();
+    // Escape is handled on the key itself. A cancelled Escape keydown starts no close request, so
+    // no `cancel` event fires and nothing counts against the browser's limit on how often a page
+    // may prevent `cancel` (after that, `cancel` arrives non-cancelable and the dialog closes).
+    const keyed = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      // Escape that only ends text composition is not ours. Safari reports the keydown that ends a
+      // composition with isComposing already false, and marks it with keyCode 229.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (onBackRef.current?.()) event.preventDefault();
+    };
+    // Close requests that do not come from our keydown (the Android back gesture, assistive
+    // technology). A non-cancelable one closes the dialog whatever we do, so asking onBack would only
+    // change inner state for nothing.
     const cancelled = (event: Event) => {
+      if (!event.cancelable) return;
       if (onBackRef.current?.()) event.preventDefault();
     };
     const popped = () => {
@@ -67,10 +82,12 @@ export function Sheet({
       if (dialog.open) dialog.close();
     };
     dialog.addEventListener("close", closed);
+    dialog.addEventListener("keydown", keyed, true);
     dialog.addEventListener("cancel", cancelled);
     window.addEventListener("popstate", popped);
     return () => {
       dialog.removeEventListener("close", closed);
+      dialog.removeEventListener("keydown", keyed, true);
       dialog.removeEventListener("cancel", cancelled);
       window.removeEventListener("popstate", popped);
       if (dialog.open) dialog.close();

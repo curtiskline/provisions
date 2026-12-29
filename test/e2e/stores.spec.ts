@@ -162,6 +162,28 @@ test("choosing a store on a line moves it; 'New store…' makes one and files th
   await expect(list.openLine(move)).toBeVisible();
   await expect(title(page, newShop)).toHaveCount(0);
   await expect(page.getByRole("region", exact(newShop))).toHaveCount(0);
+
+  // Escape steps back through Settings without the browser's limit on prevented `cancel` events
+  // closing the sheet: the third and fourth presses below are the ones that used to fail.
+  await page.getByRole("button", { name: /^Settings/ }).click();
+  const settings = page.getByRole("dialog", exact("Settings"));
+  const storesRow = settings.getByRole("button", { name: /^Stores: \d+$/ });
+  const storesView = settings.getByRole("heading", exact("Stores"));
+  await storesRow.click();
+  await settings.getByRole("button", exact("Rename Grocery Store")).click();
+  await expect(settings.getByRole("button", exact("Save"))).toBeVisible();
+  await page.keyboard.press("Escape"); // the rename form closes
+  await expect(settings.getByRole("button", exact("Save"))).toHaveCount(0);
+  await expect(storesView).toBeVisible();
+  await page.keyboard.press("Escape"); // back to the Settings list
+  await expect(storesRow).toBeVisible();
+  await storesRow.click();
+  await expect(storesView).toBeVisible();
+  await page.keyboard.press("Escape"); // back to the Settings list again; the sheet stays
+  await expect(storesRow).toBeVisible();
+  await expect(settings).toBeVisible();
+  await page.keyboard.press("Escape"); // nothing inner left: the sheet closes
+  await expect(settings).toBeHidden();
 });
 
 test("a line moved to another store on phone A shows under it on phone B within a poll", async ({
