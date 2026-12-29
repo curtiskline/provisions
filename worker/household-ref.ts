@@ -34,9 +34,37 @@ export async function existingHouseholdId(
   return (await getHousehold(db, raw)) === null ? null : (raw as HouseholdId);
 }
 
+/** The most ids `existingHouseholdIds` looks up in one call (D1 allows 100 bound values). */
+export const MAX_LOOKUP_IDS = 100;
+
+/**
+ * Of the given ids, those that are well-formed and name a household in D1, in ONE query, each as a
+ * `HouseholdId` keyed by its text. Others are left out; so are ids past MAX_LOOKUP_IDS.
+ */
+export async function existingHouseholdIds(
+  db: D1Database,
+  raw: readonly unknown[],
+): Promise<Map<string, HouseholdId>> {
+  const wanted = [
+    ...new Set(raw.filter((r): r is string => typeof r === "string" && isHouseholdId(r))),
+  ].slice(0, MAX_LOOKUP_IDS);
+  const found = new Map<string, HouseholdId>();
+  if (wanted.length === 0) return found;
+  const marks = wanted.map((_, n) => `?${n + 1}`).join(",");
+  const { results } = await db
+    .prepare(`SELECT "id" FROM "household" WHERE "id" IN (${marks})`)
+    .bind(...wanted)
+    .all<{ id: string }>();
+  for (const row of results) found.set(row.id, row.id as HouseholdId);
+  return found;
+}
+
+/** What `householdStub` needs of the environment. */
+export type HouseholdBinding = Pick<Env, "HOUSEHOLD">;
+
 export type HouseholdStub = DurableObjectStub<Household>;
 
 /** The household's object. The id's name is the object's name. */
-export function householdStub(env: Pick<Env, "HOUSEHOLD">, id: HouseholdId): HouseholdStub {
+export function householdStub(env: HouseholdBinding, id: HouseholdId): HouseholdStub {
   return env.HOUSEHOLD.getByName(id);
 }

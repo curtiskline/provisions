@@ -392,7 +392,7 @@ const USABLE = (alias: string, now: string) =>
   `${alias}."used_at" IS NULL AND ${alias}."cancelled_at" IS NULL AND ${alias}."void" = 0
    AND (${alias}."expires_at" IS NULL OR ${alias}."expires_at" > ${now})`;
 /** Pending: not used, not cancelled, not expired. Void rows are pending too. */
-const PENDING = (alias: string, now: string) =>
+export const PENDING = (alias: string, now: string) =>
   `${alias}."used_at" IS NULL AND ${alias}."cancelled_at" IS NULL
    AND (${alias}."expires_at" IS NULL OR ${alias}."expires_at" > ${now})`;
 
@@ -670,19 +670,46 @@ export async function listPendingInvites(
   householdId: string,
   now: number = Date.now(),
 ): Promise<PendingInvite[]> {
+  return (await listPendingInvitesDetailed(db, householdId, now)).map(
+    ({ id, email, createdAt, expiresAt }) => ({ id, email, createdAt, expiresAt }),
+  );
+}
+
+export interface PendingInviteDetail extends PendingInvite {
+  /** True when the invitation can never be used (see the `invite` table). */
+  void: boolean;
+  /** True when a member sent it; false for the operator or the first-household step. */
+  byMember: boolean;
+}
+
+/** The same rows as `listPendingInvites`, with the two facts the operator's page adds. */
+export async function listPendingInvitesDetailed(
+  db: D1Database,
+  householdId: string,
+  now: number = Date.now(),
+): Promise<PendingInviteDetail[]> {
   const { results } = await db
     .prepare(
-      `SELECT i."id", i."email", i."created_at", i."expires_at" FROM "invite" i
+      `SELECT i."id", i."email", i."created_at", i."expires_at", i."void", i."invited_by" FROM "invite" i
         WHERE i."household_id" = ?1 AND ${PENDING("i", "?2")}
         ORDER BY i."created_at", i."id"`,
     )
     .bind(householdId, now)
-    .all<{ id: string; email: string; created_at: number; expires_at: number | null }>();
+    .all<{
+      id: string;
+      email: string;
+      created_at: number;
+      expires_at: number | null;
+      void: number;
+      invited_by: string | null;
+    }>();
   return results.map((r) => ({
     id: r.id,
     email: r.email,
     createdAt: r.created_at,
     expiresAt: r.expires_at,
+    void: r.void === 1,
+    byMember: r.invited_by !== null,
   }));
 }
 
