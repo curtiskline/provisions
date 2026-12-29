@@ -1,5 +1,13 @@
 import { PHONE_A_EMAIL, PHONE_B_EMAIL } from "./env.ts";
-import { attemptNames, endSessions, expect, signIn, slowCommits, test } from "./helpers.ts";
+import {
+  attemptNames,
+  endSessions,
+  expect,
+  rememberSession,
+  signIn,
+  slowCommits,
+  test,
+} from "./helpers.ts";
 
 // A shopping trip with the connection gone. Offline is `context.setOffline(true)`: it fails every
 // request of the context, the service worker's included, so the app sees what a phone in airplane
@@ -68,7 +76,8 @@ test("an ended session keeps working locally and delivers its changes after sign
   phone,
 }, testInfo) => {
   const named = attemptNames(testInfo);
-  const a = await phone(PHONE_A_EMAIL);
+  // A signs in from nothing through the real screen (no cached session), then again after the end.
+  const a = await phone(PHONE_A_EMAIL, { fresh: true });
   const b = await phone(PHONE_B_EMAIL);
 
   const addA = await a.list.openAdd();
@@ -91,6 +100,8 @@ test("an ended session keeps working locally and delivers its changes after sign
   await a.page.getByRole("button", { name: "Sign in to sync" }).click();
   await signIn(a.page, PHONE_A_EMAIL);
   await expect(a.list.addLink()).toBeVisible();
+  // The old cached session was just ended; this one is the live one for the tests that follow.
+  await rememberSession(a.context, PHONE_A_EMAIL);
   await expect(b.list.checkedLine(named("Sessionfig one"))).toBeVisible({ timeout: SYNC_WAIT });
   await expect(b.list.checkedLine(named("Sessionfig two"))).toBeVisible({ timeout: SYNC_WAIT });
   await expect(a.list.checkedLine(named("Sessionfig two"))).toBeVisible();

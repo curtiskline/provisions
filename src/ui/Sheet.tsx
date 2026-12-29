@@ -12,16 +12,26 @@ export function Sheet({
   open,
   onClose,
   title,
+  onBack,
   children,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
+  /**
+   * Asked when Escape or the system back gesture would close the sheet. Return true when the sheet
+   * has a view of its own open and has closed that instead: the sheet then stays open (and, for
+   * the back gesture, puts its history entry back so the next Back still closes it). Leave it out
+   * and Escape and Back close the sheet as they always did.
+   */
+  onBack?: () => boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
 
   useEffect(() => {
     const dialog = ref.current;
@@ -35,14 +45,24 @@ export function Sheet({
     let entryActive = true;
 
     const closed = () => onCloseRef.current();
+    const cancelled = (event: Event) => {
+      if (onBackRef.current?.()) event.preventDefault();
+    };
     const popped = () => {
+      if (onBackRef.current?.()) {
+        // The back gesture used this sheet's entry up; the sheet stays, so give it another.
+        history.pushState({ sheet: mine }, "");
+        return;
+      }
       entryActive = false;
       if (dialog.open) dialog.close();
     };
     dialog.addEventListener("close", closed);
+    dialog.addEventListener("cancel", cancelled);
     window.addEventListener("popstate", popped);
     return () => {
       dialog.removeEventListener("close", closed);
+      dialog.removeEventListener("cancel", cancelled);
       window.removeEventListener("popstate", popped);
       if (dialog.open) dialog.close();
       if (entryActive && history.state?.sheet === mine) history.back();

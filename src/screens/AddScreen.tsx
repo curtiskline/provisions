@@ -2,13 +2,22 @@
 // details. The grid order is fixed when the screen opens, so a tile is always where the thumb left it.
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseEntry } from "../../shared/parse-entry.ts";
+import { DEFAULT_STORE_ID, type LiveStore } from "../../shared/stores.ts";
 import type { GridEntry, OpenLine, SearchResult } from "../../shared/views.ts";
-import { useEngineSnapshot, useServices, useStore, useStoreSnapshot } from "../app-context.tsx";
+import {
+  useEngineSnapshot,
+  useLiveStores,
+  useServices,
+  useStore,
+  useStoreSnapshot,
+} from "../app-context.tsx";
 import { ItemDetailSheet } from "../components/ItemDetailSheet.tsx";
 import { ItemGrid } from "../components/ItemGrid.tsx";
 import { PasteReviewSheet } from "../components/PasteReviewSheet.tsx";
 import { SearchBox, SearchResults } from "../components/SearchBox.tsx";
 import { StatusChip } from "../components/StatusChip.tsx";
+import { StorePicker } from "../components/StorePicker.tsx";
+import { SAVE_FAILED } from "../components/storeForms.ts";
 import { useTapGuard } from "../components/tapGuard.ts";
 import { goBack } from "../router.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -126,9 +135,20 @@ export function AddScreen() {
     return { results, offerAddNew: whole.offerAddNew, note, exact };
   }, [store, typed, snapshot.dataVersion]);
 
+  // ---- the store a NEW item is filed under. Back to the default store each time this screen opens
+  // (the screen is gone when it is left). A known item keeps the store it has.
+  const stores = useLiveStores();
+  const [wantedStore, setWantedStore] = useState(DEFAULT_STORE_ID);
+  const [choosingStore, setChoosingStore] = useState(false);
+  // A store removed meanwhile (here or on the other phone) reads as the default.
+  const newItemStore = stores.find((entry) => entry.id === wantedStore) ?? (stores[0] as LiveStore);
+  // The default store is not sent: an add without a store is what a household that ignores stores
+  // has always made.
+  const newStoreId = newItemStore.id === DEFAULT_STORE_ID ? undefined : newItemStore.id;
+
   // The latest of everything the stable callbacks below need.
-  const latest = useRef({ lines, entries, search, typed });
-  latest.current = { lines, entries, search, typed };
+  const latest = useRef({ lines, entries, search, typed, newStoreId });
+  latest.current = { lines, entries, search, typed, newStoreId };
 
   // The message waits for the change to be on disk: it never promises more than a reload keeps.
   const sayWhenSaved = useCallback(
@@ -251,7 +271,11 @@ export function AddScreen() {
       if (guard.blocked(pointer)) return;
       const text = latest.current.typed;
       try {
-        const result = store.addText(text);
+        const result = store.addText(text, {
+          ...(latest.current.newStoreId === undefined
+            ? {}
+            : { storeId: latest.current.newStoreId }),
+        });
         if (result.kind === "empty") return;
         if (result.kind === "invalid") {
           say(
@@ -301,6 +325,21 @@ export function AddScreen() {
         onChoose={chooseResult}
         onAddNew={addNew}
         onDetails={openDetails}
+        newItemStore={
+          search.exact === undefined ? (
+            <button
+              type="button"
+              aria-label={`Store: ${newItemStore.name}`}
+              onClick={() => setChoosingStore(true)}
+              className="inline-flex min-h-12 max-w-full items-center gap-1 rounded-xl px-3 text-left text-sm"
+            >
+              <span className="text-muted">Store:</span>
+              <span dir="auto" className="min-w-0 break-words font-medium text-accent">
+                {newItemStore.name}
+              </span>
+            </button>
+          ) : undefined
+        }
       />
     );
   } else if (entries.length === 0) {
@@ -395,6 +434,28 @@ export function AddScreen() {
         )}
       </Sheet>
 
+      <Sheet open={choosingStore} onClose={() => setChoosingStore(false)} title="Choose a store">
+        <StorePicker
+          heading={false}
+          stores={stores}
+          currentId={newItemStore.id}
+          onChoose={(storeId) => {
+            setWantedStore(storeId);
+            setChoosingStore(false);
+          }}
+          onCreate={(name) => {
+            try {
+              setWantedStore(store.addStore(name).storeId);
+            } catch {
+              return SAVE_FAILED;
+            }
+            setChoosingStore(false);
+            return null;
+          }}
+          onCancel={() => setChoosingStore(false)}
+        />
+      </Sheet>
+
       <ItemDetailSheet
         target={detail}
         onClose={() => setDetail(null)}
@@ -406,6 +467,7 @@ export function AddScreen() {
 
       <PasteReviewSheet
         text={pasted}
+        storeId={newStoreId}
         onClose={() => setPasted(null)}
         onAdded={(itemIds, persisted) => {
           for (const itemId of itemIds) markOwn(itemId);

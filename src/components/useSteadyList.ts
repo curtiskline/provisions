@@ -5,6 +5,7 @@
 // device-local time is picked up by a timer to the next boundary and when the page is shown again.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { GroupedLines } from "../../shared/stores.ts";
 import { clearCutoff, type ListLine, type ViewTime } from "../../shared/views.ts";
 import { useEngineSnapshot, useStore, useStoreSnapshot } from "../app-context.tsx";
 
@@ -47,6 +48,8 @@ export interface SteadyOptions {
 
 export interface SteadyList {
   lines: ListLine[];
+  /** The same lines in store sections, read together with them so the two never disagree. */
+  grouped: GroupedLines;
   /** Call right after the person's own store action: shows the result immediately. */
   localAction(): void;
   /** Spread onto the element that wraps the list. */
@@ -62,11 +65,12 @@ export function useSteadyList(options: SteadyOptions = {}): SteadyList {
   const timersRef = useRef(timers);
   timersRef.current = timers;
 
-  const [held, setHeld] = useState(() => ({
-    lines: store.getList(),
-    version: dataVersion,
-    tick: 0,
-  }));
+  // The lines and their store sections are read together, once per refresh (not per render).
+  const read = useCallback(() => {
+    const lines = store.getList();
+    return { lines, grouped: store.groupLines(lines) };
+  }, [store]);
+  const [held, setHeld] = useState(() => ({ ...read(), version: dataVersion, tick: 0 }));
   // Bumped by the 04:00 timer and by the page becoming visible: the clock moved, not the data.
   const [tick, setTick] = useState(0);
   // True from pointerdown until a short while after pointerup/pointercancel.
@@ -105,8 +109,8 @@ export function useSteadyList(options: SteadyOptions = {}): SteadyList {
   useEffect(() => {
     if (holding) return;
     if (held.version === dataVersion && held.tick === tick) return;
-    setHeld({ lines: store.getList(), version: dataVersion, tick });
-  }, [holding, dataVersion, tick, held.version, held.tick, store]);
+    setHeld({ ...read(), version: dataVersion, tick });
+  }, [holding, dataVersion, tick, held.version, held.tick, read]);
 
   // The overnight clear: a timer to the next 04:00 boundary, and a re-read on becoming visible.
   useEffect(() => {
@@ -142,10 +146,9 @@ export function useSteadyList(options: SteadyOptions = {}): SteadyList {
   // The person's own action shows as soon as it is on disk (one commit, a few milliseconds), never
   // before: what the screen shows is what a reload would show.
   const localAction = useCallback(() => {
-    const show = () =>
-      setHeld({ lines: store.getList(), version: store.getSnapshot().dataVersion, tick });
+    const show = () => setHeld({ ...read(), version: store.getSnapshot().dataVersion, tick });
     store.whenPersisted().then(show, show);
-  }, [store, tick]);
+  }, [store, tick, read]);
 
-  return { lines: held.lines, localAction, touchProps: { onPointerDown } };
+  return { lines: held.lines, grouped: held.grouped, localAction, touchProps: { onPointerDown } };
 }

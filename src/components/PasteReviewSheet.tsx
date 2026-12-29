@@ -2,7 +2,7 @@
 import { useMemo, useState } from "react";
 import { validateLengths } from "../../shared/normalize.ts";
 import { parseEntry } from "../../shared/parse-entry.ts";
-import { useStore } from "../app-context.tsx";
+import { useLiveStores, useStore } from "../app-context.tsx";
 import { Button } from "../ui/Button.tsx";
 import { Sheet } from "../ui/Sheet.tsx";
 
@@ -94,14 +94,18 @@ export function parsePaste(
 
 function Review({
   text,
+  storeId,
   onClose,
   onAdded,
 }: {
   text: string;
+  storeId: string | undefined;
   onClose: () => void;
   onAdded: (itemIds: string[], persisted: Promise<void>) => void;
 }) {
   const store = useStore();
+  const stores = useLiveStores();
+  const storeName = storeId === undefined ? undefined : stores.find((s) => s.id === storeId)?.name;
   const parsed = useMemo(() => {
     const keys = store.getView().store;
     const open = new Set<string>();
@@ -137,7 +141,7 @@ function Review({
             added.push(row.itemId);
             continue;
           }
-          const result = store.addText(row.text);
+          const result = store.addText(row.text, storeId === undefined ? {} : { storeId });
           if (result.kind !== "added") throw new Error("not added");
           added.push(result.itemId);
           // A merged line can carry more notes than the text it was typed from.
@@ -155,6 +159,9 @@ function Review({
   return (
     <div className="flex flex-col gap-3">
       <p className="text-muted">Untick anything you do not want. Nothing is added yet.</p>
+      {storeName !== undefined && parsed.rows.some((row) => row.itemId === undefined) ? (
+        <p className="text-muted">New items go to {storeName}.</p>
+      ) : null}
       {parsed.truncated ? (
         <p className="text-muted">Only the first {MAX_PASTE_LINES} lines are shown.</p>
       ) : null}
@@ -201,17 +208,22 @@ function Review({
 /** `text` is the pasted text; null keeps the sheet closed. */
 export function PasteReviewSheet({
   text,
+  storeId,
   onClose,
   onAdded,
 }: {
   text: string | null;
+  /** The store new items go to; left out for the default store. Known items keep their own. */
+  storeId?: string | undefined;
   onClose: () => void;
   /** The IDs of the items that were added, once confirmed, and when they are on disk. */
   onAdded: (itemIds: string[], persisted: Promise<void>) => void;
 }) {
   return (
     <Sheet open={text !== null} onClose={onClose} title="Review pasted items">
-      {text === null ? null : <Review text={text} onClose={onClose} onAdded={onAdded} />}
+      {text === null ? null : (
+        <Review text={text} storeId={storeId} onClose={onClose} onAdded={onAdded} />
+      )}
     </Sheet>
   );
 }
