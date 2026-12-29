@@ -68,9 +68,10 @@ Only the owner can:
 - remove a member. The owner must have signed in within the last 24 hours, or the app asks for a
   fresh code first. An owner cannot be removed from Settings; you can do that with the admin tool.
 
-Each member also makes their own Claude connector key in Settings, if they want one. You can only
-list and revoke keys (`node scripts/admin.ts connector-key list` and `connector-key revoke`). You
-cannot read one, because only a scrambled copy is stored.
+Each member also makes their own Claude connector key in Settings (Connect Claude), if they want
+one. You can only list and revoke keys (`node scripts/admin.ts connector-key list` and
+`connector-key revoke <address>`; with more than one household, add `--household <id>`). You cannot
+make one or read one: only a scrambled copy is stored.
 
 Once a household has members, the admin tool's `invite` command refuses to add people to it: that
 is the household's own decision. It still works for a household that has no members, such as one you
