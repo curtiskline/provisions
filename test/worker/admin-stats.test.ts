@@ -2,13 +2,16 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, test } from "vitest";
 import {
+  clampPageSize,
   countsFor,
   deploymentTotals,
   householdDetail,
   householdRows,
+  MAX_PAGE_SIZE,
 } from "../../worker/admin-stats.ts";
 import type { HouseholdCounts } from "../../worker/household.ts";
-import { listPendingInvites } from "../../worker/households.ts";
+import { createHousehold, listPendingInvites } from "../../worker/households.ts";
+import { becomeMemberWith } from "./admin-helpers.ts";
 import { resetDatabase } from "./helpers.ts";
 
 resetDatabase();
@@ -134,6 +137,28 @@ describe("last active day and devices", () => {
   });
 });
 
+describe("a real sign-in", () => {
+  test("a member signed in through Better Auth has 1 device and today as the last active day", async () => {
+    const made = await createHousehold(db, "Real", ["real-person@example.com"], "");
+    expect(made.outcome).toBe("created");
+    // The day is read before and after the sign-in: either is right if the test crosses UTC midnight.
+    const dayBefore = new Date().toISOString().slice(0, 10);
+    await becomeMemberWith("real-person@example.com", { ALLOWED_EMAILS: "" });
+    const row = await db
+      .prepare(
+        `SELECT m."household_id" AS h FROM "member" m JOIN "user" u ON u."id" = m."user_id" WHERE u."email" = ?1`,
+      )
+      .bind("real-person@example.com")
+      .first<{ h: string }>();
+    expect(row).not.toBeNull();
+    const detail = await householdDetail(db, row?.h ?? "", Date.now());
+    expect(detail?.members).toHaveLength(1);
+    expect(detail?.members[0]).toMatchObject({ email: "real-person@example.com", devices: 1 });
+    const dayAfter = new Date().toISOString().slice(0, 10);
+    expect([dayBefore, dayAfter]).toContain(detail?.members[0]?.lastActiveDay);
+  });
+});
+
 describe("deploymentTotals", () => {
   test("active7 and active30 boundaries", async () => {
     await household("h1");
@@ -148,6 +173,22 @@ describe("deploymentTotals", () => {
     await member("never", "h1");
     const totals = await deploymentTotals(db, NOW);
     expect(totals).toMatchObject({ households: 1, people: 4, active7: 1, active30: 2 });
+  });
+
+  test("active7 and active30 include exactly 7 and 30 days and exclude 1 ms older", async () => {
+    await household("h1");
+    for (const [id, age] of [
+      ["at7", 7 * DAY],
+      ["over7", 7 * DAY + 1],
+      ["at30", 30 * DAY],
+      ["over30", 30 * DAY + 1],
+    ] as const) {
+      await member(id, "h1");
+      await session(id, ago(age), future);
+    }
+    const totals = await deploymentTotals(db, NOW);
+    expect(totals.active7).toBe(1);
+    expect(totals.active30).toBe(3);
   });
 
   test("counts a person once however many sessions they have, and codes in the last 24 hours", async () => {
@@ -223,11 +264,26 @@ describe("householdRows", () => {
   });
 
   test("page size is capped", async () => {
-    await thirty();
+    expect(clampPageSize(undefined)).toBe(25);
+    expect(clampPageSize(0)).toBe(25);
+    expect(clampPageSize(1.5)).toBe(25);
+    expect(clampPageSize(10)).toBe(10);
+    expect(clampPageSize(MAX_PAGE_SIZE)).toBe(MAX_PAGE_SIZE);
+    expect(clampPageSize(MAX_PAGE_SIZE + 1)).toBe(MAX_PAGE_SIZE);
+    await db.batch(
+      Array.from({ length: MAX_PAGE_SIZE + 5 }, (_, n) =>
+        db
+          .prepare('INSERT INTO "household" ("id","name","created_at") VALUES (?1,?2,?3)')
+          .bind(`c${n}`, "Fam", NOW + n),
+      ),
+    );
     const page = await householdRows(db, { page: 1, pageSize: 100000 }, NOW);
-    expect(page?.pages).toBe(1);
-    const small = await householdRows(db, { page: 1, pageSize: 10 }, NOW);
-    expect(small?.rows).toHaveLength(10);
+    expect(page?.rows).toHaveLength(MAX_PAGE_SIZE);
+    expect(page?.pages).toBe(2);
+    expect(await householdRows(db, { page: 1, pageSize: 10 }, NOW)).toMatchObject({
+      rows: expect.any(Array),
+      pages: 11,
+    });
   });
 
   test("out-of-range pages are null; an empty deployment is page 1 with no rows", async () => {
@@ -337,31 +393,55 @@ describe("householdDetail", () => {
 });
 
 describe("countsFor", () => {
-  test("one household's call throws or errs: that id is null and the others load", async () => {
+  const asked: string[] = [];
+  const stubEnv = () => {
     const real = env.HOUSEHOLD;
-    await runInDurableObject(real.getByName("count-a"), (_i, state) => {
-      state.storage.sql.exec("INSERT INTO items (id, data) VALUES ('i', '{}')");
-    });
-    const stubEnv = {
+    asked.length = 0;
+    return {
       HOUSEHOLD: {
         getByName(name: string) {
+          asked.push(name);
           if (name === "boom") return { adminCounts: () => Promise.reject(new Error("down")) };
           if (name === "bad") return { adminCounts: () => ({ error: "internal" }) };
           return real.getByName(name);
         },
       },
     } as unknown as Pick<typeof env, "HOUSEHOLD">;
-    const result = await countsFor(stubEnv, [
-      { id: "boom" },
-      { id: "count-a" },
-      { id: "bad" },
-      { id: "count-b" },
-    ]);
+  };
+
+  test("one household's call throws or errs: that id is null and the others load", async () => {
+    for (const id of ["boom", "count-a", "bad", "count-b"]) await household(id);
+    await runInDurableObject(env.HOUSEHOLD.getByName("count-a"), (_i, state) => {
+      state.storage.sql.exec("INSERT INTO items (id, data) VALUES ('i', '{}')");
+    });
+    const ids = ["boom", "count-a", "bad", "count-b"];
+    const result = await countsFor(stubEnv(), db, ids);
     expect(result.get("boom")).toBeNull();
     expect(result.get("bad")).toBeNull();
     expect(result.get("count-a")).toMatchObject({ items: 1, adds: 0 });
     expect(result.get("count-b")).toMatchObject({ items: 0 });
-    expect([...result.keys()]).toEqual(["boom", "count-a", "bad", "count-b"]);
+    expect([...result.keys()]).toEqual(ids);
+  });
+
+  test("an id that is not in D1 (unknown or malformed) is null and no object is reached for it", async () => {
+    await household("count-known");
+    const result = await countsFor(stubEnv(), db, [
+      "count-known",
+      "count-unknown",
+      "not a valid id!",
+      "",
+    ]);
+    expect(result.get("count-known")).not.toBeNull();
+    for (const id of ["count-unknown", "not a valid id!", ""]) expect(result.get(id)).toBeNull();
+    expect(asked).toEqual(["count-known"]);
+  });
+
+  test("only the first MAX_PAGE_SIZE ids are looked at", async () => {
+    await household("count-late");
+    const ids = [...Array.from({ length: MAX_PAGE_SIZE }, (_, n) => `nope-${n}`), "count-late"];
+    const result = await countsFor(stubEnv(), db, ids);
+    expect(result.get("count-late")).toBeNull();
+    expect(asked).toEqual([]);
   });
 });
 
@@ -402,7 +482,7 @@ describe("privacy", () => {
       rows: await householdRows(db, { page: 1 }, NOW),
       missing: await householdRows(db, { page: 9 }, NOW),
       detail: await householdDetail(db, "hp", NOW),
-      counts: [...(await countsFor(env, [{ id: "hp" }])).entries()],
+      counts: [...(await countsFor(env, db, ["hp"])).entries()],
       direct: await stub.adminCounts(),
     };
     const text = JSON.stringify(everything);

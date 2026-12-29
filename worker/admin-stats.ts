@@ -15,12 +15,7 @@
 // D1 round trips are constant per call (they do not grow with the number of rows).
 
 import type { HouseholdCounts } from "./household.ts";
-import {
-  type HouseholdBinding,
-  type HouseholdId,
-  householdIdOfRow,
-  householdStub,
-} from "./household-ref.ts";
+import { existingHouseholdIds, type HouseholdBinding, householdStub } from "./household-ref.ts";
 import {
   getHousehold,
   type HouseholdRow,
@@ -41,6 +36,13 @@ const dayOf = (ms: number): string => iso(ms).slice(0, 10);
 const LAST_DAY = (userExpr: string) =>
   `(SELECT substr(MAX(s."updatedAt"), 1, 10) FROM "session" s
      WHERE s."userId" = ${userExpr} AND typeof(s."updatedAt") = 'text')`;
+
+/** A requested page size as the size used: the default when missing or invalid, else capped. */
+export function clampPageSize(requested: number | undefined): number {
+  return requested !== undefined && Number.isSafeInteger(requested) && requested >= 1
+    ? Math.min(requested, MAX_PAGE_SIZE)
+    : DEFAULT_PAGE_SIZE;
+}
 
 export interface DeploymentTotals {
   households: number;
@@ -122,11 +124,7 @@ export async function householdRows(
 ): Promise<HouseholdPage | null> {
   const { page } = options;
   if (!Number.isSafeInteger(page) || page < 1) return null;
-  const requested = options.pageSize;
-  const pageSize =
-    requested !== undefined && Number.isSafeInteger(requested) && requested >= 1
-      ? Math.min(requested, MAX_PAGE_SIZE)
-      : DEFAULT_PAGE_SIZE;
+  const pageSize = clampPageSize(options.pageSize);
   const [count, listed] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT COUNT(*) AS n FROM "household"'),
     db
@@ -263,24 +261,27 @@ export async function householdDetail(
 }
 
 /**
- * The counts of each household's list, asked of each object in parallel. A household whose call
- * throws or answers an error maps to null; the others are unaffected.
- *
- * ONLY pass rows just read from the `household` table in D1: reaching an object by an unknown name
- * would create an empty one.
+ * The counts of each household's list, asked of each object in parallel. D1 is asked first (one
+ * query) which of the ids are households; an id that is not, is malformed, or is past
+ * MAX_PAGE_SIZE ids maps to null and no object is reached for it. A household whose call throws or
+ * answers an error also maps to null; the others are unaffected.
  */
 export async function countsFor(
   env: HouseholdBinding,
-  households: readonly { id: string }[],
+  db: D1Database,
+  ids: readonly string[],
 ): Promise<Map<string, HouseholdCounts | null>> {
+  const wanted = ids.slice(0, MAX_PAGE_SIZE);
+  const known = await existingHouseholdIds(db, wanted);
   const entries = await Promise.all(
-    households.map(async (row): Promise<[string, HouseholdCounts | null]> => {
+    ids.map(async (id): Promise<[string, HouseholdCounts | null]> => {
+      const householdId = wanted.includes(id) ? known.get(id) : undefined;
+      if (householdId === undefined) return [id, null];
       try {
-        const id: HouseholdId = householdIdOfRow(row);
-        const answer = await householdStub(env, id).adminCounts();
-        return [row.id, "error" in answer ? null : answer];
+        const answer = await householdStub(env, householdId).adminCounts();
+        return [id, "error" in answer ? null : answer];
       } catch {
-        return [row.id, null];
+        return [id, null];
       }
     }),
   );

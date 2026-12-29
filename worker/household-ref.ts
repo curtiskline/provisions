@@ -4,7 +4,6 @@
 //
 //   householdIdOfMember   a member row (the session check, and the connector's key resolution, which
 //                         reaches the household through the key holder's member row)
-//   householdIdOfRow      a `household` row just read from D1 (the admin pages' counts)
 //   existingHouseholdId   the admin tool's household parameter, checked against the `household` table
 //                         in D1 BEFORE any object is reached (`getByName` on an unknown name would
 //                         create an empty object)
@@ -26,11 +25,6 @@ export function householdIdOfMember(membership: Pick<Membership, "householdId">)
   return membership.householdId as HouseholdId;
 }
 
-/** The household a `household` row read from D1 names (the admin pages, which pass rows they just read). */
-export function householdIdOfRow(row: { id: string }): HouseholdId {
-  return row.id as HouseholdId;
-}
-
 /** The id as an id of a household that exists in D1, or null (malformed, or no such household). */
 export async function existingHouseholdId(
   db: D1Database,
@@ -38,6 +32,31 @@ export async function existingHouseholdId(
 ): Promise<HouseholdId | null> {
   if (typeof raw !== "string" || !isHouseholdId(raw)) return null;
   return (await getHousehold(db, raw)) === null ? null : (raw as HouseholdId);
+}
+
+/** The most ids `existingHouseholdIds` looks up in one call (D1 allows 100 bound values). */
+export const MAX_LOOKUP_IDS = 100;
+
+/**
+ * Of the given ids, those that are well-formed and name a household in D1, in ONE query, each as a
+ * `HouseholdId` keyed by its text. Others are left out; so are ids past MAX_LOOKUP_IDS.
+ */
+export async function existingHouseholdIds(
+  db: D1Database,
+  raw: readonly unknown[],
+): Promise<Map<string, HouseholdId>> {
+  const wanted = [
+    ...new Set(raw.filter((r): r is string => typeof r === "string" && isHouseholdId(r))),
+  ].slice(0, MAX_LOOKUP_IDS);
+  const found = new Map<string, HouseholdId>();
+  if (wanted.length === 0) return found;
+  const marks = wanted.map((_, n) => `?${n + 1}`).join(",");
+  const { results } = await db
+    .prepare(`SELECT "id" FROM "household" WHERE "id" IN (${marks})`)
+    .bind(...wanted)
+    .all<{ id: string }>();
+  for (const row of results) found.set(row.id, row.id as HouseholdId);
+  return found;
 }
 
 /** What `householdStub` needs of the environment. */
