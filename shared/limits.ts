@@ -118,3 +118,5 @@ export const LAST_USED_INTERVAL_MS = 60 * 60 * 1000;
 
 /** The most bytes of a form post the admin pages read. More is refused before anything changes. */
 export const MAX_ADMIN_FORM_BYTES = 16 * 1024;
+/** The longest Access token (characters) the admin gate hands to the signature check; real ones are about 1 KiB. */
+export const MAX_ACCESS_TOKEN_LENGTH = 8 * 1024;

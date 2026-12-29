@@ -1,5 +1,6 @@
 // worker/access.ts: the Access token check, with locally signed tokens and an injected key lookup.
 import { describe, expect, test } from "vitest";
+import { MAX_ACCESS_TOKEN_LENGTH } from "../../shared/limits.ts";
 import { verifyAccessToken } from "../../worker/access.ts";
 import {
   AUDIENCE,
@@ -95,5 +96,54 @@ describe("verifyAccessToken", () => {
     const result = await verify(token);
     expect(JSON.stringify(result)).not.toContain(token);
     expect(JSON.stringify(result)).not.toContain("example.com");
+  });
+
+  test("a signed token with no exp, or no iat, is refused", async () => {
+    for (const omit of [["exp"], ["iat"]] as const) {
+      const result = await verify(await accessToken({ omit: [...omit] }));
+      expect(result, omit[0]).toEqual({ ok: false, reason: "ERR_JWT_CLAIM_VALIDATION_FAILED" });
+    }
+  });
+
+  test("an aud array holding this application's tag is accepted; one without it is refused", async () => {
+    const withIt = await accessToken({ audience: ["another-app", AUDIENCE] });
+    expect(await verify(withIt)).toEqual({ ok: true, email: OPERATOR });
+    const without = await accessToken({ audience: ["another-app", "a-third"] });
+    expect((await verify(without)).ok).toBe(false);
+  });
+
+  test("an address with a look-alike character is refused, not folded into a listed one", async () => {
+    // U+212A (Kelvin sign) lower-cases to "k".
+    const token = await accessToken({ claims: { email: "\u212Aim@example.com" } });
+    expect(await verify(token)).toEqual({ ok: false, reason: "no_email" });
+    expect(
+      (await verify(await accessToken({ claims: { email: "k\u00efm@example.com" } }))).ok,
+    ).toBe(false);
+  });
+
+  test("a claim that is not an address is refused", async () => {
+    for (const email of [
+      "operator",
+      "a@b",
+      "two@example.com,three@example.com",
+      "x y@example.com",
+    ]) {
+      expect((await verify(await accessToken({ claims: { email } }))).ok, email).toBe(false);
+    }
+  });
+
+  test("a token over the length cap is refused before any key is looked up", async () => {
+    let lookups = 0;
+    const getKey = (async () => {
+      lookups++;
+      return KEYS.publicKey;
+    }) as ReturnType<typeof keyLookup>;
+    const result = await verifyAccessToken(
+      "a".repeat(MAX_ACCESS_TOKEN_LENGTH + 1),
+      settings,
+      getKey,
+    );
+    expect(result).toEqual({ ok: false, reason: "bad_token" });
+    expect(lookups).toBe(0);
   });
 });

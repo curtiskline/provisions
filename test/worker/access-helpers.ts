@@ -50,6 +50,8 @@ export type TokenOptions = {
   issuedAt?: number;
   notBefore?: number;
   expiresAt?: number;
+  /** Leave the claim out of the signed token. */
+  omit?: ("exp" | "iat")[];
 };
 
 /** Signs an Access-style token. Defaults: valid for the configured team, audience and OPERATOR. */
@@ -59,9 +61,9 @@ export async function accessToken(opts: TokenOptions = {}): Promise<string> {
   const jwt = new SignJWT(claims as JWTPayload)
     .setProtectedHeader({ alg: opts.alg ?? "RS256", kid: "test-key" })
     .setIssuer(opts.issuer ?? TEAM_DOMAIN)
-    .setAudience(opts.audience ?? AUDIENCE)
-    .setIssuedAt(opts.issuedAt ?? nowSeconds())
-    .setExpirationTime(opts.expiresAt ?? nowSeconds() + 3600);
+    .setAudience(opts.audience ?? AUDIENCE);
+  if (!opts.omit?.includes("iat")) jwt.setIssuedAt(opts.issuedAt ?? nowSeconds());
+  if (!opts.omit?.includes("exp")) jwt.setExpirationTime(opts.expiresAt ?? nowSeconds() + 3600);
   if (opts.notBefore !== undefined) jwt.setNotBefore(opts.notBefore);
   const pair = opts.pair ?? KEYS;
   return jwt.sign(opts.signWith ?? pair.privateKey);

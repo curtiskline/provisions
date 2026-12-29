@@ -2,7 +2,7 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { isHouseholdId } from "../../shared/household-rules.ts";
-import { MAX_ADMIN_FORM_BYTES } from "../../shared/limits.ts";
+import { MAX_ACCESS_TOKEN_LENGTH, MAX_ADMIN_FORM_BYTES } from "../../shared/limits.ts";
 import { ADMIN_HEADERS, ADMIN_PAGES, route } from "../../worker/admin-pages.ts";
 import {
   ADMIN_ENV,
@@ -117,6 +117,9 @@ describe("settings", () => {
     ],
     ["ACCESS_TEAM_DOMAIN with a path", { ACCESS_TEAM_DOMAIN: `${TEAM_DOMAIN}/x` }],
     ["ACCESS_TEAM_DOMAIN with a query", { ACCESS_TEAM_DOMAIN: `${TEAM_DOMAIN}?x=1` }],
+    ["ACCESS_TEAM_DOMAIN another host", { ACCESS_TEAM_DOMAIN: "https://example-team.example.com" }],
+    ["ACCESS_TEAM_DOMAIN the bare suffix", { ACCESS_TEAM_DOMAIN: "https://cloudflareaccess.com" }],
+    ["ACCESS_TEAM_DOMAIN no team label", { ACCESS_TEAM_DOMAIN: "https://.cloudflareaccess.com" }],
     ["ACCESS_TEAM_DOMAIN not a URL", { ACCESS_TEAM_DOMAIN: "example-team" }],
     ["ACCESS_AUD unset", { ACCESS_AUD: undefined }],
     ["ACCESS_AUD empty", { ACCESS_AUD: "   " }],
@@ -257,6 +260,84 @@ describe("refusals", () => {
       pages: [route("POST", "/admin/act", {}, () => new Response("did it"))],
     });
     await expectNotFound(await gated("/admin/act", { app }));
+  });
+});
+
+describe("hardening", () => {
+  const throwing = (message: string) =>
+    route("GET", "/admin/boom", {}, () => {
+      throw new Error(message);
+    });
+
+  test("a throwing handler is a fixed 500 with the strict headers and a log line without the error", async () => {
+    const onError = vi.fn(() => new Response("hono default", { status: 500 }));
+    const app = gatedApp({
+      getKey: keyLookup(),
+      pages: [throwing("could not load stranger@example.com")],
+    });
+    app.onError(onError);
+    const res = await gated("/admin/boom", { app });
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe("Something went wrong");
+    for (const [name, value] of Object.entries(ADMIN_HEADERS)) {
+      expect(res.headers.get(name), name).toBe(value);
+    }
+    expect(onError).not.toHaveBeenCalled();
+    expect(logs).toEqual([JSON.stringify({ event: "admin_page_error", page: "/admin/boom" })]);
+    expect(logs.join("\n")).not.toContain("stranger@example.com");
+  });
+
+  test("a repeated form key is refused", async () => {
+    const app = gatedApp({
+      getKey: keyLookup(),
+      pages: [route("POST", "/admin/act", {}, () => new Response("did it"))],
+    });
+    const send = (body: string) =>
+      gated("/admin/act", {
+        app,
+        method: "POST",
+        body,
+        headers: { origin: ADMIN_BASE, "content-type": "application/x-www-form-urlencoded" },
+      });
+    expect((await send("a=1&b=2")).status).toBe(200);
+    logs.length = 0;
+    await expectNotFound(await send("a=1&a=2"));
+    expect(refusals()).toEqual([
+      JSON.stringify({ event: "admin_page_refused", reason: "bad_form" }),
+    ]);
+  });
+
+  test("a handler's Set-Cookie never reaches the client", async () => {
+    const page = route("GET", "/admin/cookie", {}, () => {
+      const res = new Response("x");
+      res.headers.append("Set-Cookie", "a=b");
+      return res;
+    });
+    const res = await gated("/admin/cookie", {
+      app: gatedApp({ getKey: keyLookup(), pages: [page] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual([]);
+  });
+
+  test("a token over the length cap is refused with bad_token", async () => {
+    const token = "a".repeat(MAX_ACCESS_TOKEN_LENGTH + 1);
+    await expectNotFound(await gated("/admin/", { token }));
+    expect(refusals()).toEqual([
+      JSON.stringify({ event: "admin_page_refused", reason: "bad_token" }),
+    ]);
+  });
+
+  test("one trailing dot on the host is still the admin host, in both directions", async () => {
+    const dotted = `https://${ADMIN_HOST}.`;
+    expect((await gated("/admin/", { base: dotted })).status).toBe(200);
+    await expectNotFound(await gated("/privacy", { base: dotted }));
+    await expectNotFound(await gated("/api/health", { base: dotted }));
+    logs.length = 0;
+    await expectNotFound(await gated("/admin/", { base: dotted, token: null }));
+    expect(refusals()).toHaveLength(1);
+    // Two dots is another name.
+    expect(await (await gated("/anything", { base: `${dotted}.` })).text()).toBe("app");
   });
 });
 

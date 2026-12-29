@@ -13,7 +13,10 @@
 //
 // The key lookup is a parameter only so tests can sign their own tokens; nothing in production code
 // or settings reaches it, and nothing switches verification off.
+
 import { createRemoteJWKSet, errors, type JWTVerifyGetKey, jwtVerify } from "jose";
+import { isInvitableAddress } from "../shared/household-rules.ts";
+import { MAX_ACCESS_TOKEN_LENGTH } from "../shared/limits.ts";
 
 export type AccessResult = { ok: true; email: string } | { ok: false; reason: string };
 
@@ -43,16 +46,28 @@ export async function verifyAccessToken(
   settings: { teamDomain: string; audience: string },
   getKey?: JWTVerifyGetKey,
 ): Promise<AccessResult> {
+  // Before any key lookup: garbage must not be able to make this Worker fetch keys.
+  if (token.length > MAX_ACCESS_TOKEN_LENGTH) return { ok: false, reason: "bad_token" };
   try {
     const { payload } = await jwtVerify(token, getKey ?? remoteKeys(settings.teamDomain), {
       issuer: settings.teamDomain,
       audience: settings.audience,
       algorithms: ["RS256"],
+      // jose does not require these unless told to: a signed token with no expiry would be good forever.
+      // No maxTokenAge: the session length is the operator's Access setting.
+      requiredClaims: ["exp", "iat"],
       clockTolerance: CLOCK_TOLERANCE_SECONDS,
     });
     const email = payload.email;
-    if (typeof email !== "string" || email.trim() === "") return { ok: false, reason: "no_email" };
-    return { ok: true, email: email.trim().toLowerCase() };
+    if (typeof email !== "string") return { ok: false, reason: "no_email" };
+    const trimmed = email.trim();
+    // Non-ASCII is refused BEFORE lower-casing, which can fold look-alikes into ASCII (the Kelvin
+    // sign U+212A becomes "k").
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: the point is to match everything outside ASCII
+    if (/[^\x00-\x7f]/.test(trimmed)) return { ok: false, reason: "no_email" };
+    const address = trimmed.toLowerCase();
+    if (!isInvitableAddress(address)) return { ok: false, reason: "no_email" };
+    return { ok: true, email: address };
   } catch (error) {
     const code = error instanceof errors.JOSEError ? error.code : undefined;
     return { ok: false, reason: typeof code === "string" ? code : "verify_failed" };

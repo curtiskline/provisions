@@ -37,7 +37,10 @@ export function parseTeamDomain(raw: unknown): string | null {
     url.pathname === "/" &&
     url.search === "" &&
     url.hash === "";
-  return bare ? `https://${url.hostname}` : null;
+  // The team's own name under cloudflareaccess.com: another host (or the bare suffix) is not a team.
+  const suffix = ".cloudflareaccess.com";
+  const named = url.hostname.endsWith(suffix) && url.hostname.length > suffix.length;
+  return bare && named ? `https://${url.hostname}` : null;
 }
 
 /** The valid operator addresses of a comma- or newline-separated list. Empty when none is valid. */

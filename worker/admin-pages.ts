@@ -4,7 +4,10 @@
 // which reach the same Worker. So THIS gate is the wall, and it works as worker/admin.ts does: it
 // decides by the RAW path, RETURNS on every failure, and keeps the pages in a table here rather than
 // in Hono's router, so an escaped spelling such as /%61dmin/ can never reach a page. It is mounted
-// first in worker/index.ts, before every other route. In order:
+// first in worker/index.ts, before every other route. On the admin host the Worker answers nothing
+// but /admin. Static files (the app shell and its assets) are answered BEFORE the Worker on every
+// host (only the paths in run_worker_first reach it), which is why the Access application must
+// cover the whole admin host name, not just /admin. In order:
 //
 //   1. an admin path is exactly /admin or anything under /admin/
 //   2. configured (worker/admin-config.ts) AND on the admin host: a non-admin path is 404 (the member
@@ -111,6 +114,8 @@ const isAdminPath = (path: string) => path === "/admin" || path.startsWith("/adm
 function withHeaders(res: Response, head: boolean): Response {
   const headers = new Headers(res.headers);
   for (const [name, value] of Object.entries(ADMIN_HEADERS)) headers.set(name, value);
+  // The admin pages never set cookies.
+  headers.delete("Set-Cookie");
   return new Response(head ? null : res.body, { status: res.status, headers });
 }
 
@@ -120,6 +125,19 @@ function notFound(head = false): Response {
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });
   return withHeaders(res, head);
+}
+
+function failed(head: boolean): Response {
+  const res = new Response("Something went wrong", {
+    status: 500,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+  return withHeaders(res, head);
+}
+
+/** One fixed line: where it happened, never the error (its text could hold an address). */
+function logError(page: string): void {
+  console.log(JSON.stringify({ event: "admin_page_error", page }));
 }
 
 function logRefused(reason: string): void {
@@ -141,9 +159,10 @@ async function readForm(
   const body = await readCapped(request, MAX_ADMIN_FORM_BYTES);
   if (body.kind !== "bytes") return { reason: "bad_form" };
   try {
-    return {
-      form: new URLSearchParams(new TextDecoder("utf-8", { fatal: true }).decode(body.bytes)),
-    };
+    const form = new URLSearchParams(new TextDecoder("utf-8", { fatal: true }).decode(body.bytes));
+    // A repeated key is refused, so no handler has to wonder which value wins.
+    if (new Set(form.keys()).size !== [...form.keys()].length) return { reason: "bad_form" };
+    return { form };
   } catch {
     return { reason: "bad_form" };
   }
@@ -162,7 +181,8 @@ export function adminGate(options: AdminGateOptions = {}): MiddlewareHandler<App
     const path = rawPathname(c.req.url);
     const adminPath = isAdminPath(path);
     const config = adminPagesConfig(c.env);
-    const host = new URL(c.req.url).hostname.toLowerCase();
+    // One trailing dot is the same host (admin.example.com. is a legal spelling of the name).
+    const host = new URL(c.req.url).hostname.toLowerCase().replace(/\.$/, "");
     if (config === null || host !== config.host) {
       return adminPath ? notFound(c.req.method === "HEAD") : next();
     }
@@ -184,7 +204,13 @@ export function adminGate(options: AdminGateOptions = {}): MiddlewareHandler<App
 
     let form: URLSearchParams | undefined;
     if (method === "POST") {
-      const read = await readForm(c.req.raw, config);
+      let read: Awaited<ReturnType<typeof readForm>>;
+      try {
+        read = await readForm(c.req.raw, config);
+      } catch {
+        logError("form");
+        return failed(head);
+      }
       if ("reason" in read) return refuse(read.reason);
       form = read.form;
     }
@@ -201,13 +227,18 @@ export function adminGate(options: AdminGateOptions = {}): MiddlewareHandler<App
     }
     if (found === null) return refuse("not_found");
 
-    const res = await found.entry.handler({
-      env: c.env,
-      operator: verified.email,
-      url: new URL(c.req.url),
-      params: found.params,
-      ...(form !== undefined ? { form } : {}),
-    });
-    return withHeaders(res, head);
+    try {
+      const res = await found.entry.handler({
+        env: c.env,
+        operator: verified.email,
+        url: new URL(c.req.url),
+        params: found.params,
+        ...(form !== undefined ? { form } : {}),
+      });
+      return withHeaders(res, head);
+    } catch {
+      logError(found.entry.pattern);
+      return failed(head);
+    }
   };
 }

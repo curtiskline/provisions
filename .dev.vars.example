@@ -13,7 +13,7 @@ EMAIL_SENDING=
 ADMIN_SIGN_IN_CODES=
 # Optional (the three below turn on the admin web pages, with ADMIN_HOST from `adminDomain` in
 # .provisions.local.json; all four must be valid or /admin answers 404).
-# The Cloudflare Access team domain, https://<team>.cloudflareaccess.com.
+# The Cloudflare Access team domain, https://<team>.cloudflareaccess.com (that form only).
 ACCESS_TEAM_DOMAIN=
 # The audience tag of the Access application that protects the admin host.
 ACCESS_AUD=
