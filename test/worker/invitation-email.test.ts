@@ -204,12 +204,25 @@ describe("the decision and the send", () => {
     const [sent] = plunk.calls;
     expect(sent?.payload).toMatchObject({
       to: "invitee@example.com",
-      from: "sender@example.com",
+      from: { name: "Provisions", email: "sender@example.com" },
       subject: "You're invited to a shopping list on Provisions",
       subscribed: false,
     });
     expect(sent?.payload.body).toContain(`<a href="${URL_OK}">`);
     expect(sent?.payload.body).toContain("owner@example.com invited you to the shopping list");
+  });
+
+  test("the sender's name is the custom app name, cleaned", async () => {
+    await emailInvitation({ ...MAIL, APP_NAME: "Our\r\nList" }, HOUSEHOLD, MEMBER_INVITE);
+    expect(plunk.calls.at(-1)?.payload.from).toEqual({
+      name: "Our List",
+      email: "sender@example.com",
+    });
+  });
+
+  test("an empty app name gives Provisions as the sender's name", async () => {
+    await emailInvitation({ ...MAIL, APP_NAME: "  " }, HOUSEHOLD, MEMBER_INVITE);
+    expect(plunk.calls.at(-1)?.payload.from.name).toBe("Provisions");
   });
 
   test("the link comes only from the setting: the invitation's own text is never used for it", async () => {

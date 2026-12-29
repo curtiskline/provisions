@@ -7,7 +7,10 @@ const PLUNK_TIMEOUT_MS = 8000;
 
 export type PlunkEmail = {
   to: string;
+  /** The sender's address. */
   from: string;
+  /** The sender's display name. Without it Plunk would use the name of the operator's Plunk project. */
+  fromName: string;
   subject: string;
   /** HTML body. */
   body: string;
@@ -21,7 +24,7 @@ export async function plunkSend(apiKey: string, email: PlunkEmail): Promise<numb
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       to: email.to,
-      from: email.from,
+      from: { name: email.fromName, email: email.from },
       subject: email.subject,
       body: email.body,
       subscribed: false,

@@ -18,7 +18,7 @@ import {
 import { listPermits } from "../allowlist.ts";
 import { CODE_LENGTH } from "../auth.ts";
 import type { InviteEmail } from "../households.ts";
-import { deliver, escapeHtml, type MailEnv } from "./send.ts";
+import { deliver, emailAppName, escapeHtml, type MailEnv } from "./send.ts";
 
 export type InvitationEnv = MailEnv & { APP_URL?: string; ALLOWED_EMAILS?: string };
 
@@ -209,7 +209,8 @@ async function decide(
   if (!listPermits(env.ALLOWED_EMAILS, address)) return "not-listed";
   const url = siteAddress(env.APP_URL);
   if (url === null) return "no-site-address";
-  const built = buildInvitation(invite, url, (env.APP_NAME ?? "").trim() || "Provisions", ttlMs);
+  const appName = emailAppName(env);
+  const built = buildInvitation(invite, url, appName, ttlMs);
   if (built === null) return "refused-name";
   if (memberMade !== undefined && (await overAddressLimit(memberMade, address))) {
     return "address-limit";
@@ -218,7 +219,7 @@ async function decide(
   const result = await deliver(
     env,
     from
-      ? { to: address, from, subject: built.subject, body: built.html }
+      ? { to: address, from, fromName: appName, subject: built.subject, body: built.html }
       : { error: "not_configured" },
   );
   if (result.ok) return "sent";

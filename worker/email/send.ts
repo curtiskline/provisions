@@ -17,6 +17,25 @@ export type SendResult =
       status?: number;
     };
 
+const DEFAULT_APP_NAME = "Provisions";
+const APP_NAME_MAX = 64;
+
+/**
+ * The app's name as emails show it (subject, body and the sender's display name). The display name
+ * ends up in a mail header, so control characters (CR and LF included) are dropped, whitespace is
+ * collapsed, the length is capped, and "Provisions" is used when nothing is left. The one place
+ * this is worked out for email. (Setup already rejects control characters and over-long names; this
+ * covers a hand-edited setting.)
+ */
+export function emailAppName(env: { APP_NAME?: string }): string {
+  const cleaned = (env.APP_NAME ?? "")
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, APP_NAME_MAX).join("").trim() || DEFAULT_APP_NAME;
+}
+
 export const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -28,10 +47,11 @@ export function signInCodeEmail(
 ): PlunkEmail | { error: "not_configured" } {
   const from = env.EMAIL_FROM?.trim();
   if (!from) return { error: "not_configured" };
-  const app = (env.APP_NAME ?? "").trim() || "Provisions";
+  const app = emailAppName(env);
   return {
     to,
     from,
+    fromName: app,
     subject: `${app} sign-in code`,
     body:
       `<p>Your ${escapeHtml(app)} sign-in code is <strong>${escapeHtml(code)}</strong>.</p>` +

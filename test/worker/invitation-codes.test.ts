@@ -211,7 +211,13 @@ describe("who is sent a code", () => {
         plunk.calls.push({
           url: "",
           authorization: null,
-          payload: { to: email, from: "", subject: "", body: "", subscribed: false },
+          payload: {
+            to: email,
+            from: { name: "", email: "" },
+            subject: "",
+            body: "",
+            subscribed: false,
+          },
         });
       },
       waitUntil: (p) => void pending.push(p),
