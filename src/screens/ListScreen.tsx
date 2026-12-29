@@ -105,6 +105,7 @@ export function ListScreen() {
   const onEdit = useCallback((line: OpenLine) => setEditing(line), []);
   const closeEdit = useCallback(() => setEditing(null), []);
 
+  const { sections, showTitles } = steady.grouped;
   const open = steady.lines.filter((line): line is OpenLine => line.kind === "open");
   const checked = steady.lines.filter((line): line is CheckedLine => line.kind === "checked");
   const loading = steady.lines.length === 0 && (!initialised || catchingUp) && !notSetUp;
@@ -122,44 +123,76 @@ export function ListScreen() {
     body = (
       <div className="flex flex-col gap-6">
         {notSetUp ? <NotSetUp withAdd={false} /> : null}
-        {open.length === 0 ? (
-          <p className="rounded-xl bg-surface px-4 py-3 text-center font-medium">
-            All done. Nothing left to get.
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {open.map((line) => (
-              <LineRow
-                key={`open:${line.itemId}`}
-                line={line}
-                onCheck={onCheck}
-                onUncheck={onUncheck}
-                onEdit={onEdit}
-              />
-            ))}
-          </ul>
-        )}
-        {checked.length > 0 ? (
-          <section aria-labelledby="checked-heading" className="flex flex-col gap-2">
-            <h2
-              id="checked-heading"
-              className="text-sm font-semibold tracking-wide text-muted uppercase"
+        {showTitles ? (
+          // More than one store has something to get: a titled section for each store. Within a
+          // section the order is the list's own (urgent first, checked lines last).
+          sections.map((section) => (
+            <section
+              key={section.store.id}
+              aria-labelledby={`store-heading-${section.store.id}`}
+              className="flex flex-col gap-2"
             >
-              Checked
-            </h2>
-            <ul className="flex flex-col gap-2">
-              {checked.map((line) => (
-                <LineRow
-                  key={`checked:${line.itemId}`}
-                  line={line}
-                  onCheck={onCheck}
-                  onUncheck={onUncheck}
-                  onEdit={onEdit}
-                />
-              ))}
-            </ul>
-          </section>
-        ) : null}
+              <h2
+                id={`store-heading-${section.store.id}`}
+                className="text-sm font-semibold tracking-wide text-muted uppercase"
+              >
+                {section.store.name}
+              </h2>
+              <ul className="flex flex-col gap-2">
+                {section.lines.map((line) => (
+                  <LineRow
+                    key={`${line.kind}:${line.itemId}`}
+                    line={line}
+                    onCheck={onCheck}
+                    onUncheck={onUncheck}
+                    onEdit={onEdit}
+                  />
+                ))}
+              </ul>
+            </section>
+          ))
+        ) : (
+          <>
+            {open.length === 0 ? (
+              <p className="rounded-xl bg-surface px-4 py-3 text-center font-medium">
+                All done. Nothing left to get.
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {open.map((line) => (
+                  <LineRow
+                    key={`open:${line.itemId}`}
+                    line={line}
+                    onCheck={onCheck}
+                    onUncheck={onUncheck}
+                    onEdit={onEdit}
+                  />
+                ))}
+              </ul>
+            )}
+            {checked.length > 0 ? (
+              <section aria-labelledby="checked-heading" className="flex flex-col gap-2">
+                <h2
+                  id="checked-heading"
+                  className="text-sm font-semibold tracking-wide text-muted uppercase"
+                >
+                  Checked
+                </h2>
+                <ul className="flex flex-col gap-2">
+                  {checked.map((line) => (
+                    <LineRow
+                      key={`checked:${line.itemId}`}
+                      line={line}
+                      onCheck={onCheck}
+                      onUncheck={onUncheck}
+                      onEdit={onEdit}
+                    />
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+          </>
+        )}
       </div>
     );
   }

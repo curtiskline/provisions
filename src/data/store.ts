@@ -19,12 +19,22 @@ import {
 } from "../../shared/client-merge.ts";
 import { issueStamp } from "../../shared/clock.ts";
 import { resolveItem } from "../../shared/items.ts";
-import { jsonBytes, MAX_OPERATION_BYTES } from "../../shared/limits.ts";
+import { jsonBytes, MAX_LIVE_STORES, MAX_OPERATION_BYTES } from "../../shared/limits.ts";
 import { MAX_NOTE_LENGTH, matchKey, validateLengths } from "../../shared/normalize.ts";
 import { MAX_IDS_PER_OP, type Op, type OpBase, type OpType } from "../../shared/ops.ts";
 import { parseEntry } from "../../shared/parse-entry.ts";
 import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
-import { liveStores } from "../../shared/stores.ts";
+import {
+  builtinStore,
+  cleanStoreName,
+  DEFAULT_STORE_ID,
+  type GroupedLines,
+  groupByStore,
+  type LiveStore,
+  liveStores,
+  storeIdOf,
+  storeNameKey,
+} from "../../shared/stores.ts";
 import { replaceControlCharacters } from "../../shared/value-rules.ts";
 import {
   type CheckedLine,
@@ -68,19 +78,10 @@ export interface StoreOptions {
   openDisk?: OpenDisk;
 }
 
-/**
- * The kinds of operation the "could not be saved" list has words for. The four store operations
- * are reported as an "edit" until a screen has words of its own for them (see `describeMark`).
- */
-export type NoticeOpType = Exclude<
-  OpType,
-  "set-store" | "store-add" | "store-rename" | "store-remove"
->;
-
 /** What a screen shows for an operation the server did not apply, resolved from the operation. */
 export interface MarkNotice {
   mark: Mark;
-  opType: NoticeOpType;
+  opType: OpType;
   /**
    * The item the operation was about, by name (null when no local row names it any more):
    * add: the typed name the operation carries, else the item its ID resolves to;
@@ -90,6 +91,17 @@ export interface MarkNotice {
    * set-store: the item's name; the store operations name no item.
    */
   itemName: string | null;
+  /**
+   * The store the operation was about, by its name now: set-store: the store asked for;
+   * store-add: the name it asked for; store-rename and store-remove: the store's name now (a
+   * removed built-in store keeps its built-in name). Null when no store of that ID is known.
+   */
+  storeName: string | null;
+  /**
+   * "store-name-taken" on a store this phone added: the items still filed under the refused store
+   * (they read as the default store), which "Move them" can move to the store that holds the name.
+   */
+  movableItemIds: string[];
   /** rename: the name that was asked for; combine: the target's name. */
   requestedName: string | null;
   /** "not-applied" only: the name of the item (or, for a store name, the store) that already holds the name. */
@@ -139,19 +151,6 @@ export type AddTextResult =
 export interface LineOptions {
   note?: string;
   urgent?: boolean;
-}
-
-/** The store operations read as an edit in the "could not be saved" list. */
-function noticeType(type: OpType): NoticeOpType {
-  switch (type) {
-    case "set-store":
-    case "store-add":
-    case "store-rename":
-    case "store-remove":
-      return "edit";
-    default:
-      return type;
-  }
 }
 
 type WithoutBase<T> = T extends unknown ? Omit<T, keyof OpBase> : never;
@@ -216,6 +215,7 @@ export class LocalStore extends JournaledState implements ClientState {
   /** The `dataVersion` whose changes have all reached disk: what the snapshot publishes. */
   private shownVersion = 0;
   private snapshotCache: StoreSnapshot | null = null;
+  private liveCache: { view: View; live: LiveStore[] } | null = null;
   private viewCache: { dataVersion: number; view: View; input: ViewInput } | null = null;
   private readonly listeners = new Set<() => void>();
 
@@ -512,6 +512,29 @@ export class LocalStore extends JournaledState implements ClientState {
     return this.viewCache;
   }
 
+  /**
+   * The stores the household has, default first. The same array until the view is rebuilt, so a
+   * screen can hold it without recomputing on every render.
+   */
+  getLiveStores(): readonly LiveStore[] {
+    const { view } = this.currentView();
+    if (this.liveCache?.view === view) return this.liveCache.live;
+    const live = liveStores(view.store.listStores());
+    if (!this.inTransaction()) this.liveCache = { view, live };
+    return live;
+  }
+
+  /** The ID of the store an item is in now (the default store when it has none that is live). */
+  storeIdOfItem(itemId: string): string {
+    return storeIdOf(resolveItem(this.getView().store, itemId), this.getLiveStores());
+  }
+
+  /** The list's lines split into one section per store, from the rows the cached view holds. */
+  groupLines(lines: readonly ListLine[]): GroupedLines {
+    const { view, input } = this.currentView();
+    return groupByStore(lines, input.items, view.store.listStores());
+  }
+
   /** "Now" and the UTC offset, from the injectable clock. */
   viewTime(): ViewTime {
     return viewTimeOf(this.deviceClock);
@@ -541,8 +564,12 @@ export class LocalStore extends JournaledState implements ClientState {
       return null;
     };
     const op = mark.op;
+    const live = this.getLiveStores();
+    const storeNameOf = (id: string) =>
+      live.find((entry) => entry.id === id)?.name ?? builtinStore(id)?.name ?? null;
     let itemName: string | null = null;
     let requestedName: string | null = null;
+    let storeName: string | null = null;
     switch (op.type) {
       case "add":
         itemName = op.name ?? nameOf(op.itemId);
@@ -568,24 +595,35 @@ export class LocalStore extends JournaledState implements ClientState {
         break;
       case "set-store":
         itemName = nameOf(op.itemId);
+        storeName = storeNameOf(op.storeId);
         break;
       case "store-add":
+        storeName = op.name;
+        requestedName = op.name;
+        break;
       case "store-rename":
+        storeName = storeNameOf(op.storeId);
         requestedName = op.name;
         break;
       case "store-remove":
+        storeName = storeNameOf(op.storeId);
         break;
     }
     let ownerName: string | null = null;
+    let movableItemIds: string[] = [];
     if (mark.outcome === "not-applied") {
       if ("ownerItemId" in mark) ownerName = nameOf(mark.ownerItemId);
       else if (mark.reason === "store-name-taken") {
-        ownerName =
-          liveStores(store.listStores()).find((entry) => entry.id === mark.ownerStoreId)?.name ??
-          null;
+        ownerName = storeNameOf(mark.ownerStoreId);
+        if (op.type === "store-add") {
+          movableItemIds = store
+            .listItems()
+            .filter((item) => item.storeId === op.storeId)
+            .map((item) => item.id);
+        }
       }
     }
-    return { mark, opType: noticeType(op.type), itemName, requestedName, ownerName };
+    return { mark, opType: op.type, itemName, storeName, movableItemIds, requestedName, ownerName };
   }
 
   // ---------------------------------------------------------------- actions
@@ -640,9 +678,10 @@ export class LocalStore extends JournaledState implements ClientState {
 
   /**
    * Typed text: if a form of it matches an item here (singular or plural, with or without a leading
-   * quantity), add that item with the parsed note; otherwise propose a new item under a fresh ID.
+   * quantity), add that item with the parsed note; otherwise propose a new item under a fresh ID,
+   * filed under `storeId` when one is given.
    */
-  addText(text: string, options: { urgent?: boolean } = {}): AddTextResult {
+  addText(text: string, options: { urgent?: boolean; storeId?: string } = {}): AddTextResult {
     this.assertWritable();
     const store = this.getView().store;
     const parsed = parseEntry(text, (key) => store.getKeyOwner(key) !== undefined);
@@ -661,6 +700,10 @@ export class LocalStore extends JournaledState implements ClientState {
         ...(owner === undefined ? { name: parsed.name } : {}),
         note: parsed.note,
         urgent: options.urgent ?? false,
+        // Only a new item takes a store; a known one keeps the store it has.
+        ...(owner === undefined && options.storeId !== undefined
+          ? { storeId: options.storeId }
+          : {}),
       });
       return { addId };
     });
@@ -798,6 +841,109 @@ export class LocalStore extends JournaledState implements ClientState {
       issue({ type: "dont-suggest", itemId, value });
       return {};
     });
+  }
+
+  /** Set the store an item is bought from. */
+  setItemStore(itemId: string, storeId: string): ActionResult {
+    this.assertWritable();
+    if (resolveItem(this.getView().store, itemId) === undefined) this.invalid();
+    return this.act((issue) => {
+      issue({ type: "set-store", itemId, storeId });
+      return {};
+    });
+  }
+
+  /**
+   * Add a store under a new ID, returned so a caller can use it at once; with `itemId`, the item is
+   * put in it in the same transaction. A name that is not a name, or one a live store has, or
+   * another store past the limit is refused here, and nothing is queued (the screens say why first).
+   */
+  addStore(name: string, options: { itemId?: string } = {}): ActionResult & { storeId: string } {
+    this.assertWritable();
+    const clean = cleanStoreName(name);
+    const live = this.getLiveStores();
+    if (
+      clean === null ||
+      live.length >= MAX_LIVE_STORES ||
+      live.some((entry) => entry.nameKey === storeNameKey(clean))
+    ) {
+      this.invalid();
+    }
+    if (
+      options.itemId !== undefined &&
+      resolveItem(this.getView().store, options.itemId) === undefined
+    ) {
+      this.invalid();
+    }
+    const storeId = this.newId();
+    const itemId = options.itemId;
+    return this.act((issue) => {
+      issue({ type: "store-add", storeId, name: clean });
+      if (itemId !== undefined) issue({ type: "set-store", itemId, storeId });
+      return { storeId };
+    });
+  }
+
+  /** Change a store's name. A name another store has is refused here; the server may still refuse. */
+  renameStore(storeId: string, name: string): ActionResult {
+    this.assertWritable();
+    const clean = cleanStoreName(name);
+    const key = clean === null ? "" : storeNameKey(clean);
+    const live = this.getLiveStores();
+    if (
+      clean === null ||
+      !live.some((entry) => entry.id === storeId) ||
+      live.some((entry) => entry.id !== storeId && entry.nameKey === key)
+    ) {
+      this.invalid();
+    }
+    return this.act((issue) => {
+      issue({ type: "store-rename", storeId, name: clean });
+      return {};
+    });
+  }
+
+  /** Remove a store. Its items read as the default store at once. The default store stays. */
+  removeStore(storeId: string): ActionResult {
+    this.assertWritable();
+    if (
+      storeId === DEFAULT_STORE_ID ||
+      !this.getLiveStores().some((entry) => entry.id === storeId)
+    ) {
+      this.invalid();
+    }
+    return this.act((issue) => {
+      issue({ type: "store-remove", storeId });
+      return {};
+    });
+  }
+
+  /**
+   * For a refused "store-name-taken" store-add: put each item that was filed under the refused
+   * store into the store that holds the name, and drop the notice. One transaction.
+   */
+  moveItemsToOwnerStore(opId: string): ActionResult {
+    this.assertWritable();
+    const notice = this.getSnapshot().marks.find((entry) => entry.mark.opId === opId);
+    const mark = notice?.mark;
+    if (
+      notice === undefined ||
+      mark === undefined ||
+      mark.outcome !== "not-applied" ||
+      !("reason" in mark) ||
+      mark.reason !== "store-name-taken"
+    ) {
+      this.invalid();
+    }
+    const ownerStoreId = mark.ownerStoreId;
+    const result = this.act((issue) => {
+      for (const itemId of notice.movableItemIds) {
+        issue({ type: "set-store", itemId, storeId: ownerStoreId });
+      }
+      this.removeMark(opId);
+      return {};
+    });
+    return result;
   }
 
   /** Dismiss a "could not be saved" or "name taken" notice. Not an operation. */

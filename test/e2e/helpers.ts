@@ -3,6 +3,7 @@ import {
   type Browser,
   type BrowserContext,
   test as base,
+  type Cookie,
   expect,
   type Locator,
   type Page,
@@ -304,23 +305,64 @@ export async function signIn(page: Page, email: string): Promise<void> {
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
-/** An isolated phone, signed in and on the list. */
-export async function newPhone(browser: Browser, email: string): Promise<Phone> {
+// The sign-in route allows 10 requests a minute per client, so a run cannot sign every phone in
+// through the screen. Session cookies are kept per address and reused by later phones. Playwright
+// runs these specs with one worker (see `workers: 1` in playwright.config.ts), so one process
+// holds this cache for the whole run. Only cookies are reused: every context still starts with
+// empty storage and must sync its list.
+const sessionCookies = new Map<string, Cookie[]>();
+
+export interface PhoneOptions {
+  /** Sign in through the real screen even when a session is cached (and cache the new one). */
+  fresh?: boolean;
+  /** Do not take the cached session (another phone of this test already has it). */
+  skipCache?: boolean;
+}
+
+/**
+ * An isolated phone, signed in and on the list. It starts from the cached session of the address
+ * when there is one; if that session is gone (another test ended it) it signs in through the real
+ * screen, as it does when nothing is cached, and keeps the new session for later.
+ */
+export async function newPhone(
+  browser: Browser,
+  email: string,
+  options: PhoneOptions = {},
+): Promise<Phone> {
   const { context, guard } = await guardedContext(browser);
+  const cached = options.fresh || options.skipCache ? undefined : sessionCookies.get(email);
+  if (cached !== undefined) await context.addCookies(cached);
   const page = await context.newPage();
   await page.goto("/");
-  await signIn(page, email);
   const list = new ListPage(page);
-  await expect(list.addLink()).toBeVisible();
+  // Signed in shows the list's link; no (or an ended) session shows the sign-in screen.
+  const emailField = page.getByLabel("Email address");
+  await list.addLink().or(emailField).first().waitFor();
+  if (await emailField.isVisible()) {
+    await signIn(page, email);
+    await expect(list.addLink()).toBeVisible();
+    // Only the first phone of an address in a test keeps the session: two phones never share one.
+    if (!options.skipCache) sessionCookies.set(email, await context.cookies());
+  }
   return { email, context, page, list, guard };
 }
 
-/** `phone(email)` opens a signed-in phone; every phone is checked and closed after the test. */
-export const test = base.extend<{ phone: (email: string) => Promise<Phone> }>({
+/**
+ * `phone(email)` opens a signed-in phone; every phone is checked and closed after the test. Within
+ * one test only the first phone of an address takes the cached session, so signing one out never
+ * signs another out. `phone(email, { fresh: true })` always signs in through the screen.
+ */
+export const test = base.extend<{
+  phone: (email: string, options?: { fresh?: boolean }) => Promise<Phone>;
+}>({
   phone: async ({ browser }, use) => {
     const phones: Phone[] = [];
-    await use(async (email) => {
-      const phone = await newPhone(browser, email);
+    await use(async (email, options = {}) => {
+      const taken = phones.some((phone) => phone.email === email);
+      const phone = await newPhone(browser, email, {
+        ...(options.fresh ? { fresh: true } : {}),
+        ...(taken ? { skipCache: true } : {}),
+      });
       phones.push(phone);
       return phone;
     });

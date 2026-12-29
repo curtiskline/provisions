@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { MAX_LIVE_STORES } from "../../shared/limits.ts";
 import {
   useEngineSnapshot,
   useInstallAvailable,
+  useLiveStores,
   useServices,
   useSession,
   useStatus,
@@ -10,6 +12,8 @@ import {
   useUpdateState,
 } from "../app-context.tsx";
 import { StatusChip } from "../components/StatusChip.tsx";
+import { useReturnFocus } from "../components/StorePicker.tsx";
+import { StoresSettings } from "../components/StoresSettings.tsx";
 import { APP_NAME, APP_VERSION } from "../config.ts";
 import type { MarkNotice } from "../data/store.ts";
 import { Button } from "../ui/Button.tsx";
@@ -19,7 +23,8 @@ import { Sheet } from "../ui/Sheet.tsx";
 /** What a change that could not be saved was trying to do, as a plain sentence start. */
 function actionText(notice: MarkNotice): string {
   const name = notice.itemName ?? "an item";
-  switch (notice.opType) {
+  const store = notice.storeName ?? "a store";
+  switch (notice.mark.op.type) {
     case "add":
       return `Add ${name}`;
     case "edit":
@@ -36,13 +41,28 @@ function actionText(notice: MarkNotice): string {
       return `Combine ${name} with ${notice.requestedName ?? "another item"}`;
     case "dont-suggest":
       return `Stop suggesting ${name}`;
+    case "set-store":
+      return `Move ${name} to ${notice.storeName ?? "another store"}`;
+    case "store-add":
+      return `Add the store ${store}`;
+    case "store-rename":
+      return `Rename the store ${store} to ${notice.requestedName ?? "a new name"}`;
+    case "store-remove":
+      return `Remove the store ${store}`;
   }
 }
 
 function reasonText(notice: MarkNotice): string {
-  return notice.mark.outcome === "not-applied"
-    ? `The name ${notice.ownerName ?? "you chose"} was already in use.`
-    : "The server could not apply this change.";
+  const { mark } = notice;
+  if (mark.outcome !== "not-applied") return "The server could not apply this change.";
+  // Marks saved before store names were checked have no reason: they are item names.
+  if (!("reason" in mark)) return `The name ${notice.ownerName ?? "you chose"} was already in use.`;
+  if (mark.reason === "store-name-taken") {
+    return `There is already a store called ${notice.ownerName ?? notice.requestedName ?? "that"}.`;
+  }
+  return mark.limit === "rows"
+    ? "This list has added and removed too many stores to add another."
+    : `You have ${MAX_LIVE_STORES} stores, the most allowed.`;
 }
 
 /** The header button that opens settings. Self-contained: it owns the sheet. */
@@ -73,103 +93,131 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   const status = useStatus();
   const update = useUpdateState();
   const canInstall = useInstallAvailable();
+  const stores = useLiveStores();
   const [confirming, setConfirming] = useState(false);
+  const [viewing, setViewing] = useState<"settings" | "stores">("settings");
+  const storesRow = useReturnFocus<HTMLButtonElement>(viewing === "stores");
 
   const close = () => {
     setConfirming(false);
+    setViewing("settings");
     onClose();
   };
 
   return (
     <Sheet open={open} onClose={close} title="Settings">
-      <dl className="flex flex-col gap-3">
-        <div>
-          <dt className="text-sm text-muted">Signed in as</dt>
-          <dd className="break-words">{email ?? "Not signed in"}</dd>
-        </div>
-        <div>
-          <dt className="text-sm text-muted">Sync</dt>
-          <dd>{status.text === "" ? "Up to date" : <StatusChip />}</dd>
-        </div>
-        <div>
-          <dt className="text-sm text-muted">Version</dt>
-          <dd>
-            {APP_NAME} {APP_VERSION}
-          </dd>
-        </div>
-      </dl>
-
-      {marks.length > 0 ? (
-        <section aria-labelledby="unsaved-heading" className="flex flex-col gap-2">
-          <h3 id="unsaved-heading" className="font-semibold">
-            Could not be saved
-          </h3>
-          <ul className="flex flex-col gap-2">
-            {marks.map((notice) => (
-              <li
-                key={notice.mark.opId}
-                className="flex items-center gap-3 rounded-xl border border-border p-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="break-words">{actionText(notice)}</p>
-                  <p className="text-sm text-muted">{reasonText(notice)}</p>
-                </div>
-                <Button variant="secondary" onClick={() => store.dismissMark(notice.mark.opId)}>
-                  Dismiss
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {update.waiting ? (
-        <Button variant="secondary" onClick={() => updater.applyNow()} loading={update.applying}>
-          Update now
-        </Button>
-      ) : null}
-      {update.needsRestart ? <p role="status">Update needed: close and reopen the app.</p> : null}
-      {canInstall ? (
-        <Button variant="secondary" onClick={() => void install.prompt()}>
-          Install app
-        </Button>
-      ) : null}
-      {engine.state === "signed-out" ? (
-        <Button
-          variant="secondary"
-          onClick={() => {
-            close();
-            session.showSignIn();
-          }}
-        >
-          Sign in to sync
-        </Button>
-      ) : null}
-
-      {confirming ? (
-        <div role="alert" className="flex flex-col gap-3 rounded-xl border border-danger p-3">
-          <p>
-            {queueLength === 1
-              ? "1 change has not been sent yet and will be lost if you sign out."
-              : `${queueLength} changes have not been sent yet and will be lost if you sign out.`}
-          </p>
-          <div className="flex gap-2">
-            <Button variant="secondary" className="flex-1" onClick={() => setConfirming(false)}>
-              Cancel
-            </Button>
-            <Button variant="danger" className="flex-1" onClick={() => void session.signOut()}>
-              Sign out anyway
-            </Button>
+      {viewing === "stores" ? <StoresSettings onBack={() => setViewing("settings")} /> : null}
+      <div hidden={viewing === "stores"} className="contents">
+        <dl className="flex flex-col gap-3">
+          <div>
+            <dt className="text-sm text-muted">Signed in as</dt>
+            <dd className="break-words">{email ?? "Not signed in"}</dd>
           </div>
-        </div>
-      ) : (
-        <Button
-          variant="secondary"
-          onClick={() => (queueLength > 0 ? setConfirming(true) : void session.signOut())}
+          <div>
+            <dt className="text-sm text-muted">Sync</dt>
+            <dd>{status.text === "" ? "Up to date" : <StatusChip />}</dd>
+          </div>
+          <div>
+            <dt className="text-sm text-muted">Version</dt>
+            <dd>
+              {APP_NAME} {APP_VERSION}
+            </dd>
+          </div>
+        </dl>
+
+        <button
+          type="button"
+          ref={storesRow}
+          aria-label={`Stores: ${stores.length}`}
+          onClick={() => setViewing("stores")}
+          className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-left"
         >
-          Sign out
-        </Button>
-      )}
+          <span className="font-medium">Stores</span>
+          <span className="text-accent">{stores.length}</span>
+        </button>
+
+        {marks.length > 0 ? (
+          <section aria-labelledby="unsaved-heading" className="flex flex-col gap-2">
+            <h3 id="unsaved-heading" className="font-semibold">
+              Could not be saved
+            </h3>
+            <ul className="flex flex-col gap-2">
+              {marks.map((notice) => (
+                <li
+                  key={notice.mark.opId}
+                  className="flex items-center gap-3 rounded-xl border border-border p-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="break-words">{actionText(notice)}</p>
+                    <p className="text-sm text-muted">{reasonText(notice)}</p>
+                  </div>
+                  <div className="flex shrink-0 flex-col gap-2">
+                    {notice.movableItemIds.length > 0 && notice.ownerName !== null ? (
+                      <Button
+                        variant="secondary"
+                        onClick={() => store.moveItemsToOwnerStore(notice.mark.opId)}
+                      >
+                        Move them to {notice.ownerName}
+                      </Button>
+                    ) : null}
+                    <Button variant="secondary" onClick={() => store.dismissMark(notice.mark.opId)}>
+                      Dismiss
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
+        {update.waiting ? (
+          <Button variant="secondary" onClick={() => updater.applyNow()} loading={update.applying}>
+            Update now
+          </Button>
+        ) : null}
+        {update.needsRestart ? <p role="status">Update needed: close and reopen the app.</p> : null}
+        {canInstall ? (
+          <Button variant="secondary" onClick={() => void install.prompt()}>
+            Install app
+          </Button>
+        ) : null}
+        {engine.state === "signed-out" ? (
+          <Button
+            variant="secondary"
+            onClick={() => {
+              close();
+              session.showSignIn();
+            }}
+          >
+            Sign in to sync
+          </Button>
+        ) : null}
+
+        {confirming ? (
+          <div role="alert" className="flex flex-col gap-3 rounded-xl border border-danger p-3">
+            <p>
+              {queueLength === 1
+                ? "1 change has not been sent yet and will be lost if you sign out."
+                : `${queueLength} changes have not been sent yet and will be lost if you sign out.`}
+            </p>
+            <div className="flex gap-2">
+              <Button variant="secondary" className="flex-1" onClick={() => setConfirming(false)}>
+                Cancel
+              </Button>
+              <Button variant="danger" className="flex-1" onClick={() => void session.signOut()}>
+                Sign out anyway
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Button
+            variant="secondary"
+            onClick={() => (queueLength > 0 ? setConfirming(true) : void session.signOut())}
+          >
+            Sign out
+          </Button>
+        )}
+      </div>
     </Sheet>
   );
 }

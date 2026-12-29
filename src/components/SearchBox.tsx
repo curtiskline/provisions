@@ -1,6 +1,6 @@
 // The search box pinned at the bottom of Add, and the result rows that replace the grid while
 // something is typed.
-import { type ClipboardEvent, memo, type RefObject } from "react";
+import { type ClipboardEvent, memo, type ReactNode, type RefObject } from "react";
 import type { SearchResult } from "../../shared/views.ts";
 import { CheckIcon, PlusIcon } from "../ui/icons.tsx";
 import { isPointerClick } from "./tapGuard.ts";
@@ -110,6 +110,7 @@ export function SearchResults({
   onChoose,
   onAddNew,
   onDetails,
+  newItemStore,
 }: {
   results: readonly SearchResult[];
   /** The text as typed (trimmed), for the Add row. */
@@ -119,6 +120,8 @@ export function SearchResults({
   onChoose: (itemId: string, pointer: boolean) => void;
   onAddNew: (pointer: boolean) => void;
   onDetails: (itemId: string) => void;
+  /** Under the Add row, for a name that is new: where it will be bought. */
+  newItemStore?: ReactNode;
 }) {
   return (
     // Tapping a row must not take focus from the box: the keyboard stays up for the next item.
@@ -146,6 +149,7 @@ export function SearchResults({
           </button>
         </li>
       ) : null}
+      {offerAddNew && newItemStore !== undefined ? <li className="py-1">{newItemStore}</li> : null}
       {results.length === 0 && !offerAddNew ? (
         <li className="px-3 py-4 text-muted">Nothing to add.</li>
       ) : null}

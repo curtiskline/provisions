@@ -68,7 +68,8 @@ test("an ended session keeps working locally and delivers its changes after sign
   phone,
 }, testInfo) => {
   const named = attemptNames(testInfo);
-  const a = await phone(PHONE_A_EMAIL);
+  // A signs in from nothing through the real screen (no cached session), then again after the end.
+  const a = await phone(PHONE_A_EMAIL, { fresh: true });
   const b = await phone(PHONE_B_EMAIL);
 
   const addA = await a.list.openAdd();

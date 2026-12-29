@@ -8,6 +8,7 @@ import { useStore, useStoreSnapshot } from "../app-context.tsx";
 import { Button } from "../ui/Button.tsx";
 import { Sheet } from "../ui/Sheet.tsx";
 import { TextField } from "../ui/TextField.tsx";
+import { StorePicker, StoreRow, useItemStore, useReturnFocus } from "./StorePicker.tsx";
 
 export interface DetailTarget {
   itemId: string;
@@ -51,6 +52,9 @@ function Details({
   const [error, setError] = useState<string | null>(null);
   const [combineWith, setCombineWith] = useState<{ id: string; name: string } | null>(null);
   const [failed, setFailed] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const { stores, current } = useItemStore(target.itemId);
+  const rowRef = useReturnFocus<HTMLButtonElement>(picking);
 
   if (item === undefined) {
     return <p className="text-muted">This item is no longer here.</p>;
@@ -125,54 +129,79 @@ function Details({
     );
   }
 
+  // The store is set when it is picked, like the "don't suggest" switch: not with Save.
+  const choose = (storeId: string) => {
+    if (storeId !== current.id) attempt(() => store.setItemStore(item.id, storeId));
+    setPicking(false);
+  };
+  const create = (storeName: string): string | null => {
+    const persisted = attempt(() => store.addStore(storeName, { itemId: item.id }));
+    if (persisted === null) return "Couldn't save that. Try again.";
+    setPicking(false);
+    return null;
+  };
+
   return (
-    <form
-      className="flex flex-col gap-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        save();
-      }}
-    >
-      <TextField
-        label="Name"
-        value={name}
-        error={error}
-        autoCapitalize="none"
-        autoCorrect="off"
-        spellCheck={false}
-        enterKeyHint="done"
-        onChange={(event) => setName(event.target.value)}
-      />
-      <p className="text-muted">{historyText(target.rank)}</p>
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <p id="dont-suggest-label" className="font-medium">
-            Don&rsquo;t suggest on the grid
-          </p>
-          <p className="text-sm text-muted">Takes effect the next time you open Add.</p>
+    <>
+      {picking ? (
+        <StorePicker
+          stores={stores}
+          currentId={current.id}
+          onChoose={choose}
+          onCreate={create}
+          onCancel={() => setPicking(false)}
+        />
+      ) : null}
+      <form
+        hidden={picking}
+        className="flex flex-col gap-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          save();
+        }}
+      >
+        <TextField
+          label="Name"
+          value={name}
+          error={error}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="done"
+          onChange={(event) => setName(event.target.value)}
+        />
+        <StoreRow name={current.name} onOpen={() => setPicking(true)} buttonRef={rowRef} />
+        <p className="text-muted">{historyText(target.rank)}</p>
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p id="dont-suggest-label" className="font-medium">
+              Don&rsquo;t suggest on the grid
+            </p>
+            <p className="text-sm text-muted">Takes effect the next time you open Add.</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={item.dontSuggest}
+            aria-labelledby="dont-suggest-label"
+            onClick={() => attempt(() => store.setDontSuggest(item.id, !item.dontSuggest))}
+            className={`inline-flex min-h-12 min-w-14 shrink-0 items-center rounded-full border px-1 ${
+              item.dontSuggest
+                ? "justify-end border-accent bg-accent"
+                : "justify-start border-border bg-surface"
+            }`}
+          >
+            <span
+              className={`size-8 rounded-full ${item.dontSuggest ? "bg-accent-contrast" : "bg-muted"}`}
+            />
+          </button>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={item.dontSuggest}
-          aria-labelledby="dont-suggest-label"
-          onClick={() => attempt(() => store.setDontSuggest(item.id, !item.dontSuggest))}
-          className={`inline-flex min-h-12 min-w-14 shrink-0 items-center rounded-full border px-1 ${
-            item.dontSuggest
-              ? "justify-end border-accent bg-accent"
-              : "justify-start border-border bg-surface"
-          }`}
-        >
-          <span
-            className={`size-8 rounded-full ${item.dontSuggest ? "bg-accent-contrast" : "bg-muted"}`}
-          />
-        </button>
-      </div>
-      <p aria-live="polite" className="min-h-[1.5em] text-danger">
-        {failed ? "Could not save. Try again." : ""}
-      </p>
-      <Button type="submit">Save</Button>
-    </form>
+        <p aria-live="polite" className="min-h-[1.5em] text-danger">
+          {failed ? "Could not save. Try again." : ""}
+        </p>
+        <Button type="submit">Save</Button>
+      </form>
+    </>
   );
 }
 
