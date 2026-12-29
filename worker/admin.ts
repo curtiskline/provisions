@@ -58,6 +58,10 @@
 //                                                         | time_in_future | time_too_old | invalid_bookmark
 //                                                         | confirm_mismatch (all before the object is reached)
 //                                                         | 501 point_in_time_recovery_unavailable
+//                                                         | 409 before_history (Cloudflare: the time is before this
+//                                                         household's restore history starts; nothing changed)
+//                                                         | 409 bookmark_not_valid (Cloudflare refused the bookmark:
+//                                                         not this household's; nothing changed)
 //                                                         | 500 not_scheduled (the object answered: nothing changed)
 //                                                         | 500 schedule_unknown (the call threw: a restore may be waiting)
 //                                                         | 500 restore_incomplete { failed, reason?, target, undo }
@@ -699,8 +703,14 @@ scoped("/household/delete", "household-delete", async (c, body, hid) => {
 
 // ---- restore one household to an earlier moment -----------------------------------------------
 
-/** The one log line of a restore: the household, how it went, and the two bookmarks. Nothing else. */
-const logRestore = (household: HouseholdId, outcome: string, target?: string, undo?: string) =>
+/** The one log line of a restore: the household, how it went, the two bookmarks, and the platform's message for a failed call. Nothing else. */
+const logRestore = (
+  household: HouseholdId,
+  outcome: string,
+  target?: string,
+  undo?: string,
+  message?: string,
+) =>
   console.log(
     JSON.stringify({
       event: "admin",
@@ -709,6 +719,8 @@ const logRestore = (household: HouseholdId, outcome: string, target?: string, un
       outcome,
       ...(target === undefined ? {} : { target }),
       ...(undo === undefined ? {} : { undo }),
+      // The platform's own words about a failed call to the object (an RPC or storage error), never household content.
+      ...(message === undefined ? {} : { message }),
     }),
   );
 
@@ -737,11 +749,17 @@ function restoreAnswer(c: Context<AppEnv>, hid: HouseholdId, outcome: RestoreOut
     case "not-scheduled":
       logRestore(hid, "not-scheduled");
       return c.json({ error: "not_scheduled" }, 500);
+    case "before-history":
+      logRestore(hid, "before-history");
+      return c.json({ error: "before_history" }, 409);
+    case "bookmark-refused":
+      logRestore(hid, "bookmark-refused");
+      return c.json({ error: "bookmark_not_valid" }, 409);
     case "schedule-unknown":
       logRestore(hid, "schedule-unknown");
       return c.json({ error: "schedule_unknown" }, 500);
     case "partial":
-      logRestore(hid, `failed-${outcome.failed}`, outcome.target, outcome.undo);
+      logRestore(hid, `failed-${outcome.failed}`, outcome.target, outcome.undo, outcome.message);
       return c.json(
         {
           error: "restore_incomplete",

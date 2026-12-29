@@ -8,6 +8,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
+  BEFORE_HISTORY_MESSAGE,
+  BOOKMARK_REFUSED_MESSAGE,
   CLOCK_SLACK_MS,
   isUnavailable,
   type PitrStorage,
@@ -17,6 +19,7 @@ import {
   RESTORE_WINDOW_MS,
   type RestoreSteps,
   runRestore,
+  WAKE_RETRY_DELAYS_MS,
 } from "../../worker/household-restore.ts";
 import { createHousehold } from "../../worker/households.ts";
 import { op } from "../shared/op-helpers.ts";
@@ -190,6 +193,52 @@ describe("the steps of a restore", () => {
     }
   });
 
+  test("the two refusals from the object end the restore at once: nothing else runs, no undo", async () => {
+    for (const error of ["before-history", "bookmark-refused"] as const) {
+      const log: string[] = [];
+      const outcome = await runRestore(
+        fakeSteps(log, {
+          schedule: async () => {
+            log.push("schedule");
+            return { ok: false, error };
+          },
+        }),
+        { time: NOW },
+      );
+      expect(outcome, error).toEqual({ kind: error });
+      expect(log, error).toEqual(["schedule"]);
+    }
+  });
+
+  test("a thrown error of a later step carries the platform's message, cut to 300 characters, for the log", async () => {
+    const long = "x".repeat(500);
+    const wake = await runRestore(
+      fakeSteps([], {
+        wake: async () => {
+          throw new Error(long);
+        },
+      }),
+      { time: NOW },
+    );
+    expect(wake).toMatchObject({ kind: "partial", failed: "restart", reason: "Error" });
+    expect((wake as { message?: string }).message).toBe("x".repeat(300));
+    const epoch = await runRestore(
+      fakeSteps([], {
+        newEpoch: async () => {
+          throw new Error("rpc broke");
+        },
+      }),
+      { time: NOW },
+    );
+    expect(epoch).toMatchObject({ kind: "partial", failed: "epoch", message: "rpc broke" });
+    // A coded answer (not a throw) has no message.
+    const coded = await runRestore(
+      fakeSteps([], { newEpoch: async () => ({ ok: false, error: "not_ready" }) }),
+      { time: NOW },
+    );
+    expect(coded).not.toHaveProperty("message");
+  });
+
   test("a failure after the restore was scheduled still carries undo, naming the step", async () => {
     const cases: [string, Partial<RestoreSteps>, string][] = [
       ["wake not ok", { wake: async () => ({ ok: false, error: "unavailable" }) }, "wake"],
@@ -324,6 +373,107 @@ describe("what counts as 'no recovery on this runtime'", () => {
       ok: false,
       error: "unknown",
     });
+  });
+});
+
+describe("the two refusals of Cloudflare's own, at the object", () => {
+  /** A fake whose two scheduling calls throw what is given (or answer as usual). */
+  async function schedule(
+    target: { time: number } | { bookmark: string },
+    forTime: unknown,
+    onNext: unknown,
+  ) {
+    const stub = freshHousehold();
+    await runInDurableObject(stub, (instance) => {
+      instance.pitr = {
+        getCurrentBookmark: async () => UNDO,
+        getBookmarkForTime: async () => {
+          if (forTime !== undefined) throw forTime;
+          return TARGET;
+        },
+        onNextSessionRestoreBookmark: async () => {
+          if (onNext !== undefined) throw onNext;
+          return UNDO;
+        },
+      };
+    });
+    return stub.adminScheduleRestore(target);
+  }
+
+  test("the exact message from getBookmarkForTime is before-history, wherever it sits in the text", async () => {
+    for (const message of [
+      BEFORE_HISTORY_MESSAGE,
+      `Error: ${BEFORE_HISTORY_MESSAGE} (extra words)`,
+    ]) {
+      expect(await schedule({ time: Date.now() }, new Error(message), undefined)).toEqual({
+        ok: false,
+        error: "before-history",
+      });
+    }
+  });
+
+  test("the exact message from onNextSessionRestoreBookmark is bookmark-refused, for a time and for a bookmark", async () => {
+    for (const target of [{ time: Date.now() }, { bookmark: TARGET }]) {
+      expect(await schedule(target, undefined, new Error(BOOKMARK_REFUSED_MESSAGE))).toEqual({
+        ok: false,
+        error: "bookmark-refused",
+      });
+    }
+  });
+
+  test("near misses, the other call's message, a non-Error and another Error all stay conservative", async () => {
+    const near = [
+      "Requested time is before this database existed",
+      "requested time is before this database existed.",
+      "Bookmark is not valid",
+      "Bookmark is not valid for this object",
+      "time is before this database existed.",
+    ];
+    for (const message of near) {
+      expect(await schedule({ time: Date.now() }, new Error(message), undefined), message).toEqual({
+        ok: false,
+        error: "internal",
+      });
+      expect(await schedule({ bookmark: TARGET }, undefined, new Error(message)), message).toEqual({
+        ok: false,
+        error: "unknown",
+      });
+    }
+    // Each call recognises only its own refusal.
+    expect(
+      await schedule({ time: Date.now() }, new Error(BOOKMARK_REFUSED_MESSAGE), undefined),
+    ).toEqual({ ok: false, error: "internal" });
+    expect(
+      await schedule({ bookmark: TARGET }, undefined, new Error(BEFORE_HISTORY_MESSAGE)),
+    ).toEqual({ ok: false, error: "unknown" });
+    // A thrown string is not an Error, whatever it says.
+    expect(await schedule({ time: Date.now() }, BEFORE_HISTORY_MESSAGE, undefined)).toEqual({
+      ok: false,
+      error: "internal",
+    });
+    expect(await schedule({ bookmark: TARGET }, undefined, BOOKMARK_REFUSED_MESSAGE)).toEqual({
+      ok: false,
+      error: "unknown",
+    });
+  });
+
+  test("the log line carries the error's name and the platform's message, cut to 300 characters", async () => {
+    await schedule({ time: Date.now() }, new Error(BEFORE_HISTORY_MESSAGE), undefined);
+    await schedule({ bookmark: TARGET }, undefined, new RangeError("y".repeat(400)));
+    const lines = logged.filter((l) => l.includes("restore-schedule")).map((l) => JSON.parse(l));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      event: "admin.error",
+      action: "restore-schedule",
+      what: "Error",
+      message: BEFORE_HISTORY_MESSAGE,
+    });
+    expect(lines[1]).toMatchObject({ what: "RangeError", message: "y".repeat(300) });
+    // A thrown non-Error has a name of "other" and no message.
+    await schedule({ time: Date.now() }, "plain text", undefined);
+    const last = JSON.parse(logged.filter((l) => l.includes("restore-schedule")).at(-1) as string);
+    expect(last.what).toBe("other");
+    expect(last).not.toHaveProperty("message");
   });
 });
 
@@ -689,6 +839,163 @@ describe("household/restore-to when the schedule step fails", () => {
       .filter((l) => l.includes("household-restore-to"))
       .map((l) => JSON.parse(l).outcome);
     expect(outcomes).toEqual(["schedule-unknown"]);
+  });
+});
+
+describe("household/restore-to when Cloudflare refuses the time or the bookmark", () => {
+  const lineOf = (outcome: string, s: Setup) => ({
+    event: "admin",
+    action: "household-restore-to",
+    household: s.id,
+    outcome,
+  });
+  const restoreLines = () =>
+    logged.filter((l) => l.includes("household-restore-to")).map((l) => JSON.parse(l));
+
+  /** A fake whose storage call throws what Cloudflare's does. */
+  const refusing = (log: string[], forTime?: string, onNext?: string): PitrStorage => ({
+    getCurrentBookmark: async () => UNDO,
+    getBookmarkForTime: async (time) => {
+      log.push(`for-time:${typeof time === "number" ? time : time.getTime()}`);
+      if (forTime !== undefined) throw new Error(forTime);
+      return TARGET;
+    },
+    onNextSessionRestoreBookmark: async (bookmark) => {
+      log.push(`schedule:${bookmark}`);
+      if (onNext !== undefined) throw new Error(onNext);
+      return UNDO;
+    },
+  });
+
+  test("a time before the household's history is 409 before_history; one call to the object, no restart, wake or epoch, epoch unchanged", async () => {
+    const s = await setup();
+    const stub = env.HOUSEHOLD.getByName(s.id);
+    const epoch = await makeReady(stub);
+    const log: string[] = [];
+    await useFake(s.id, refusing(log, BEFORE_HISTORY_MESSAGE), log);
+    const at = Date.now() - 1000;
+    const res = await restoreTo(s, { time: AT(at), confirm: s.id });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "before_history" });
+    // The storage was asked for the time, and nothing was scheduled or restarted.
+    expect(log).toEqual([`for-time:${at}`]);
+    // One stub: the schedule step. No restart, no wake, no new epoch.
+    expect(s.asked).toEqual([s.id]);
+    expect(await stub.adminStatus()).toMatchObject({ state: "ready", epoch });
+    expect(restoreLines()).toEqual([lineOf("before-history", s)]);
+    // Cloudflare's message is in the log, with the kind of error.
+    const error = logged.map((l) => (l.includes("restore-schedule") ? JSON.parse(l) : null));
+    expect(error.find((l) => l !== null)).toMatchObject({
+      what: "Error",
+      message: BEFORE_HISTORY_MESSAGE,
+    });
+  });
+
+  test("another household's bookmark is 409 bookmark_not_valid; one call to the object, nothing restarted, epoch unchanged", async () => {
+    const s = await setup();
+    const stub = env.HOUSEHOLD.getByName(s.id);
+    const epoch = await makeReady(stub);
+    const log: string[] = [];
+    await useFake(s.id, refusing(log, undefined, BOOKMARK_REFUSED_MESSAGE), log);
+    const res = await restoreTo(s, { bookmark: TARGET, confirm: s.id });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "bookmark_not_valid" });
+    expect(log).toEqual([`schedule:${TARGET}`]);
+    expect(s.asked).toEqual([s.id]);
+    expect(await stub.adminStatus()).toMatchObject({ state: "ready", epoch });
+    expect(restoreLines()).toEqual([lineOf("bookmark-refused", s)]);
+    const error = logged.map((l) => (l.includes("restore-schedule") ? JSON.parse(l) : null));
+    expect(error.find((l) => l !== null)).toMatchObject({ message: BOOKMARK_REFUSED_MESSAGE });
+  });
+
+  test("a time whose bookmark Cloudflare then refuses is the same refusal", async () => {
+    const s = await setup();
+    await makeReady(env.HOUSEHOLD.getByName(s.id));
+    const log: string[] = [];
+    await useFake(s.id, refusing(log, undefined, BOOKMARK_REFUSED_MESSAGE), log);
+    const res = await restoreTo(s, { time: AT(Date.now() - 1000), confirm: s.id });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "bookmark_not_valid" });
+    expect(log).not.toContain("restart");
+  });
+
+  test("near-miss messages keep today's answers: not_scheduled for the time call, schedule_unknown for the bookmark call", async () => {
+    const s = await setup();
+    await makeReady(env.HOUSEHOLD.getByName(s.id));
+    const log: string[] = [];
+    await useFake(s.id, refusing(log, "Requested time is before this database existed"), log);
+    let res = await restoreTo(s, { time: AT(Date.now() - 1000), confirm: s.id });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "not_scheduled" });
+    await useFake(s.id, refusing(log, undefined, "Bookmark is not valid"), log);
+    res = await restoreTo(s, { bookmark: TARGET, confirm: s.id });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "schedule_unknown" });
+    expect(log).not.toContain("restart");
+    expect(restoreLines().map((l) => l.outcome)).toEqual(["not-scheduled", "schedule-unknown"]);
+  });
+});
+
+describe("household/restore-to uses a fresh stub for every step", () => {
+  test("schedule, restart, wake and new epoch each ask the namespace for the household again", async () => {
+    const s = await setup();
+    await makeReady(env.HOUSEHOLD.getByName(s.id));
+    await useFake(s.id, fakePitr([]));
+    const res = await restoreTo(s, { bookmark: TARGET, confirm: s.id });
+    expect(res.status).toBe(200);
+    // Exactly four: if one stub were shared, there would be one.
+    expect(s.asked).toEqual([s.id, s.id, s.id, s.id]);
+  });
+
+  test("a wake that first lands on the old instance is tried again until it reaches the new one", async () => {
+    const s = await setup();
+    const stub = env.HOUSEHOLD.getByName(s.id);
+    const epoch = await makeReady(stub);
+    // The restart is slow to show: the first two reads of the instance's name after it still give the old one.
+    await runInDurableObject(stub, (instance) => {
+      instance.pitr = fakePitr([]);
+      const holder = instance as unknown as { instanceId: string };
+      let current = holder.instanceId;
+      let armed = false;
+      let reads = 0;
+      Object.defineProperty(holder, "instanceId", {
+        configurable: true,
+        get() {
+          if (armed) {
+            reads += 1;
+            if (reads > 2) current = crypto.randomUUID();
+          }
+          return current;
+        },
+      });
+      instance.restartSelf = () => {
+        armed = true;
+      };
+    });
+    // The waits are recorded and skipped; any other timer runs as usual.
+    const waits: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+      ...rest: unknown[]
+    ) => {
+      if ((WAKE_RETRY_DELAYS_MS as readonly number[]).includes(ms as number)) {
+        waits.push(ms as number);
+        fn();
+        return 0;
+      }
+      return (realSetTimeout as (...a: unknown[]) => unknown)(fn, ms, ...rest);
+    }) as never);
+
+    const res = await restoreTo(s, { bookmark: TARGET, confirm: s.id });
+    expect(res.status).toBe(200);
+    const answer = (await res.json()) as { epoch: string };
+    expect(answer.epoch).not.toBe(epoch);
+    // Two retries (250 and 500 ms), so three wakes: schedule + restart + 3 wakes + epoch = 6 stubs.
+    expect(waits).toEqual([250, 500]);
+    expect(s.asked).toEqual(Array(6).fill(s.id));
+    expect(await stub.adminStatus()).toMatchObject({ epoch: answer.epoch });
   });
 });
 

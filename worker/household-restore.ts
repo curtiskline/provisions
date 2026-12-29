@@ -39,6 +39,32 @@ export class PitrUnavailable extends Error {
 export const LOCAL_RUNTIME_MESSAGE = "storage back-end does not implement point-in-time recovery";
 
 /**
+ * Two other messages of Cloudflare's own, seen on a real deployment (a staging copy, 2026-12-29), both
+ * thrown as a plain `Error`, and matched with `includes` on the message text:
+ * - `getBookmarkForTime` for a time shortly after a household was made, although the household had been
+ *   made and written to about a minute before that time. A new household's restore history can start
+ *   a few minutes after it is made; a time two minutes later worked.
+ * - `onNextSessionRestoreBookmark` given a bookmark printed for ANOTHER household. Nothing was restored.
+ */
+export const BEFORE_HISTORY_MESSAGE = "Requested time is before this database existed.";
+export const BOOKMARK_REFUSED_MESSAGE = "Bookmark is not valid for this object.";
+
+/** What the object answers for each of the two recognised refusals, and the message that means it. */
+export const REFUSAL_MESSAGES = {
+  "before-history": BEFORE_HISTORY_MESSAGE,
+  "bookmark-refused": BOOKMARK_REFUSED_MESSAGE,
+} as const;
+export type Refusal = keyof typeof REFUSAL_MESSAGES;
+
+/** True when the error is an `Error` whose message holds the platform's wording for this refusal. */
+export const isRefusal = (error: unknown, refusal: Refusal): boolean =>
+  error instanceof Error && error.message.includes(REFUSAL_MESSAGES[refusal]);
+
+/** An error's message cut to 300 characters, for a log line about a platform call. */
+export const messageOf = (error: unknown): string | undefined =>
+  error instanceof Error ? error.message.slice(0, 300) : undefined;
+
+/**
  * True only for the local runtime's own message for these calls, or this file's own error. A real
  * Cloudflare error that merely says "not available" or "not supported" is a failure of the call.
  */
@@ -154,7 +180,7 @@ export function parseRestoreRequest(body: Record<string, unknown>, now: number):
 export type ScheduleAnswer =
   | { ok: true; target: string; undo: string; instance: string }
   /** `unknown`: a storage call threw after the restore may have been scheduled. */
-  | { ok: false; error: "unavailable" | "internal" | "unknown" };
+  | { ok: false; error: "unavailable" | "internal" | "unknown" | Refusal };
 
 export type EpochAnswer =
   | { ok: true; epoch: string }
@@ -185,11 +211,23 @@ export type RestoreOutcome =
   | { kind: "unavailable" }
   /** The object answered that it did not schedule: nothing changed. */
   | { kind: "not-scheduled" }
+  /** Cloudflare refused the time (before this household's history starts): nothing changed. */
+  | { kind: "before-history" }
+  /** Cloudflare refused the bookmark (not this household's): nothing changed. */
+  | { kind: "bookmark-refused" }
   /** The schedule call threw, or its answer was lost: a restore may be waiting, with no undo known. */
   | { kind: "schedule-unknown" }
   | { kind: "done"; target: string; undo: string; epoch: string }
   /** The restore was scheduled; a later step failed. `undo` is always carried. */
-  | { kind: "partial"; failed: FailedStep; reason?: string; target: string; undo: string };
+  | {
+      kind: "partial";
+      failed: FailedStep;
+      reason?: string;
+      /** The platform's own words for the error that was thrown, cut to 300 characters; for the log only. */
+      message?: string;
+      target: string;
+      undo: string;
+    };
 
 const nameOf = (error: unknown): string => (error instanceof Error ? error.name : "unknown");
 
@@ -211,6 +249,8 @@ export async function runRestore(
   }
   if (!scheduled.ok) {
     if (scheduled.error === "unavailable") return { kind: "unavailable" };
+    if (scheduled.error === "before-history") return { kind: "before-history" };
+    if (scheduled.error === "bookmark-refused") return { kind: "bookmark-refused" };
     return scheduled.error === "unknown" ? { kind: "schedule-unknown" } : { kind: "not-scheduled" };
   }
   const { target: resolved, undo, instance } = scheduled;
@@ -219,10 +259,11 @@ export async function runRestore(
   } catch {
     // Logging must never stop a restore that is already scheduled.
   }
-  const partial = (failed: FailedStep, reason?: string): RestoreOutcome => ({
+  const partial = (failed: FailedStep, reason?: string, message?: string): RestoreOutcome => ({
     kind: "partial",
     failed,
     ...(reason === undefined ? {} : { reason }),
+    ...(message === undefined ? {} : { message }),
     target: resolved,
     undo,
   });
@@ -235,6 +276,7 @@ export async function runRestore(
   }
 
   let lastReason = restartError === undefined ? "not-restarted" : nameOf(restartError);
+  let lastMessage = messageOf(restartError);
   let restarted = false;
   for (let attempt = 0; attempt <= WAKE_RETRY_DELAYS_MS.length; attempt++) {
     if (attempt > 0) await steps.sleep(WAKE_RETRY_DELAYS_MS[attempt - 1] as number);
@@ -248,18 +290,19 @@ export async function runRestore(
       lastReason = "same-instance";
     } catch (error) {
       lastReason = nameOf(error);
+      lastMessage = messageOf(error);
     }
   }
   if (!restarted) {
     // The object never answered as a new instance: the restore may still be waiting.
-    return partial("restart", lastReason);
+    return partial("restart", lastReason, lastMessage);
   }
 
   let epoch: EpochAnswer;
   try {
     epoch = await steps.newEpoch();
   } catch (error) {
-    return partial("epoch", nameOf(error));
+    return partial("epoch", nameOf(error), messageOf(error));
   }
   if (!epoch.ok) return partial("epoch", epoch.error);
   return { kind: "done", target: resolved, undo, epoch: epoch.epoch };

@@ -538,26 +538,38 @@ is) and exits with 2. Export that household first (`export --household <id>`), t
 with `--yes`. The time must have an offset or `Z`: the tool will not guess a time zone. Use it
 instead of `restore` from an export file when the problem is recent (inside the 30 days) and you do
 not have a file from before it went wrong; use `restore` when the moment you want is older, or when
-you are moving a list to a new deployment. It is not available in local development.
+you are moving a list to a new deployment. It is not available in local development. It has been
+run on a real deployment (a staging copy): a restore to a time, the phones catching up afterwards,
+the printed undo command and the undo all worked.
 
 - It acts on ONE household's list and history and nothing else. Accounts, members, invitations,
   sessions and connector keys are not touched, and no other household is.
 - Everything that household changed after that time is gone from the server.
-- The tool prints an UNDO line, the exact command that is meant to put back what the restore
-  removed, BEFORE it checks the list. Keep it. The server also writes a log line as soon as the
+- The tool prints an UNDO line, the exact command that puts back what the restore removed, BEFORE
+  it checks the list. Keep it. The line carries `--yes`, so it runs at once when you paste it. The server also writes a log line as soon as the
   restore is scheduled (`"action":"household-restore-to"`, `"outcome":"scheduled"`, with the
   household, the `target` and the `undo` bookmark), and another at the end. If the tool never
   printed an undo line (the connection dropped, say), look for those lines in the Worker's logs
   (`wrangler tail`, or the dashboard's logs).
 - Then it runs the usual integrity check for that household as its own request and prints the
-  summary. If that request fails, the restore is done: run `check --household <id>` again.
+  summary. If that request fails, the restore is done: run `check --household <id>` again. The
+  check looks at the stored rows, not at what people see: after a restore, look at the list in the
+  app as well as at the check.
 - Do not run the command again after an unclear failure until you have looked at the list (and run
   `check --household <id>`): a second run would take its undo point from the list as it is then.
-  Whether a second schedule replaces one that is still waiting has not been confirmed: look at the
+  What a second schedule does to one that is still waiting has not been confirmed: look at the
   list before relying on it.
 - `--bookmark <bookmark>` restores to a saved point instead of a time; that is how the undo line
-  works. A bookmark belongs to the household it was printed for: use only one that was printed for
-  the household you name.
+  works. A bookmark is 59 characters (four groups of hex digits joined by dashes). A bookmark belongs
+  to the household it was printed for: Cloudflare refuses another household's bookmark, the tool says
+  so, and nothing is changed.
+- A time before the household's restore history starts is refused, and nothing is changed. A new
+  household's history can start a few minutes after it is made (a time a minute after a household was
+  made was refused, and one two minutes later worked), so for a household made minutes ago choose a
+  later time. A time more than 30 days back, or in the future, is refused as well. Behaviour at
+  exactly 30 days has not been confirmed.
+- When Cloudflare refuses a call, the Worker's log line carries Cloudflare's own message (cut to 300
+  characters) in a `message` field.
 
 When the tool reports success, the household has been given a new epoch, so every phone is told the
 list is a new history. On its next sync a phone throws away its copy, keeps the changes it had not
@@ -578,7 +590,7 @@ which only gives the household a new epoch (the list is not changed): every phon
 then fetches the list afresh and keeps its unsent changes. It is refused while the household is
 empty, mid-import or has an unfinished wipe. If the failed step was the restart, the restore may
 still be waiting for the object's next start; the UNDO command is expected to replace a waiting
-restore, but that is not confirmed, so look at the list afterwards.
+restore, but that has not been confirmed, so look at the list afterwards.
 
 The accounts, members, invitations and connector keys live in a different database (D1).
 Cloudflare's D1 Time Travel can restore that database separately, but doing so also brings back
