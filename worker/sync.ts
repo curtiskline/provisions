@@ -94,6 +94,10 @@ export async function handleSync(c: Context<AppEnv>): Promise<Response> {
   // nothing a phone queued for one household can be applied to another.
   if (request.householdId !== c.var.household) {
     const answer: WrongHousehold = { kind: "wrong-household", householdId: c.var.household };
+    // The caller's own household and the outcome only: never the id the request carried.
+    console.log(
+      JSON.stringify({ event: "sync", kind: "wrong-household", household: c.var.household }),
+    );
     return c.json(answer);
   }
 

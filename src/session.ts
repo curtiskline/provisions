@@ -72,6 +72,15 @@ export class SessionController {
   constructor(deps: SessionDeps) {
     this.deps = deps;
     this.tabId = deps.tabId ?? crypto.randomUUID();
+    // Whatever changes this tab's household (the session answer here, or the server's answer in the
+    // engine), the other tabs are told on the channel every tab listens on, running engine or not.
+    (deps.engine as Partial<SyncEngine>).onHouseholdChange?.(() => {
+      try {
+        this.channel?.postMessage({ type: "household-changed", from: this.tabId });
+      } catch {
+        // other tabs then find out at their next request or disk read
+      }
+    });
   }
 
   // ---------------------------------------------------------------- observation
@@ -367,6 +376,13 @@ export class SessionController {
     if (this.channel === null) return;
     this.channel.onmessage = (event) => {
       const data = event.data as { type?: unknown; from?: unknown } | null;
+      if (data?.type === "household-changed" && data.from !== this.tabId) {
+        // A running engine heard it on its own channel and restarts; one that is not running still
+        // reads the disk, so the old household's rows do not stay in memory.
+        const engine = this.deps.engine as Partial<SyncEngine>;
+        if (engine.isRunning !== true) void engine.reloadAfterHouseholdChange?.();
+        return;
+      }
       if (data?.type !== "signed-out" || data.from === this.tabId) return;
       // The other tab ends the session and deletes the data. This one only lets go: no destroy().
       void this.otherTabSignedOut();

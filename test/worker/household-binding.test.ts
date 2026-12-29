@@ -233,3 +233,34 @@ describe("the id's shape (protocol 4)", () => {
     expect(FIRST_HOUSEHOLD_ID).toBe("household");
   });
 });
+
+describe("the comparison is exact", () => {
+  test("an id that differs from the caller's own only in letter case is wrong-household and reaches no object", async () => {
+    const { a } = await twoHouseholds();
+    const swapped = a.id.replace(/[a-z]/gi, (ch) =>
+      ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
+    );
+    expect(swapped).not.toBe(a.id);
+    const asked: string[] = [];
+    const res = await send(a, syncRequest(a.epoch, { householdId: swapped }), asked);
+    expect(await res.json()).toEqual({ kind: "wrong-household", householdId: a.id });
+    expect(asked).toEqual([]);
+  });
+
+  test("the answer is logged with the caller's own household and nothing the request carried", async () => {
+    const { a, b } = await twoHouseholds();
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    try {
+      await send(b, syncRequest(a.epoch, { householdId: a.id, deviceId: "phone-a" }));
+    } finally {
+      console.log = original;
+    }
+    const ours = lines.filter((line) => line.includes("wrong-household"));
+    expect(ours).toEqual([
+      JSON.stringify({ event: "sync", kind: "wrong-household", household: b.id }),
+    ]);
+    expect(a.id).not.toBe(b.id);
+  });
+});

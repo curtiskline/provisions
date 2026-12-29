@@ -394,6 +394,9 @@ export abstract class JournaledState implements ClientState {
     return this.householdId;
   }
 
+  /** Counts every bind and rebind made in this tab: an answer to a request made before one is stale. */
+  householdGeneration = 0;
+
   /**
    * First binding: the phone learned its household while unbound. Everything it holds is kept; the
    * operations made while unbound are stamped with the household and go to it.
@@ -402,7 +405,7 @@ export abstract class JournaledState implements ClientState {
     this.mutate(() => {
       const previous = this.householdId;
       const before = this.queue;
-      const stamped = before.filter((entry) => entry.householdId === "");
+      this.householdGeneration += 1;
       this.householdId = id;
       this.queue = before.map((entry) =>
         entry.householdId === "" ? { ...entry, householdId: id } : entry,
@@ -411,10 +414,9 @@ export abstract class JournaledState implements ClientState {
         this.householdId = previous;
         this.queue = before;
       });
-      for (const entry of stamped) {
-        const value = { key: entry.key, op: entry.op, householdId: id };
-        this.record({ kind: "put", store: "queue", value }, true);
-      }
+      // On disk EVERY record without a household is stamped, including ones another tab queued
+      // that this tab has not read: they cannot be left hidden for ever.
+      this.record({ kind: "stamp-unbound", householdId: id }, true);
       this.record({ kind: "meta", key: "householdId", value: id }, true);
     });
   }
@@ -443,6 +445,7 @@ export abstract class JournaledState implements ClientState {
       this.setStatus("ok");
       const previous = this.householdId;
       this.householdId = id;
+      this.householdGeneration += 1;
       this.journal.push(() => {
         this.householdId = previous;
       });

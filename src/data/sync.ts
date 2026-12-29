@@ -25,6 +25,7 @@ import {
   type MergeResult,
   mergeResponse,
 } from "../../shared/client-merge.ts";
+import { isHouseholdId } from "../../shared/household-rules.ts";
 import {
   MAX_OPERATIONS_PER_REQUEST,
   MAX_PAGE_SIZE,
@@ -73,9 +74,7 @@ function asSyncResponse(value: unknown): SyncResponse | null {
     case "epoch-changed":
       return typeof value.epoch === "string" ? (value as unknown as SyncResponse) : null;
     case "wrong-household":
-      return typeof value.householdId === "string" && value.householdId !== ""
-        ? (value as unknown as SyncResponse)
-        : null;
+      return isHouseholdId(value.householdId) ? (value as unknown as SyncResponse) : null;
     case "update-required":
       return isCount(value.minProtocol) ? (value as unknown as SyncResponse) : null;
     case "server-problem":
@@ -324,11 +323,13 @@ export class SyncEngine {
   /** How many operations the last refused request carried; a repeat at that size is a loop. */
   private lastRefusedCount = Number.POSITIVE_INFINITY;
   /**
-   * The phone took on a household from a "wrong-household" answer and no ordinary answer has come
-   * since. A second such answer in that time (the same household again, or another one) is a loop,
-   * not a reason to delete everything again.
+   * How many "wrong-household" answers came in a row, with no answer of any other kind between.
+   * The third in a row (or one naming the household the request already carried) is a loop, not a
+   * reason to delete everything again; the count starts afresh after that, so a retry is never stuck.
    */
-  private adoptedFromAnswer = false;
+  private wrongRun = 0;
+  private stopCount = 0;
+  private householdListener: (() => void) | null = null;
 
   private chain: Promise<void> | null = null;
   /** The running chain was started by the timer while the flag says offline. */
@@ -410,6 +411,7 @@ export class SyncEngine {
    */
   async stop(): Promise<void> {
     this.running = false;
+    this.stopCount += 1;
     this.clearPoll();
     this.clearDebounce();
     for (const unsubscribe of this.unsubscribers) unsubscribe();
@@ -641,6 +643,30 @@ export class SyncEngine {
     else if (data.type === "household-changed") this.restartAfterHouseholdChange();
   }
 
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  /** Called whenever this tab changed the phone's household (the session controller tells other tabs). */
+  onHouseholdChange(listener: () => void): void {
+    this.householdListener = listener;
+  }
+
+  /**
+   * Another tab changed the household and this engine is not running (so it heard nothing on the
+   * sync channel): still read the disk, so the old household's rows do not stay in memory.
+   */
+  async reloadAfterHouseholdChange(): Promise<void> {
+    if (this.running) return;
+    const snap = this.store.getSnapshot();
+    if (snap.error !== null || snap.phase === "opening") return;
+    try {
+      await this.store.reloadFromDisk();
+    } catch (error) {
+      if (!(error instanceof StoreError)) this.unexpected();
+    }
+  }
+
   private restarting: Promise<void> | null = null;
 
   /**
@@ -650,14 +676,23 @@ export class SyncEngine {
   private restartAfterHouseholdChange(): void {
     if (this.restarting !== null || !this.running) return;
     this.restarting = (async () => {
+      // Anyone else who stops the engine meanwhile (a sign-out) means it must stay stopped: only the
+      // one stop made here is expected.
+      const mine = this.stopCount + 1;
       await this.stop();
+      const usable = () => {
+        const snap = this.store.getSnapshot();
+        return this.stopCount === mine && snap.error === null && snap.phase !== "opening";
+      };
+      if (!usable()) return;
       try {
         await this.store.reloadFromDisk();
       } catch (error) {
         if (error instanceof StoreError) this.setStoreError(error);
         else this.unexpected();
       }
-      this.adoptedFromAnswer = false;
+      if (!usable()) return;
+      this.wrongRun = 0;
       this.lastQueueLength = this.store.getSnapshot().queueLength;
       this.start();
     })().finally(() => {
@@ -709,6 +744,7 @@ export class SyncEngine {
   }
 
   private announceHouseholdChange(): void {
+    this.householdListener?.();
     // Before start() there is no channel yet: use one just for this message.
     const channel = this.channel ?? this.env.createChannel(`${this.scope}-sync`);
     try {
@@ -820,6 +856,7 @@ export class SyncEngine {
         return "stop";
       }
       const pullOnly = this.outcome === "update-required";
+      const generation = this.store.householdGeneration;
       const request = buildRequest(this.store, {
         deviceId: this.store.getDeviceId(),
         maxOperations: pullOnly ? 0 : this.maxOperations,
@@ -849,10 +886,15 @@ export class SyncEngine {
       }
 
       const response = classified.response;
+      // Any answer that is not "wrong-household" ends a run of them.
+      if (response.kind !== "wrong-household") this.wrongRun = 0;
       // The answer belongs to the household the request was made under. If the phone has been
       // bound or rebound since (this tab's session answer, or another tab), applying it could put
       // one household's rows into another's list: drop it, and ask again under the current one.
-      if (this.store.getHouseholdId() !== request.householdId) {
+      if (
+        this.store.getHouseholdId() !== request.householdId ||
+        this.store.householdGeneration !== generation
+      ) {
         this.succeed();
         this.lastWasHouseholdChange = true;
         return "continue";
@@ -872,6 +914,10 @@ export class SyncEngine {
         return this.fail("server-problem");
       }
       await this.store.whenPersisted();
+      // A first binding stamped, on disk, operations another tab queued while unbound.
+      if (result.kind === "wrong-household" && result.change === "bound") {
+        await this.store.reloadFromDisk();
+      }
       return this.afterMerge(result, response, request.operations.length, pullOnly, cursorBefore);
     } catch (error) {
       if (error instanceof StoreError) {
@@ -888,9 +934,9 @@ export class SyncEngine {
   /**
    * A "wrong-household" answer is about to be merged. Returns a verdict to stop instead, or null.
    *  - It names the household the request carried: the server contradicts itself. A server problem.
-   *  - The phone already took on a household from an answer and has had no ordinary answer since:
-   *    a loop (the same household again, or flipping between two). A server problem; nothing is
-   *    deleted a second time.
+   *  - It is the third "wrong-household" answer in a row, with no answer of another kind between: a
+   *    loop (flipping between households). A server problem; nothing is deleted a third time, and the
+   *    count starts afresh for the retry after the backoff.
    * Otherwise the stored household is read from disk once more, so a tab that finds another tab
    * already rebound the database takes that over instead of deleting again.
    */
@@ -898,9 +944,11 @@ export class SyncEngine {
     request: SyncRequest,
     response: WrongHousehold,
   ): Promise<Verdict | null> {
-    if (response.householdId === request.householdId || this.adoptedFromAnswer) {
+    if (response.householdId === request.householdId || this.wrongRun >= 2) {
+      this.wrongRun = 0;
       return this.fail("server-problem");
     }
+    this.wrongRun += 1;
     await this.store.readHouseholdFromDisk(response.householdId);
     return null;
   }
@@ -916,7 +964,6 @@ export class SyncEngine {
       case "ok": {
         const ok = response as SyncOk;
         this.succeed();
-        this.adoptedFromAnswer = false;
         this.lastSyncedAtMs = this.env.now();
         this.catchingUp = result.more;
         if (ok.rows.length > 0 || result.answered > 0) this.announce();
@@ -945,7 +992,6 @@ export class SyncEngine {
         // "same": another tab rebound the database while this request was on its way, and the
         // read above took that over. Either way the next request carries the household now held.
         if (result.change !== "same") {
-          this.adoptedFromAnswer = true;
           this.lastQueueLength = this.store.getSnapshot().queueLength;
           this.announceHouseholdChange();
         }

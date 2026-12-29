@@ -63,6 +63,8 @@ export type Write =
   | { kind: "put"; store: Exclude<StoreName, "meta">; value: unknown }
   | { kind: "delete"; store: Exclude<StoreName, "meta">; key: string }
   | { kind: "clear"; store: Exclude<StoreName, "meta"> }
+  /** Stamp EVERY queue record on disk that has no household yet (not only those this tab knows). */
+  | { kind: "stamp-unbound"; householdId: string }
   | { kind: "meta"; key: MetaKey; value: unknown };
 
 /** Everything the phone keeps, as read from disk. */
@@ -78,7 +80,14 @@ export interface DiskSnapshot {
 }
 
 export type StoreErrorCode =
-  "not-open" | "open-failed" | "newer-schema" | "commit-failed" | "closed" | "invalid";
+  | "not-open"
+  | "open-failed"
+  | "newer-schema"
+  | "commit-failed"
+  /** A commit was refused because another tab rebound the database to another household. */
+  | "household-changed"
+  | "closed"
+  | "invalid";
 
 /** Typed error with a short code. The message never carries item names, notes or operations. */
 export class StoreError extends Error {
@@ -271,6 +280,18 @@ function applyWrite(tx: IDBTransaction, write: Write): void {
     case "clear":
       tx.objectStore(write.store).clear();
       break;
+    case "stamp-unbound": {
+      const queue = tx.objectStore("queue");
+      const all = queue.getAll();
+      all.onsuccess = () => {
+        for (const record of all.result as Array<Record<string, unknown>>) {
+          if (record.householdId === undefined || record.householdId === "") {
+            queue.put({ ...record, householdId: write.householdId });
+          }
+        }
+      };
+      break;
+    }
     case "meta":
       if (write.key === "clock") {
         // Another tab may have moved the clock on since this one read it: the stored clock never
@@ -293,10 +314,15 @@ async function commitWrites(
   household?: string,
 ): Promise<void> {
   if (writes.length === 0) return;
-  const names = new Set(writes.map((write) => (write.kind === "meta" ? "meta" : write.store)));
+  const names = new Set(
+    writes.map((write) =>
+      write.kind === "meta" ? "meta" : write.kind === "stamp-unbound" ? "queue" : write.store,
+    ),
+  );
   if (household !== undefined) names.add("meta");
   const tx = db.transaction([...names], "readwrite", { durability: "strict" });
   const done = transactionDone(tx);
+  let moved = false;
   try {
     if (household !== undefined) {
       // Read in the same transaction as the writes, so nothing can slip between: if another tab
@@ -304,7 +330,10 @@ async function commitWrites(
       const stored = tx.objectStore("meta").get("householdId");
       stored.onsuccess = () => {
         const current = typeof stored.result === "string" ? stored.result : "";
-        if (current !== household) tx.abort();
+        if (current !== household) {
+          moved = true;
+          tx.abort();
+        }
       };
     }
     for (const write of writes) applyWrite(tx, write);
@@ -318,7 +347,12 @@ async function commitWrites(
     await done.catch(() => undefined);
     throw error;
   }
-  await done;
+  try {
+    await done;
+  } catch (error) {
+    if (moved) throw new StoreError("household-changed", { cause: error });
+    throw error;
+  }
 }
 
 async function ensureDevice(db: IDBDatabase, candidate: string): Promise<string> {

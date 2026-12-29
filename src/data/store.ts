@@ -377,13 +377,16 @@ export class LocalStore extends JournaledState implements ClientState {
     await this.readHouseholdFromDisk(householdId);
     const change = learnHousehold(this, householdId);
     if (change !== "same") await this.whenPersisted();
+    // A first binding stamped, on disk, operations another tab queued while unbound: read them in.
+    if (change === "bound") await this.reloadFromDisk();
     return change;
   }
 
   /** Before anything is deleted for `householdId`: re-read disk if memory holds another household's data. */
   async readHouseholdFromDisk(householdId: string): Promise<void> {
-    const current = this.getHouseholdId();
-    if (current !== "" && current !== householdId) await this.reloadFromDisk();
+    // Whenever memory differs from what was learned (an unbound one included): another tab may have
+    // bound or rebound the disk, or queued work that memory has not read.
+    if (this.getHouseholdId() !== householdId) await this.reloadFromDisk();
   }
 
   private replaceFromDisk(snapshot: DiskSnapshot): void {
@@ -436,6 +439,12 @@ export class LocalStore extends JournaledState implements ClientState {
         // have rebound the database meanwhile, and nothing of the old household may land in it.
         await disk.commit(writes, household);
       } catch (cause) {
+        // Another tab rebound the database: this tab's work was made for a household that is not the
+        // disk's. It is dropped, and memory shows what the disk now holds. Not a storage failure.
+        if (cause instanceof StoreError && cause.code === "household-changed") {
+          await this.reloadAfterHouseholdMoved(disk);
+          return;
+        }
         throw this.commitFailed(cause);
       }
       // On disk: now the screens may show it (a reload would show the same).
@@ -446,6 +455,17 @@ export class LocalStore extends JournaledState implements ClientState {
     });
     // Handled here so a caller that never awaits it cannot cause an unhandled rejection.
     this.tail.catch(noop);
+    this.emit();
+  }
+
+  private async reloadAfterHouseholdMoved(disk: Disk): Promise<void> {
+    try {
+      this.loadSnapshot(await disk.readAll(), this.getDeviceId(), true);
+    } catch (cause) {
+      throw this.commitFailed(cause);
+    }
+    this.dataVersion += 1;
+    this.shownVersion = this.dataVersion;
     this.emit();
   }
 

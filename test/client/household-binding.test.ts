@@ -12,12 +12,25 @@ import type { Op } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION, type SyncRequest } from "../../shared/protocol.ts";
 import { applySync } from "../../shared/server-apply.ts";
 import type { SessionResult } from "../../src/auth/client.ts";
-import { type DiskSnapshot, openDisk, StoreError } from "../../src/data/db.ts";
+import { type DiskSnapshot, openDisk } from "../../src/data/db.ts";
 import { LocalStore } from "../../src/data/store.ts";
-import { createSyncEngine, type FetchLike, type SyncEngine } from "../../src/data/sync.ts";
+import {
+  classifyResponse,
+  createSyncEngine,
+  type FetchLike,
+  type SyncEngine,
+  type SyncTiming,
+} from "../../src/data/sync.ts";
 import { MemoryServerStore } from "../shared/memory-server-store.ts";
 import { op } from "../shared/op-helpers.ts";
-import { channelBus, cleanupMounted, fakeAuth, makeApp, settle } from "./app-helpers.tsx";
+import {
+  channelBus,
+  cleanupMounted,
+  fakeAuth,
+  makeApp,
+  settle,
+  settleUntil,
+} from "./app-helpers.tsx";
 import { addRow, dbName, itemRow, START, testClock } from "./helpers.ts";
 
 const engines: SyncEngine[] = [];
@@ -117,7 +130,12 @@ async function idle(...running: SyncEngine[]): Promise<void> {
 function makeEngine(
   store: LocalStore,
   net: Network,
-  options: { bus?: ReturnType<typeof channelBus>; tabId?: string; own?: string[] } = {},
+  options: {
+    bus?: ReturnType<typeof channelBus>;
+    tabId?: string;
+    own?: string[];
+    timing?: Partial<SyncTiming>;
+  } = {},
 ): SyncEngine {
   const engine = createSyncEngine(store, {
     env: {
@@ -127,7 +145,7 @@ function makeEngine(
       isVisible: () => true,
       isOnline: () => true,
     },
-    timing: { pollMs: 3_600_000 },
+    timing: { pollMs: 3_600_000, ...options.timing },
     ...(options.tabId === undefined ? {} : { tabId: options.tabId }),
   });
   engines.push(engine);
@@ -224,7 +242,7 @@ describe("the leak: a phone bound to A meets a session of B", () => {
     const engine = makeEngine(store, net);
     const app = makeApp({ store, engine, auth: authAnswering(() => sessionOf(B)) });
     await app.session.start();
-    await settle(12);
+    await settle();
     await idle(engine);
 
     // Until the session answer arrives the engine may ask under A's id (as it did before this
@@ -531,7 +549,7 @@ describe("rebinding", () => {
     expect(engine.getSnapshot().state).toBe("server-problem");
   });
 
-  it("the loop guard also holds when the server flips between two households", async () => {
+  it("the loop guard trips on the THIRD wrong-household answer in a row, after two wipes", async () => {
     const name = dbName();
     await phoneBoundToA(name);
     const net = new Network([A, B, C], B);
@@ -542,9 +560,100 @@ describe("rebinding", () => {
     const engine = makeEngine(store, net);
     engine.start();
     await idle(engine);
-    expect(reset).toHaveBeenCalledTimes(1);
-    expect(store.getHouseholdId()).toBe(B);
+    expect(reset).toHaveBeenCalledTimes(2);
+    expect(store.getHouseholdId()).toBe(C);
     expect(engine.getSnapshot().state).toBe("server-problem");
+  });
+
+  it("two legitimate household changes straight after one another (A to B to C) end bound to C, one wipe each, syncing", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B, C], C);
+    net.household(C).seed("Cherry pie", "add-c1");
+    net.override = (_request, n) =>
+      n === 1
+        ? { kind: "wrong-household", householdId: B }
+        : n === 2
+          ? { kind: "wrong-household", householdId: C }
+          : undefined;
+    const store = await openedStore(name);
+    const reset = vi.spyOn(store, "resetForHousehold");
+    const engine = makeEngine(store, net);
+    engine.start();
+    await idle(engine);
+    expect(reset).toHaveBeenCalledTimes(2);
+    expect(store.getHouseholdId()).toBe(C);
+    expect(store.listItems().map((row) => row.name)).toEqual(["Cherry pie"]);
+    expect(engine.getSnapshot().state).toBe("idle");
+  });
+
+  it("a phone the guard stopped recovers by itself, with a fresh count, when the server answers properly", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B, C], C);
+    net.household(C).seed("Cherry pie", "add-c1");
+    const flip = [B, C, B];
+    net.override = (_request, n) =>
+      n <= 3 ? { kind: "wrong-household", householdId: flip[n - 1] } : undefined;
+    const store = await openedStore(name);
+    const reset = vi.spyOn(store, "resetForHousehold");
+    const engine = makeEngine(store, net, { timing: { backoffBaseMs: 1, backoffCapMs: 2 } });
+    engine.start();
+    await settleUntil(() => engine.getSnapshot().state === "idle" && store.isInitialised());
+    // Two wipes before the guard tripped; the retry after the backoff started a fresh count.
+    expect(reset).toHaveBeenCalledTimes(2);
+    expect(store.getHouseholdId()).toBe(C);
+    expect(store.listItems().map((row) => row.name)).toEqual(["Cherry pie"]);
+  });
+
+  it("after the guard trips, the retry starts a fresh count: a legitimate change is followed, not refused", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B, C], B);
+    net.household(B).seed("Blueberry tart", "add-b1");
+    const flip = [B, C, C, B];
+    // Requests 1 and 2 are two household changes; request 3 names the household it carried (a trip);
+    // request 4 (after the backoff) is a real change back to B.
+    net.override = (_request, n) =>
+      n <= 4 ? { kind: "wrong-household", householdId: flip[n - 1] } : undefined;
+    const store = await openedStore(name);
+    const reset = vi.spyOn(store, "resetForHousehold");
+    const engine = makeEngine(store, net, { timing: { backoffBaseMs: 1, backoffCapMs: 2 } });
+    engine.start();
+    await settleUntil(() => engine.getSnapshot().state === "idle" && store.isInitialised());
+    expect(reset).toHaveBeenCalledTimes(3);
+    expect(store.getHouseholdId()).toBe(B);
+    expect(store.listItems().map((row) => row.name)).toEqual(["Blueberry tart"]);
+  });
+
+  it("an answer that names the household the request already carried trips the guard at once", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A], A);
+    net.override = () => ({ kind: "wrong-household", householdId: A });
+    const store = await openedStore(name);
+    const reset = vi.spyOn(store, "resetForHousehold");
+    const engine = makeEngine(store, net);
+    engine.start();
+    await idle(engine);
+    expect(reset).not.toHaveBeenCalled();
+    expect(engine.getSnapshot().state).toBe("server-problem");
+    expect(store.getQueue()).toHaveLength(2);
+  });
+
+  it("a wrong-household answer whose id is not an id is a malformed answer, never a bind", async () => {
+    for (const id of ["../x", "has space", "x".repeat(65), ""]) {
+      const body = JSON.stringify({ kind: "wrong-household", householdId: id });
+      expect(classifyResponse(200, "application/json", body)).toEqual({ kind: "offline" });
+    }
+    const name = dbName();
+    const net = new Network([B], B);
+    net.override = () => ({ kind: "wrong-household", householdId: "../x" });
+    const store = await openedStore(name);
+    const engine = makeEngine(store, net);
+    engine.start();
+    await idle(engine);
+    expect(store.getHouseholdId()).toBe("");
   });
 
   it("the guard clears after an ordinary answer, so a later, real switch still works", async () => {
@@ -625,6 +734,66 @@ describe("in flight, whatever the answer", () => {
     expect(store.getHouseholdId()).toBe(B);
     expect(store.getEpoch()).not.toBe("epoch-a-restored");
     expect((await readDisk(name)).meta.epoch).not.toBe("epoch-a-restored");
+  });
+});
+
+describe("races inside one tab", () => {
+  it("A to B to A while a request made under A is in flight: its late answer moves no epoch or cursor and adds no rows", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B], A);
+    net.household(A).seed("Almond butter", "add-a9");
+    net.override = (request, n) =>
+      n === 1 && request.householdId === A
+        ? { kind: "epoch-changed", epoch: "epoch-a-restored" }
+        : undefined;
+    const store = await openedStore(name);
+    const engine = makeEngine(store, net);
+    let release: () => void = () => undefined;
+    net.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.start();
+    await idle();
+    expect(net.requests).toHaveLength(1);
+    await store.learnHousehold(B);
+    await store.learnHousehold(A);
+    // Back under A's id, but not the phone the request was made from.
+    expect(store.getHouseholdId()).toBe(A);
+    net.session = null;
+    net.hold = null;
+    release();
+    await idle(engine);
+    expect(store.getEpoch()).toBe("");
+    expect(store.getCursor()).toBe(0);
+    expect(store.listItems()).toEqual([]);
+    expect((await readDisk(name)).meta.epoch).toBe("");
+  });
+
+  it("an action made just before, or during, a rebind never reaches the new household's queue or a request", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B], B);
+    const store = await openedStore(name);
+    const line = store.getList()[0];
+    store.addText("Late milk");
+    const learning = store.learnHousehold(B);
+    store.addText("Mid milk"); // made while the rebind waits for the disk
+    if (line?.kind === "open") store.checkLine(line);
+    await learning;
+    await store.whenSettled();
+    expect(store.getQueue()).toEqual([]);
+    expect((await readDisk(name)).queue).toEqual([]);
+    // An action made after the rebind is the new household's, and is sent.
+    store.addText("Rice");
+    const engine = makeEngine(store, net);
+    engine.start();
+    await idle(engine);
+    for (const body of net.bodies) {
+      expect(body).not.toContain("Late milk");
+      expect(body).not.toContain("Mid milk");
+    }
+    expect(net.household(B).store.snapshot().adds).toHaveLength(1);
   });
 });
 
@@ -713,21 +882,115 @@ describe("two tabs", () => {
     expect(two.listItems()).toEqual([]);
   });
 
-  it("a tab with out-of-date memory cannot write the old household's work into the rebound database", async () => {
+  it("a tab with out-of-date memory cannot write the old household's work into the rebound database, and carries on without an error screen", async () => {
     const name = dbName();
     await phoneBoundToA(name);
     const one = await openedStore(name);
     const two = await openedStore(name);
     await one.learnHousehold(B);
+    one.addText("Cocoa");
+    await one.whenPersisted();
     // Tab two still thinks it is A's phone and queues an operation: the write is refused whole.
     const result = two.addText("Late milk");
     if (result.kind !== "added") throw new Error("expected an add");
-    await expect(result.persisted).rejects.toBeDefined();
+    await result.persisted;
+    await two.whenSettled();
     const onDisk = await readDisk(name);
-    expect(onDisk.queue).toEqual([]);
     expect(JSON.stringify(onDisk)).not.toContain("Late milk");
     expect(onDisk.meta.householdId).toBe(B);
-    expect(two.getSnapshot().error).toBeInstanceOf(StoreError);
+    // Not the storage error: the tab shows the household the disk now belongs to, and works.
+    expect(two.getSnapshot().error).toBeNull();
+    expect(two.getHouseholdId()).toBe(B);
+    expect(two.getQueue().map((queued) => (queued as { name?: string }).name)).toEqual(["Cocoa"]);
+    two.addText("Rice");
+    await two.whenSettled();
+    expect((await readDisk(name)).queue).toHaveLength(2);
+    expect(two.getSnapshot().error).toBeNull();
+  });
+
+  it("the first binding stamps what ANOTHER tab queued while unbound, so it is not hidden for ever", async () => {
+    const name = dbName();
+    const one = await openedStore(name);
+    const two = await openedStore(name);
+    two.addText("Oat milk");
+    await two.whenSettled();
+    // Tab one's memory has not read that operation.
+    expect(one.getQueue()).toEqual([]);
+    expect(await one.learnHousehold(B)).toBe("bound");
+    expect((await readDisk(name)).queue.map((record) => record.householdId)).toEqual([B]);
+    expect(one.getQueue()).toHaveLength(1);
+    await one.close();
+    const again = await openedStore(name);
+    expect(again.getQueue()).toHaveLength(1);
+    // And it is sent.
+    const net = new Network([B], B);
+    const engine = makeEngine(again, net);
+    engine.start();
+    await idle(engine);
+    expect(net.household(B).store.snapshot().adds).toHaveLength(1);
+  });
+
+  it("a tab whose engine is not running still reloads on household-changed", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const bus = channelBus();
+    const net = new Network([A, B], A);
+    const storeOne = new LocalStore({ name, clock: testClock() });
+    const storeTwo = new LocalStore({ name, clock: testClock() });
+    const engineOne = makeEngine(storeOne, net, { tabId: "one" });
+    const engineTwo = makeEngine(storeTwo, net, { tabId: "two" });
+    const appOne = makeApp({
+      store: storeOne,
+      engine: engineOne,
+      bus,
+      tabId: "one",
+      auth: authAnswering(() => sessionOf(A)),
+    });
+    const appTwo = makeApp({
+      store: storeTwo,
+      engine: engineTwo,
+      bus,
+      tabId: "two",
+      auth: authAnswering(() => sessionOf(A)),
+    });
+    await appOne.session.start();
+    await appTwo.session.start();
+    await engineTwo.stop();
+    await engineOne.stop();
+    expect(engineTwo.isRunning).toBe(false);
+    expect(storeTwo.getHouseholdId()).toBe(A);
+    // A change made through tab one's engine is announced to every tab, running engine or not.
+    await engineOne.learnHousehold(B);
+    await settleUntil(() => storeTwo.getHouseholdId() === B);
+    expect(storeTwo.getQueue()).toEqual([]);
+    expect(storeTwo.listItems()).toEqual([]);
+  });
+
+  it("a restart after the message does not start the engine again if it was stopped meanwhile (a sign-out)", async () => {
+    const { net, one, two, engineOne, engineTwo, bodies } = await twoTabs(true);
+    void one;
+    let release: () => void = () => undefined;
+    net.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engineOne.start();
+    engineTwo.start();
+    await idle();
+    await engineOne.learnHousehold(B);
+    await idle();
+    // The restart is under way (waiting for the held request). Sign-out stops the engine.
+    const stopping = engineTwo.stop();
+    net.hold = null;
+    release();
+    await stopping;
+    await idle(engineOne);
+    const sent = bodies.two.length;
+    expect(engineTwo.isRunning).toBe(false);
+    await idle(engineOne);
+    expect(bodies.two).toHaveLength(sent);
+    await two.close();
+    await idle();
+    expect(bodies.two).toHaveLength(sent);
   });
 });
 
