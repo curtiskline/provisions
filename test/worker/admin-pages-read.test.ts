@@ -3,6 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ADMIN_HEADERS } from "../../worker/admin-pages.ts";
+import { dayOfMs, humanBytes } from "../../worker/admin-render.ts";
 import { ADMIN_ENV, ADMIN_HOST, accessToken, gatedApp, OPERATOR } from "./access-helpers.ts";
 import { resetDatabase } from "./helpers.ts";
 
@@ -12,10 +13,12 @@ const BASE = `https://${ADMIN_HOST}`;
 const DAY = 24 * 3600 * 1000;
 const IP = "198.51.100.77";
 const AGENT = "DistinctiveBrowser/9.9 (Quux)";
+const U1 = "USERID-plugh-1";
+const U2 = "USERID-plugh-2";
 const ITEM = "ITEMNAME-plugh";
 const NOTE = "NOTETEXT-plugh";
 const STORE = "STORENAME-plugh";
-const SECRETS = [IP, AGENT, "Quux", "plugh"];
+const SECRETS = [IP, AGENT, "Quux", "plugh"]; // "plugh" is in every distinctive value below
 
 const logged: string[] = [];
 beforeEach(() => {
@@ -45,14 +48,16 @@ async function get(path: string, opts: Opts = {}): Promise<Response> {
 }
 const body = async (path: string, opts: Opts = {}) => (await get(path, opts)).text();
 
-const stamp = new Date().toISOString();
+// "Now" is read once, so a run that crosses UTC midnight still compares like with like.
+const T0 = Date.now();
+const stamp = new Date(T0).toISOString();
 async function user(id: string, address: string) {
   await db
     .prepare(
       `INSERT INTO "user" ("id","name","email","emailVerified","createdAt","updatedAt")
-       VALUES (?1, 'Test Person', ?2, 1, ?3, ?3)`,
+       VALUES (?1, ?4, ?2, 1, ?3, ?3)`,
     )
-    .bind(id, address, stamp)
+    .bind(id, address, stamp, "PERSONNAME-plugh")
     .run();
 }
 async function household(id: string, name: string, createdAt = Date.parse("2026-12-01T10:00:00Z")) {
@@ -84,7 +89,15 @@ async function session(userId: string, updatedAt: string, expiresAt: string) {
       `INSERT INTO "session" ("id","expiresAt","token","createdAt","updatedAt","ipAddress","userAgent","userId")
        VALUES (?1,?2,?3,?4,?4,?5,?6,?7)`,
     )
-    .bind(`s${sessions}`, expiresAt, `t${sessions}`, updatedAt, IP, AGENT, userId)
+    .bind(
+      `SESSID-plugh-${sessions}`,
+      expiresAt,
+      `SESSTOKEN-plugh-${sessions}`,
+      updatedAt,
+      IP,
+      AGENT,
+      userId,
+    )
     .run();
 }
 async function invite(
@@ -104,7 +117,7 @@ async function invite(
       householdId,
       o.by ?? null,
       Date.parse("2026-12-10T10:00:00Z"),
-      o.expiresAt === undefined ? Date.now() + 5 * DAY : o.expiresAt,
+      o.expiresAt === undefined ? T0 + 5 * DAY : o.expiresAt,
       o.void ?? 0,
     )
     .run();
@@ -139,29 +152,29 @@ async function fill(id: string, adds: number, items: number, stores: number) {
   });
 }
 
-const dayAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString().slice(0, 10);
-const isoAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString();
-const future = () => new Date(Date.now() + 30 * DAY).toISOString();
+const dayAgo = (n: number) => new Date(T0 - n * DAY).toISOString().slice(0, 10);
+const isoAgo = (n: number) => new Date(T0 - n * DAY).toISOString();
+const future = () => new Date(T0 + 30 * DAY).toISOString();
 
 /** One household, two members, two invitations (one void), a connector key, distinctive list text. */
 async function seedMaple() {
   await household("maple", "Maple");
-  await member("u1", "owner-one@example.com", "maple", "owner");
-  await member("u2", "second@example.com", "maple", "member");
-  await session("u1", isoAgo(2), future());
-  await session("u1", isoAgo(3), future());
-  await session("u2", isoAgo(20), future());
-  await invite("i1", "waiting@example.com", "maple", { by: "u1" });
-  await invite("i2", "void@example.com", "maple", { expiresAt: null, void: 1 });
+  await member(U1, "owner-one@example.com", "maple", "owner");
+  await member(U2, "second@example.com", "maple", "member");
+  await session(U1, isoAgo(2), future());
+  await session(U1, isoAgo(3), future());
+  await session(U2, isoAgo(20), future());
+  await invite("INVITEID-plugh-1", "waiting@example.com", "maple", { by: U1 });
+  await invite("INVITEID-plugh-2", "void@example.com", "maple", { expiresAt: null, void: 1 });
   await db
     .prepare(
-      `INSERT INTO "connector_user_key" ("user_id","key_hash","created_at","last_used_at") VALUES ('u1','HASHSECRET',?1,?2)`,
+      `INSERT INTO "connector_user_key" ("user_id","key_hash","created_at","last_used_at") VALUES (?3,'KEYHASH-plugh',?1,?2)`,
     )
-    .bind(Date.parse("2026-12-01T00:00:00Z"), Date.parse("2026-12-20T00:00:00Z"))
+    .bind(Date.parse("2026-12-01T00:00:00Z"), Date.parse("2026-12-20T00:00:00Z"), U1)
     .run();
   await db
     .prepare('INSERT INTO "code_request" ("email","requested_at") VALUES (?1,?2)')
-    .bind("codeaddr-xyzzy@example.com", Date.now() - 1000)
+    .bind("codeaddr-xyzzy@example.com", T0 - 1000)
     .run();
   await fill("maple", 5, 3, 2);
 }
@@ -218,7 +231,7 @@ describe("the pages with seeded figures", () => {
     );
     expect(html).toContain('<a href="/admin/households" aria-current="page">Households</a>');
     expect(html).toContain("does not include imported history");
-    expect(html).toContain("<caption>Households</caption>");
+    expect(html).toContain('<caption id="households-caption">Households</caption>');
   });
 
   test("the detail page shows counts, members and invitations", async () => {
@@ -233,7 +246,7 @@ describe("the pages with seeded figures", () => {
     fact("Stores", "2");
     fact("Imported purchases", "0");
     fact("Changes", "0");
-    expect(html).toMatch(/<dt>Size on disk<\/dt><dd>\d+(\.\d)? (bytes|KB|MB)<\/dd>/);
+    expect(html).toMatch(/<dt>Size on disk<\/dt><dd>\d+(\.\d)? (B|KB|MB)<\/dd>/);
     // Members: owner first, with two devices and the connector key's dates.
     expect(html).toContain(
       `<th scope="row">owner-one@example.com</th><td>Owner</td><td>2026-12-02</td><td>${dayAgo(2)}</td>` +
@@ -252,7 +265,7 @@ describe("the pages with seeded figures", () => {
     );
     expect(html).toMatch(/<span title="[^"]*already invited[^"]*">cannot be used<\/span>/);
     expect(html).toContain("<td>the operator</td>");
-    expect(html).toContain("blank after they sign out");
+    expect(html).toContain("shows no date after they sign out");
   });
 
   test("a member never signed in shows 'no date', 'none' devices; a connector key never used", async () => {
@@ -357,7 +370,7 @@ describe("privacy", () => {
     }
     expect(seen.join("").length).toBeGreaterThan(1000);
     for (const text of [...seen, ...logged]) {
-      for (const secret of [...SECRETS, "HASHSECRET", "codeaddr-xyzzy"]) {
+      for (const secret of [...SECRETS, "codeaddr-xyzzy"]) {
         expect(text, secret).not.toContain(secret);
       }
     }
@@ -573,5 +586,112 @@ describe("headers and shape of every response", () => {
       }
       expect(await head.text(), path).toBe("");
     }
+  });
+});
+
+describe("requests that should be 404 reach no household object", () => {
+  test.each(["/admin/households/nope", "/admin/households?page=9", "/admin/households?page=abc"])(
+    "%s",
+    async (path) => {
+      await household("only", "Only");
+      const asked: string[] = [];
+      const real = env.HOUSEHOLD;
+      const HOUSEHOLD = {
+        getByName(name: string) {
+          asked.push(name);
+          return real.getByName(name);
+        },
+      };
+      const res = await get(path, { settings: { HOUSEHOLD } });
+      expect(res.status).toBe(404);
+      expect(asked).toEqual([]);
+    },
+  );
+});
+
+describe("wording and structure", () => {
+  test("a household nobody is signed in to shows 'no date', never an empty cell, on both pages", async () => {
+    await household("idle", "Idle");
+    await member("idle1", "idle-one@example.com", "idle", "owner");
+    const list = await body("/admin/households");
+    expect(list).toContain("<td>no date</td>");
+    expect(list).not.toContain("<td></td>");
+    const detail = await body("/admin/households/idle");
+    expect(detail).toContain("<td>no date</td>");
+    expect(detail).not.toContain("<td></td>");
+    expect(list).toContain("it shows no date when nobody is signed in");
+    expect(detail).toContain("it shows no date after they sign out");
+  });
+
+  test("the unusable-invitation note shows only when such an invitation is listed", async () => {
+    await seedMaple();
+    const withVoid = await body("/admin/households/maple");
+    expect(withVoid).toMatch(
+      /An invitation marked ('|&#39;)cannot be used('|&#39;) was made for an address/,
+    );
+    expect(withVoid).toContain("It still counts as waiting until it is cancelled or ends.");
+    // The numbers are unchanged: the void invitation still counts as waiting.
+    expect(await body("/admin/")).toContain("<dt>Invitations waiting</dt><dd>2</dd>");
+    await household("plain", "Plain");
+    await invite("only-one", "just-waiting@example.com", "plain", { by: null });
+    const without = await body("/admin/households/plain");
+    expect(without).toContain("just-waiting@example.com");
+    expect(without).not.toContain("cannot be used");
+    expect(without).not.toContain("still counts as waiting");
+  });
+
+  test("each table's region is labelled by its caption, with constant ids", async () => {
+    await seedMaple();
+    const detail = await body("/admin/households/maple");
+    for (const id of ["members", "invitations"]) {
+      expect(detail).toContain(`aria-labelledby="${id}-caption"`);
+      expect(detail).toContain(`<caption id="${id}-caption">`);
+    }
+    expect(detail).not.toMatch(/aria-label="(Members|Invitations)/);
+    const list = await body("/admin/households");
+    expect(list).toContain('role="region" aria-labelledby="households-caption"');
+    expect(list).not.toContain('aria-label="Households"');
+  });
+
+  test("a current session counts as a device and an expired one does not", async () => {
+    await household("dev", "Dev");
+    await member("dev1", "dev-one@example.com", "dev", "owner");
+    await session("dev1", isoAgo(1), future());
+    await session("dev1", isoAgo(5), isoAgo(1));
+    const html = await body("/admin/households/dev");
+    expect(html).toContain(`<td>${dayAgo(1)}</td><td class="num">1</td>`);
+  });
+});
+
+describe("dayOfMs and humanBytes", () => {
+  test("dayOfMs gives a UTC day, or 'unknown' instead of throwing", () => {
+    expect(dayOfMs(Date.parse("2026-12-01T23:59:59Z"))).toBe("2026-12-01");
+    expect(dayOfMs(0)).toBe("1970-01-01");
+    for (const bad of [
+      Number.NaN,
+      Infinity,
+      -Infinity,
+      8.64e15 + 1,
+      1e300,
+      "x" as unknown as number,
+      undefined as unknown as number,
+    ]) {
+      expect(dayOfMs(bad), String(bad)).toBe("unknown");
+    }
+  });
+
+  test("humanBytes rounds into the next unit at the boundary and refuses nonsense", () => {
+    expect(humanBytes(0)).toBe("0 B");
+    expect(humanBytes(1)).toBe("1 B");
+    expect(humanBytes(1023)).toBe("1023 B");
+    expect(humanBytes(1024)).toBe("1.0 KB");
+    expect(humanBytes(1536)).toBe("1.5 KB");
+    expect(humanBytes(1048575)).toBe("1.0 MB");
+    expect(humanBytes(1048576)).toBe("1.0 MB");
+    expect(humanBytes(1.2 * 1024 * 1024)).toBe("1.2 MB");
+    expect(humanBytes(1024 ** 3 - 1)).toBe("1.0 GB");
+    expect(humanBytes(5 * 1024 ** 4)).toBe("5120.0 GB");
+    for (const bad of [-1, Number.NaN, Infinity, -Infinity])
+      expect(humanBytes(bad)).toBe("unknown");
   });
 });

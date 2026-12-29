@@ -24,15 +24,21 @@ export const appNameOf = (env: Pick<Env, "APP_NAME">): string =>
   (env.APP_NAME ?? "").trim() || "Provisions";
 
 /** A time in milliseconds as a UTC day, "YYYY-MM-DD". */
-export const dayOfMs = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+export function dayOfMs(ms: number): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "unknown";
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? "unknown" : date.toISOString().slice(0, 10);
+}
 
-/** A byte count for people: "512 bytes", "1.2 KB", "3.4 MB". */
+/** A byte count for people: "512 B", "1.2 KB", "3.4 MB"; "unknown" for a value that is not a count. */
 export function humanBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} ${bytes === 1 ? "byte" : "bytes"}`;
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB"];
   let value = bytes / 1024;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  // Round first, so a value that would print as 1024.0 moves up to the next unit.
+  while (Math.round(value * 10) / 10 >= 1024 && unit < units.length - 1) {
     value /= 1024;
     unit += 1;
   }
@@ -83,8 +89,8 @@ export function notice(kind: "info" | "warning" | "error", html: Cell): string {
 
 export type Column = { label: string; numeric?: boolean };
 
-/** A real table: caption, header cells with scope, and its own sideways-scrolling container. */
-export function table(caption: string, columns: Column[], rows: Cell[][]): string {
+/** A real table; `id` is a constant slug the caller passes (unique on the page). It has a caption, header cells with scope, and its own sideways-scrolling container. */
+export function table(id: string, caption: string, columns: Column[], rows: Cell[][]): string {
   const head = columns
     .map((c) => `<th scope="col"${c.numeric ? ' class="num"' : ""}>${esc(c.label)}</th>`)
     .join("");
@@ -101,8 +107,8 @@ export function table(caption: string, columns: Column[], rows: Cell[][]): strin
     })
     .join("");
   return (
-    `<div class="scroll" tabindex="0" role="region" aria-label="${esc(caption)}">` +
-    `<table><caption>${esc(caption)}</caption><thead><tr>${head}</tr></thead>` +
+    `<div class="scroll" tabindex="0" role="region" aria-labelledby="${id}-caption">` +
+    `<table><caption id="${id}-caption">${esc(caption)}</caption><thead><tr>${head}</tr></thead>` +
     `<tbody>${body}</tbody></table></div>`
   );
 }

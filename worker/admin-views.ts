@@ -30,9 +30,9 @@ import { APP_VERSION } from "./version.ts";
 
 const NOT_AVAILABLE = "not available";
 const LAST_ACTIVE_NOTE_HOUSEHOLDS =
-  '"Items added" counts every time something was put on the list, including things later removed, and does not include imported history. "Last active" is the most recent day someone in the household used the app (UTC). It can trail real use by up to a day, and it is blank when nobody is signed in on any device.';
+  '"Items added" counts every time something was put on the list, including things later removed, and does not include imported history. "Last active" is the most recent day someone in the household used the app (UTC). It can trail real use by up to a day, and it shows no date when nobody is signed in on any device.';
 const LAST_ACTIVE_NOTE_PEOPLE =
-  '"Last active" is the most recent day the person used the app (UTC). It comes from their sign-in record, so it can trail real use by up to a day, and it is blank after they sign out or are signed out.';
+  '"Last active" is the most recent day the person used the app (UTC). It comes from their sign-in record, so it can trail real use by up to a day, and it shows no date after they sign out or are signed out.';
 
 const fail = (ctx: AdminContext) => notFoundPage({ env: ctx.env, operator: ctx.operator });
 const page = (ctx: AdminContext, title: string, current: "overview" | "households", body: string) =>
@@ -108,6 +108,7 @@ export const households: AdminHandler = async (ctx) => {
     content = "<p>No households yet.</p>";
   } else {
     content = table(
+      "households",
       "Households",
       [
         { label: "Name" },
@@ -126,7 +127,7 @@ export const households: AdminHandler = async (ctx) => {
           dayOfMs(r.createdAt),
           String(r.members),
           String(r.invitationsWaiting),
-          r.lastActiveDay ?? "",
+          r.lastActiveDay ?? "no date",
           figure(c, (x) => x.adds),
           figure(c, (x) => x.items),
           figure(c, (x) => x.stores),
@@ -151,6 +152,7 @@ export const households: AdminHandler = async (ctx) => {
 function membersTable(detail: HouseholdDetail): string {
   if (detail.members.length === 0) return "<p>No members.</p>";
   return table(
+    "members",
     "Members",
     [
       { label: "Address" },
@@ -177,28 +179,37 @@ function membersTable(detail: HouseholdDetail): string {
   );
 }
 
+const UNUSABLE_NOTE =
+  "An invitation marked 'cannot be used' was made for an address that was already invited or already a member. It still counts as waiting until it is cancelled or ends.";
+
 function invitationsTable(detail: HouseholdDetail): string {
   if (detail.invitations.length === 0) return "<p>No invitations waiting.</p>";
-  return table(
-    "Invitations waiting",
-    [
-      { label: "Address" },
-      { label: "Sent on" },
-      { label: "Ends on" },
-      { label: "Status" },
-      { label: "Sent by" },
-    ],
-    detail.invitations.map((i) => [
-      i.email,
-      dayOfMs(i.createdAt),
-      i.expiresAt === null ? "does not end" : dayOfMs(i.expiresAt),
-      i.usable
-        ? "waiting"
-        : raw(
-            `<span title="${esc("Made for an address that was already invited or already a member, so it can never be used.")}">cannot be used</span>`,
-          ),
-      i.byMember ? "a member" : "the operator",
-    ]),
+  const note = detail.invitations.some((i) => !i.usable)
+    ? `<p class="note">${esc(UNUSABLE_NOTE)}</p>`
+    : "";
+  return (
+    table(
+      "invitations",
+      "Invitations waiting",
+      [
+        { label: "Address" },
+        { label: "Sent on" },
+        { label: "Ends on" },
+        { label: "Status" },
+        { label: "Sent by" },
+      ],
+      detail.invitations.map((i) => [
+        i.email,
+        dayOfMs(i.createdAt),
+        i.expiresAt === null ? "does not end" : dayOfMs(i.expiresAt),
+        i.usable
+          ? "waiting"
+          : raw(
+              `<span title="${esc("Made for an address that was already invited or already a member, so it can never be used.")}">cannot be used</span>`,
+            ),
+        i.byMember ? "a member" : "the operator",
+      ]),
+    ) + note
   );
 }
 
