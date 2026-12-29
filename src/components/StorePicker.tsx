@@ -1,7 +1,7 @@
 // Choosing a store: the row that shows the current one, and the single-choice list it opens. The
 // list is drawn inside the sheet that asked for it (a sheet over a sheet would close both on the
 // system back gesture), so the caller swaps it for its form and swaps back when it is done.
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, type MutableRefObject, useEffect, useRef, useState } from "react";
 import type { LiveStore } from "../../shared/stores.ts";
 import { useLiveStores, useStore, useStoreSnapshot } from "../app-context.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -21,6 +21,23 @@ export function useReturnFocus<T extends HTMLElement>(open: boolean) {
     was.current = open;
   }, [open]);
   return ref;
+}
+
+/** Where a sheet's inner view registers what Back and Escape should do while it is open. */
+export type BackRef = MutableRefObject<(() => boolean) | null>;
+
+/**
+ * While this component is mounted, `handler` is what the sheet's `onBack` calls: it returns true
+ * when it closed an inner view (so the sheet stays open).
+ */
+export function useInnerBack(ref: BackRef, handler: () => boolean): void {
+  ref.current = handler;
+  useEffect(
+    () => () => {
+      ref.current = null;
+    },
+    [ref],
+  );
 }
 
 /** An item's store now: the stores, the item's own, and its name. */
@@ -52,7 +69,9 @@ export function StoreRow({
       className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-left"
     >
       <span className="font-medium">Store</span>
-      <span className="min-w-0 break-words text-accent">{name}</span>
+      <span dir="auto" className="min-w-0 break-words text-accent">
+        {name}
+      </span>
     </button>
   );
 }
@@ -109,13 +128,16 @@ export function StorePicker({
               <button
                 ref={current ? currentRef : undefined}
                 type="button"
+                aria-pressed={current}
                 aria-current={current ? "true" : undefined}
                 onClick={() => onChoose(entry.id)}
                 className={`flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border px-3 text-left ${
                   current ? "border-accent bg-surface font-semibold" : "border-border bg-surface"
                 }`}
               >
-                <span className="min-w-0 break-words">{entry.name}</span>
+                <span dir="auto" className="min-w-0 break-words">
+                  {entry.name}
+                </span>
                 {current ? <CheckIcon aria-hidden="true" className="shrink-0 text-accent" /> : null}
               </button>
             </li>

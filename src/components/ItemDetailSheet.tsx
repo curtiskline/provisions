@@ -1,6 +1,6 @@
 // One item's details: rename it (or combine it into another item of the same name), and keep it
 // off the grid.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { resolveItem } from "../../shared/items.ts";
 import { matchKey, validateLengths } from "../../shared/normalize.ts";
 import type { RankInputs } from "../../shared/views.ts";
@@ -8,7 +8,15 @@ import { useStore, useStoreSnapshot } from "../app-context.tsx";
 import { Button } from "../ui/Button.tsx";
 import { Sheet } from "../ui/Sheet.tsx";
 import { TextField } from "../ui/TextField.tsx";
-import { StorePicker, StoreRow, useItemStore, useReturnFocus } from "./StorePicker.tsx";
+import {
+  type BackRef,
+  StorePicker,
+  StoreRow,
+  useInnerBack,
+  useItemStore,
+  useReturnFocus,
+} from "./StorePicker.tsx";
+import { SAVE_FAILED } from "./storeForms.ts";
 
 export interface DetailTarget {
   itemId: string;
@@ -39,8 +47,10 @@ function Details({
   target,
   onClose,
   onDone,
+  backRef,
 }: {
   target: DetailTarget;
+  backRef: BackRef;
   onClose: () => void;
   /** Called with a short message to announce, after a change has been made, and when it is saved. */
   onDone: (message: string, persisted: Promise<void>) => void;
@@ -55,6 +65,11 @@ function Details({
   const [picking, setPicking] = useState(false);
   const { stores, current } = useItemStore(target.itemId);
   const rowRef = useReturnFocus<HTMLButtonElement>(picking);
+  useInnerBack(backRef, () => {
+    if (!picking) return false;
+    setPicking(false);
+    return true;
+  });
 
   if (item === undefined) {
     return <p className="text-muted">This item is no longer here.</p>;
@@ -136,7 +151,7 @@ function Details({
   };
   const create = (storeName: string): string | null => {
     const persisted = attempt(() => store.addStore(storeName, { itemId: item.id }));
-    if (persisted === null) return "Couldn't save that. Try again.";
+    if (persisted === null) return SAVE_FAILED;
     setPicking(false);
     return null;
   };
@@ -215,10 +230,22 @@ export function ItemDetailSheet({
   onClose: () => void;
   onDone: (message: string, persisted: Promise<void>) => void;
 }) {
+  const backRef: BackRef = useRef(null);
   return (
-    <Sheet open={target !== null} onClose={onClose} title="Item details">
+    <Sheet
+      open={target !== null}
+      onClose={onClose}
+      title="Item details"
+      onBack={() => backRef.current?.() ?? false}
+    >
       {target === null ? null : (
-        <Details key={target.itemId} target={target} onClose={onClose} onDone={onDone} />
+        <Details
+          key={target.itemId}
+          target={target}
+          onClose={onClose}
+          onDone={onDone}
+          backRef={backRef}
+        />
       )}
     </Sheet>
   );

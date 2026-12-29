@@ -10,6 +10,13 @@ import {
 
 export type StoreNameCheck = { ok: true; name: string } | { ok: false; error: string };
 
+/** The one line shown when a change to stores could not be queued. */
+export const SAVE_FAILED = "Couldn't save that. Try again.";
+export const NAME_TAKEN = "A store with that name already exists. Choose another name.";
+/** Added to a server notice about a taken name when there is no "Move them" button. */
+export const USE_ANOTHER_NAME = "Use another name.";
+export const STORE_LIMIT = `You have ${MAX_LIVE_STORES} stores, the most allowed. Remove one first.`;
+
 const collapse = (text: string) => text.replace(/\s+/g, " ").trim();
 
 /**
@@ -32,13 +39,10 @@ export function checkStoreName(
   }
   const key = storeNameKey(name);
   if (live.some((store) => store.id !== renaming && store.nameKey === key)) {
-    return { ok: false, error: "A store with that name already exists." };
+    return { ok: false, error: NAME_TAKEN };
   }
   if (renaming === undefined && live.length >= MAX_LIVE_STORES) {
-    return {
-      ok: false,
-      error: `You have ${MAX_LIVE_STORES} stores, the most allowed. Remove one first.`,
-    };
+    return { ok: false, error: STORE_LIMIT };
   }
   return { ok: true, name };
 }

@@ -134,7 +134,8 @@ export function ListScreen() {
             >
               <h2
                 id={`store-heading-${section.store.id}`}
-                className="text-sm font-semibold tracking-wide text-muted uppercase"
+                dir="auto"
+                className="text-sm font-semibold tracking-wide break-words text-muted uppercase"
               >
                 {section.store.name}
               </h2>

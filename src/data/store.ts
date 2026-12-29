@@ -102,6 +102,8 @@ export interface MarkNotice {
    * (they read as the default store), which "Move them" can move to the store that holds the name.
    */
   movableItemIds: string[];
+  /** "store-name-taken": the store that holds the name is live now (so items can be moved to it). */
+  ownerStoreLive: boolean;
   /** rename: the name that was asked for; combine: the target's name. */
   requestedName: string | null;
   /** "not-applied" only: the name of the item (or, for a store name, the store) that already holds the name. */
@@ -611,10 +613,12 @@ export class LocalStore extends JournaledState implements ClientState {
     }
     let ownerName: string | null = null;
     let movableItemIds: string[] = [];
+    let ownerStoreLive = false;
     if (mark.outcome === "not-applied") {
       if ("ownerItemId" in mark) ownerName = nameOf(mark.ownerItemId);
       else if (mark.reason === "store-name-taken") {
         ownerName = storeNameOf(mark.ownerStoreId);
+        ownerStoreLive = live.some((entry) => entry.id === mark.ownerStoreId);
         if (op.type === "store-add") {
           movableItemIds = store
             .listItems()
@@ -623,7 +627,16 @@ export class LocalStore extends JournaledState implements ClientState {
         }
       }
     }
-    return { mark, opType: op.type, itemName, storeName, movableItemIds, requestedName, ownerName };
+    return {
+      mark,
+      opType: op.type,
+      itemName,
+      storeName,
+      movableItemIds,
+      ownerStoreLive,
+      requestedName,
+      ownerName,
+    };
   }
 
   // ---------------------------------------------------------------- actions
@@ -919,31 +932,35 @@ export class LocalStore extends JournaledState implements ClientState {
   }
 
   /**
-   * For a refused "store-name-taken" store-add: put each item that was filed under the refused
-   * store into the store that holds the name, and drop the notice. One transaction.
+   * For a refused "store-name-taken" store-add: put each item still filed under the refused store
+   * into the store that holds the name, and drop the notice. One transaction. Read at the moment of
+   * the tap, so an item moved elsewhere since is left alone, and nothing left to move just drops the
+   * notice. Throws `invalid` when the notice is gone or the owning store is not live any more.
    */
   moveItemsToOwnerStore(opId: string): ActionResult {
     this.assertWritable();
-    const notice = this.getSnapshot().marks.find((entry) => entry.mark.opId === opId);
-    const mark = notice?.mark;
+    const mark = this.getMarks().find((entry) => entry.opId === opId);
     if (
-      notice === undefined ||
       mark === undefined ||
       mark.outcome !== "not-applied" ||
       !("reason" in mark) ||
-      mark.reason !== "store-name-taken"
+      mark.reason !== "store-name-taken" ||
+      mark.op.type !== "store-add"
     ) {
       this.invalid();
     }
     const ownerStoreId = mark.ownerStoreId;
-    const result = this.act((issue) => {
-      for (const itemId of notice.movableItemIds) {
-        issue({ type: "set-store", itemId, storeId: ownerStoreId });
+    const refusedId = mark.op.storeId;
+    if (!this.getLiveStores().some((entry) => entry.id === ownerStoreId)) this.invalid();
+    return this.act((issue) => {
+      for (const item of this.getView().store.listItems()) {
+        if (item.storeId === refusedId) {
+          issue({ type: "set-store", itemId: item.id, storeId: ownerStoreId });
+        }
       }
       this.removeMark(opId);
       return {};
     });
-    return result;
   }
 
   /** Dismiss a "could not be saved" or "name taken" notice. Not an operation. */

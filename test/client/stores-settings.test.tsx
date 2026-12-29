@@ -1,8 +1,9 @@
 // Settings → Stores, and the wording of store changes the server did not apply.
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mark } from "../../shared/client-merge.ts";
 import type { Op, StoreAddOp, StoreRemoveOp, StoreRenameOp } from "../../shared/ops.ts";
-import type { LocalStore } from "../../src/data/store.ts";
+import { type LocalStore, StoreError } from "../../src/data/store.ts";
 import { button, cleanupMounted, click, text, type } from "./app-helpers.tsx";
 import { opsOf, renderList, rowNames } from "./list-helpers.tsx";
 
@@ -135,7 +136,7 @@ describe("Settings → Stores", () => {
     ["   ", "Enter a name."],
     ["!!", "Use at least one letter or number."],
     ["y".repeat(41), "Keep the name to 40 characters or fewer."],
-    ["drugstore", "A store with that name already exists."],
+    ["drugstore", "A store with that name already exists. Choose another name."],
   ])("refuses adding %j at once and queues nothing", async (typed, message) => {
     const { m, store } = await renderList(() => undefined);
     const dialog = await openStores(m);
@@ -173,12 +174,26 @@ describe("Settings → Stores", () => {
 
 // ---------------------------------------------------------------- "could not be saved"
 
-/** Turns the queued operation of one type into a mark, as the server's answer would. */
+/**
+ * Turns the queued operation of one type into a mark, as the server's answer would. A refused
+ * store-add is the one case where the operations after it still ran: the server applied the
+ * set-store operations that named the refused store, so those items' rows carry its ID (which reads
+ * as the default store) and the operations are no longer queued.
+ */
 function refuse(store: LocalStore, type: Op["type"], answer: object) {
   store.transaction(() => {
-    const op = store.getQueue().find((entry) => entry.type === type) as Op;
+    const op = store.getQueue().findLast((entry) => entry.type === type) as Op;
     store.removeFromQueue([op.id]);
     store.putMark({ opId: op.id, op, ...answer } as Mark);
+    if (op.type !== "store-add") return;
+    for (const queued of store.getQueue()) {
+      if (queued.type !== "set-store" || queued.storeId !== op.storeId) continue;
+      const row = store.getView().store.getItem(queued.itemId);
+      if (row !== undefined) {
+        store.putItem({ ...row, storeId: queued.storeId, storeStamp: queued.stamp });
+      }
+      store.removeFromQueue([queued.id]);
+    }
   });
 }
 
@@ -210,7 +225,7 @@ describe("changes the server did not apply", () => {
     expect(items()).toEqual([
       {
         action: "Add the store Target Plus",
-        reason: "There is already a store called Target.",
+        reason: "There is already a store called Target. Use another name.",
         buttons: ["Dismiss"],
       },
     ]);
@@ -223,7 +238,7 @@ describe("changes the server did not apply", () => {
     });
     expect(items()[0]).toMatchObject({
       action: "Rename the store Drugstore to Pharmacy",
-      reason: "There is already a store called Target.",
+      reason: "There is already a store called Target. Use another name.",
       buttons: ["Dismiss"], // nothing was filed under a store that never existed
     });
   });
@@ -258,7 +273,7 @@ describe("changes the server did not apply", () => {
     });
     expect(live.items()[0]).toMatchObject({
       action: "Add the store Corner shop",
-      reason: "You have 30 stores, the most allowed.",
+      reason: "You have 30 stores, the most allowed. Remove one first.",
     });
     await cleanupMounted();
     const rows = await openNotices((s) => {
@@ -266,7 +281,7 @@ describe("changes the server did not apply", () => {
       refuse(s, "store-add", { outcome: "not-applied", reason: "store-limit", limit: "rows" });
     });
     expect(rows.items()[0]?.reason).toBe(
-      "This list has added and removed too many stores to add another.",
+      "This list has had too many different stores over time to add another. Rename a store you no longer use instead.",
     );
   });
 
@@ -285,25 +300,101 @@ describe("changes the server did not apply", () => {
     });
   });
 
+  /** Two items filed under a store the server refused, whose name Target holds. */
+  const filedUnderRefused = (s: LocalStore, ownerId = TARGET) => {
+    s.addText("Screws");
+    s.addText("Nails");
+    const [screws, nails] = s.getList();
+    const made = s.addStore("Target Plus", { itemId: screws?.itemId as string });
+    s.setItemStore(nails?.itemId as string, made.storeId);
+    refuse(s, "store-add", taken(ownerId));
+    return { screws: screws?.itemId as string, nails: nails?.itemId as string };
+  };
+
   it("offers 'Move them to <store>' for a refused store this phone added, and moves the items", async () => {
-    const { m, store, items, dialog } = await openNotices((s) => {
-      s.addText("Screws");
-      s.addText("Nails");
-      const [screws, nails] = s.getList();
-      const made = s.addStore("Target Plus", { itemId: screws?.itemId as string });
-      s.setItemStore(nails?.itemId as string, made.storeId);
-      refuse(s, "store-add", taken(TARGET));
-    });
+    const { m, store, items, dialog } = await openNotices((s) => void filedUnderRefused(s));
     expect(items()[0]?.buttons).toEqual(["Move them to Target", "Dismiss"]);
-    // The refused store is not live, so both items read as the default store for now.
-    expect(store.storeIdOfItem(store.getList()[0]?.itemId as string)).toBe("builtin-grocery");
+    expect(items()[0]?.reason).toBe("There is already a store called Target.");
+    // The server applied the set-store operations: the rows carry the refused ID, which reads as
+    // the default store.
+    expect(store.getList().map((l) => store.storeIdOfItem(l.itemId))).toEqual([
+      "builtin-grocery",
+      "builtin-grocery",
+    ]);
     await click(button(dialog, "Move them to Target"));
-    const moves = opsOf(store, "set-store").slice(-2);
+    const moves = opsOf(store, "set-store");
     expect(moves.map((op) => op.storeId)).toEqual([TARGET, TARGET]);
     expect(store.getList().map((l) => store.storeIdOfItem(l.itemId))).toEqual([TARGET, TARGET]);
     expect(items()).toEqual([]);
     expect(store.getSnapshot().marks).toHaveLength(0);
     expect(m.el.querySelectorAll("main section h2")).toHaveLength(0);
+  });
+
+  it("shows no Move button when the owning built-in store has been removed, and says to use another name", async () => {
+    const { items } = await openNotices((s) => {
+      filedUnderRefused(s);
+      s.removeStore(TARGET);
+    });
+    expect(items()[0]).toMatchObject({
+      reason: "There is already a store called Target. Use another name.",
+      buttons: ["Dismiss"],
+    });
+  });
+
+  it("shows no Move button when the owning custom store has been removed", async () => {
+    const { items } = await openNotices((s) => {
+      const hardware = s.addStore("Hardware");
+      filedUnderRefused(s, hardware.storeId);
+      s.removeStore(hardware.storeId);
+    });
+    expect(items()[0]?.buttons).toEqual(["Dismiss"]);
+  });
+
+  it("names the owner by its new name after a rename, and moves the lines there", async () => {
+    const { store, items, dialog } = await openNotices((s) => {
+      filedUnderRefused(s);
+      s.renameStore(TARGET, "Supermarket");
+    });
+    expect(items()[0]?.buttons).toEqual(["Move them to Supermarket", "Dismiss"]);
+    await click(button(dialog, "Move them to Supermarket"));
+    expect(opsOf(store, "set-store").map((op) => op.storeId)).toEqual([TARGET, TARGET]);
+  });
+
+  it("leaves alone an item that has been moved elsewhere since", async () => {
+    const { store, dialog, items } = await openNotices((s) => {
+      const { nails } = filedUnderRefused(s);
+      s.setItemStore(nails, DRUGSTORE);
+    });
+    expect(items()[0]?.buttons).toEqual(["Move them to Target", "Dismiss"]);
+    await click(button(dialog, "Move them to Target"));
+    const targetMoves = opsOf(store, "set-store").filter((op) => op.storeId === TARGET);
+    expect(targetMoves).toHaveLength(1);
+    expect(store.getList().map((l) => [l.name, store.storeIdOfItem(l.itemId)])).toEqual([
+      ["Screws", TARGET],
+      ["Nails", DRUGSTORE],
+    ]);
+  });
+
+  it("with nothing left to move the notice has no Move button", async () => {
+    const { items } = await openNotices((s) => {
+      const { screws, nails } = filedUnderRefused(s);
+      s.setItemStore(screws, DRUGSTORE);
+      s.setItemStore(nails, DRUGSTORE);
+    });
+    expect(items()[0]?.buttons).toEqual(["Dismiss"]);
+  });
+
+  it("a tap on a notice that is gone drops it quietly and never throws", async () => {
+    const { store, dialog, items } = await openNotices((s) => void filedUnderRefused(s));
+    const [notice] = store.getSnapshot().marks;
+    const opId = notice?.mark.opId as string;
+    expect(() => store.moveItemsToOwnerStore("no-such-notice")).toThrow(StoreError);
+    vi.spyOn(store, "moveItemsToOwnerStore").mockImplementation(() => {
+      store.dismissMark(opId); // the notice went while the tap was on its way
+      throw new StoreError("invalid");
+    });
+    await click(button(dialog, "Move them to Target"));
+    expect(items()).toEqual([]);
   });
 
   it("describeMark names the store that already holds the name", async () => {
@@ -319,5 +410,166 @@ describe("changes the server did not apply", () => {
       ownerName: "Target",
     });
     expect(store.describeMark(notice?.mark as Mark).ownerName).toBe("Target");
+  });
+});
+
+// ---------------------------------------------------------------- Back, Escape, focus, status
+
+const pressEscape = async (dialog: HTMLElement): Promise<boolean> => {
+  const event = new Event("cancel", { bubbles: false, cancelable: true });
+  await act(async () => void dialog.dispatchEvent(event));
+  return event.defaultPrevented;
+};
+const popstate = async () => {
+  await act(async () => void window.dispatchEvent(new PopStateEvent("popstate")));
+};
+const settingsOpen = (root: ParentNode) =>
+  (settings(root) as HTMLDialogElement).hasAttribute("open");
+const storesRow = (dialog: HTMLElement) => button(dialog, /^Stores: \d+$/);
+const storesView = (dialog: HTMLElement) =>
+  [...dialog.querySelectorAll("h3")].find((h) => h.textContent === "Stores");
+
+describe("Back and Escape inside Settings → Stores", () => {
+  it("Escape leaves the Stores view first (focus on its row), then closes settings", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    expect(await pressEscape(dialog)).toBe(true); // the sheet stays open
+    expect(settingsOpen(m.el)).toBe(true);
+    expect(storesView(dialog)).toBeUndefined();
+    expect(document.activeElement).toBe(storesRow(dialog));
+    expect(await pressEscape(dialog)).toBe(false); // the browser closes it now
+  });
+
+  it("Back (popstate) does the same and puts the sheet's history entry back while it stays", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    const push = vi.spyOn(history, "pushState");
+    const depth = history.length;
+    await popstate();
+    expect(settingsOpen(m.el)).toBe(true);
+    expect(storesView(dialog)).toBeUndefined();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(history.length).toBe(depth + 1); // happy-dom does not consume the entry a real Back does
+    await popstate();
+    expect(push).toHaveBeenCalledTimes(1); // the second Back closes: no entry put back
+    expect(settingsOpen(m.el)).toBe(false);
+  });
+
+  it("an open rename form or remove question is cancelled before the view is left", async () => {
+    const { m, store } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("form input[value='Target']")).toBeNull();
+    expect(document.activeElement).toBe(button(dialog, "Rename Target"));
+    expect(storesView(dialog)).toBeDefined();
+
+    await click(button(dialog, "Remove Target"));
+    await popstate();
+    expect(dialog.querySelector("[role=alert]")).toBeNull();
+    expect(document.activeElement).toBe(button(dialog, "Remove Target"));
+    expect(storesView(dialog)).toBeDefined();
+    expect(opsOf(store, "store-remove")).toHaveLength(0);
+
+    await popstate();
+    expect(storesView(dialog)).toBeUndefined();
+    expect(settingsOpen(m.el)).toBe(true);
+  });
+});
+
+describe("Stores view focus and status", () => {
+  it("entering the view focuses its heading", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    expect(document.activeElement).toBe(storesView(dialog));
+  });
+
+  it("rename focuses the field; Save and Cancel return focus to that row's Rename button", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Rename Target"));
+    expect(document.activeElement).toBe(dialog.querySelector("form input"));
+    await click(button(dialog, "Cancel"));
+    expect(document.activeElement).toBe(button(dialog, "Rename Target"));
+    await click(button(dialog, "Rename Target"));
+    await type(dialog.querySelector("form input"), "Supermarket");
+    await click(button(dialog, "Save"));
+    expect(document.activeElement).toBe(button(dialog, "Rename Supermarket"));
+  });
+
+  it("the remove question focuses Cancel; Cancel returns to Remove; a removal focuses the add field", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    await click(button(dialog, "Remove Target"));
+    const ask = dialog.querySelector("[role=alert]") as HTMLElement;
+    expect(document.activeElement).toBe(button(ask, "Cancel"));
+    await click(button(ask, "Cancel"));
+    expect(document.activeElement).toBe(button(dialog, "Remove Target"));
+    await click(button(dialog, "Remove Target"));
+    await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Remove"));
+    expect(document.activeElement).toBe(dialog.getElementsByTagName("input")[0]);
+    expect((document.activeElement as HTMLInputElement).labels?.[0]?.textContent).toBe(
+      "Add a store",
+    );
+  });
+
+  it("says what happened in a polite status line", async () => {
+    const { m } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    const said = () =>
+      [...dialog.querySelectorAll("[role=status][aria-live=polite]")]
+        .map((el) => el.textContent)
+        .join("|");
+    await type(dialog.querySelector("form input"), "Hardware");
+    await click(button(dialog, "Add store"));
+    expect(said()).toContain("Added Hardware.");
+    await click(button(dialog, "Rename Hardware"));
+    await type(dialog.querySelector("form input"), "Tools");
+    await click(button(dialog, "Save"));
+    expect(said()).toContain("Renamed to Tools.");
+    await click(button(dialog, "Remove Tools"));
+    await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Remove"));
+    expect(said()).toContain("Removed Tools.");
+  });
+
+  it("a failed removal is reported inside the question, not above the add field", async () => {
+    const { m, store } = await renderList(() => undefined);
+    const dialog = await openStores(m);
+    vi.spyOn(store, "removeStore").mockImplementation(() => {
+      throw new StoreError("commit-failed");
+    });
+    await click(button(dialog, "Remove Target"));
+    const ask = dialog.querySelector("[role=alert]") as HTMLElement;
+    await click(button(ask, "Remove"));
+    expect(dialog.querySelectorAll("[role=alert]")).toHaveLength(1);
+    expect(ask.textContent).toContain("Couldn't save that. Try again.");
+  });
+
+  it("a long unbroken store name shows in the list, the question, the status and a notice", async () => {
+    const long = "W".repeat(40);
+    const { m } = await renderList((s) => {
+      s.addStore(long);
+    });
+    const dialog = await openStores(m);
+    const row = [...dialog.querySelectorAll("li p[dir=auto]")].find((p) => p.textContent === long);
+    expect(row).toBeDefined();
+    await click(button(dialog, `Remove ${long}`));
+    const ask = dialog.querySelector("[role=alert]") as HTMLElement;
+    expect(ask.querySelector("bdi")?.textContent).toBe(long);
+    await click(button(ask, "Remove"));
+    expect(text(dialog)).toContain(`Removed ${long}.`);
+    expect([...dialog.querySelectorAll("bdi")].some((el) => el.textContent === long)).toBe(true);
+  });
+
+  it("long names in a notice sit in their own element, with the buttons below", async () => {
+    const long = "W".repeat(40);
+    const { items, dialog } = await openNotices((s) => {
+      s.addStore(long);
+      refuse(s, "store-add", taken(TARGET));
+    });
+    const li = dialog.querySelector("section[aria-labelledby='unsaved-heading'] li") as HTMLElement;
+    expect([...li.querySelectorAll("bdi")].map((b) => b.textContent)).toContain(long);
+    expect(li.lastElementChild?.querySelector("button")?.textContent).toBe("Dismiss");
+    expect(items()).toHaveLength(1);
   });
 });

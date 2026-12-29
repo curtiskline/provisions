@@ -306,11 +306,16 @@ export async function signIn(page: Page, email: string): Promise<void> {
 }
 
 // The sign-in route allows 10 requests a minute per client, so a run cannot sign every phone in
-// through the screen. Session cookies are kept per address and reused by later phones. Playwright
-// runs these specs with one worker (see `workers: 1` in playwright.config.ts), so one process
-// holds this cache for the whole run. Only cookies are reused: every context still starts with
-// empty storage and must sync its list.
+// through the screen. Session cookies are kept per address and reused by later phones. With
+// `workers: 1` (playwright.config.ts) the specs run one after another in one worker process, which
+// holds this cache. A retry in CI restarts the worker and empties it, which only costs sign-ins.
+// Only cookies are reused: every context still starts with empty storage and must sync its list.
 const sessionCookies = new Map<string, Cookie[]>();
+
+/** Keeps a context's session as the one later phones of this address start from. */
+export async function rememberSession(context: BrowserContext, email: string): Promise<void> {
+  sessionCookies.set(email, await context.cookies());
+}
 
 export interface PhoneOptions {
   /** Sign in through the real screen even when a session is cached (and cache the new one). */
@@ -342,7 +347,7 @@ export async function newPhone(
     await signIn(page, email);
     await expect(list.addLink()).toBeVisible();
     // Only the first phone of an address in a test keeps the session: two phones never share one.
-    if (!options.skipCache) sessionCookies.set(email, await context.cookies());
+    if (!options.skipCache) await rememberSession(context, email);
   }
   return { email, context, page, list, guard };
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { MAX_NAME_LENGTH, MAX_NOTE_LENGTH } from "../../shared/normalize.ts";
 import { DEFAULT_STORE_ID } from "../../shared/stores.ts";
 import type { OpenLine } from "../../shared/views.ts";
@@ -7,7 +7,15 @@ import { StoreError } from "../data/store.ts";
 import { Button } from "../ui/Button.tsx";
 import { Sheet } from "../ui/Sheet.tsx";
 import { TextField } from "../ui/TextField.tsx";
-import { StorePicker, StoreRow, useItemStore, useReturnFocus } from "./StorePicker.tsx";
+import {
+  type BackRef,
+  StorePicker,
+  StoreRow,
+  useInnerBack,
+  useItemStore,
+  useReturnFocus,
+} from "./StorePicker.tsx";
+import { SAVE_FAILED } from "./storeForms.ts";
 
 export interface LineEditSheetProps {
   /** The line being edited, exactly as the row drew it; null when closed. */
@@ -26,10 +34,12 @@ function EditForm({
   line,
   onClose,
   onApplied,
+  backRef,
 }: {
   line: OpenLine;
   onClose(): void;
   onApplied(): void;
+  backRef: BackRef;
 }) {
   const store = useStore();
   const [name, setName] = useState(line.name);
@@ -41,6 +51,12 @@ function EditForm({
   const [picking, setPicking] = useState(false);
   const { stores, current } = useItemStore(line.itemId);
   const rowRef = useReturnFocus<HTMLButtonElement>(picking);
+  // Back and Escape close the picker first; the typed name and note stay where they were.
+  useInnerBack(backRef, () => {
+    if (!picking) return false;
+    setPicking(false);
+    return true;
+  });
 
   const done = () => {
     onApplied();
@@ -124,7 +140,7 @@ function EditForm({
       store.addStore(storeName, { itemId: line.itemId });
     } catch (error) {
       if (!(error instanceof StoreError)) throw error;
-      return "Couldn't save that. Try again.";
+      return SAVE_FAILED;
     }
     onApplied();
     setPicking(false);
@@ -194,9 +210,17 @@ function EditForm({
 
 /** Name, note, urgent and remove for one open line. */
 export function LineEditSheet({ line, onClose, onApplied }: LineEditSheetProps) {
+  const backRef: BackRef = useRef(null);
   return (
-    <Sheet open={line !== null} onClose={onClose} title="Edit item">
-      {line !== null ? <EditForm line={line} onClose={onClose} onApplied={onApplied} /> : null}
+    <Sheet
+      open={line !== null}
+      onClose={onClose}
+      title="Edit item"
+      onBack={() => backRef.current?.() ?? false}
+    >
+      {line !== null ? (
+        <EditForm line={line} onClose={onClose} onApplied={onApplied} backRef={backRef} />
+      ) : null}
     </Sheet>
   );
 }

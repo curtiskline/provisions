@@ -1,6 +1,6 @@
 // What every screen can reach: the store and sync engine (through the session), the update state
 // and the install prompt, plus small hooks that subscribe to them.
-import { createContext, type ReactNode, useContext, useMemo, useSyncExternalStore } from "react";
+import { createContext, type ReactNode, useContext, useSyncExternalStore } from "react";
 import type { LiveStore } from "../shared/stores.ts";
 import type { AuthClient } from "./auth/client.ts";
 import type { KeyValue } from "./auth/pending.ts";
@@ -81,12 +81,12 @@ export function useInstallAvailable(): boolean {
 }
 
 /**
- * The household's stores, default first. The same array until the data changes, so a component can
- * pass it down or depend on it without recomputing.
+ * The household's stores, default first, from the store's current data (the same view
+ * `storeIdOfItem` reads, not the disk-confirmed one, so the two never disagree). The same array
+ * until the data changes, so a component can pass it down or depend on it without recomputing.
  */
 export function useLiveStores(): readonly LiveStore[] {
   const store = useStore();
-  const { dataVersion } = useStoreSnapshot();
-  // biome-ignore lint/correctness/useExhaustiveDependencies: dataVersion is the trigger
-  return useMemo(() => store.getLiveStores(), [store, dataVersion]);
+  useStoreSnapshot(); // re-render on every change
+  return store.getLiveStores();
 }

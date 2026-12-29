@@ -1,5 +1,4 @@
-import { useState } from "react";
-import { MAX_LIVE_STORES } from "../../shared/limits.ts";
+import { type ReactNode, useRef, useState } from "react";
 import {
   useEngineSnapshot,
   useInstallAvailable,
@@ -12,18 +11,21 @@ import {
   useUpdateState,
 } from "../app-context.tsx";
 import { StatusChip } from "../components/StatusChip.tsx";
-import { useReturnFocus } from "../components/StorePicker.tsx";
+import { type BackRef, useReturnFocus } from "../components/StorePicker.tsx";
 import { StoresSettings } from "../components/StoresSettings.tsx";
+import { STORE_LIMIT, USE_ANOTHER_NAME } from "../components/storeForms.ts";
 import { APP_NAME, APP_VERSION } from "../config.ts";
-import type { MarkNotice } from "../data/store.ts";
+import { type MarkNotice, StoreError } from "../data/store.ts";
 import { Button } from "../ui/Button.tsx";
 import { SettingsIcon } from "../ui/icons.tsx";
 import { Sheet } from "../ui/Sheet.tsx";
 
+const bdi = (text: string) => <bdi>{text}</bdi>;
+
 /** What a change that could not be saved was trying to do, as a plain sentence start. */
-function actionText(notice: MarkNotice): string {
+function actionText(notice: MarkNotice): ReactNode {
   const name = notice.itemName ?? "an item";
-  const store = notice.storeName ?? "a store";
+  const store = bdi(notice.storeName ?? "a store");
   switch (notice.mark.op.type) {
     case "add":
       return `Add ${name}`;
@@ -42,27 +44,44 @@ function actionText(notice: MarkNotice): string {
     case "dont-suggest":
       return `Stop suggesting ${name}`;
     case "set-store":
-      return `Move ${name} to ${notice.storeName ?? "another store"}`;
+      return (
+        <>
+          Move {name} to {bdi(notice.storeName ?? "another store")}
+        </>
+      );
     case "store-add":
-      return `Add the store ${store}`;
+      return <>Add the store {store}</>;
     case "store-rename":
-      return `Rename the store ${store} to ${notice.requestedName ?? "a new name"}`;
+      return (
+        <>
+          Rename the store {store} to {bdi(notice.requestedName ?? "a new name")}
+        </>
+      );
     case "store-remove":
-      return `Remove the store ${store}`;
+      return <>Remove the store {store}</>;
   }
 }
 
-function reasonText(notice: MarkNotice): string {
+/** The "Move them to" button shows only for a refused new store whose owner is live. */
+const canMove = (notice: MarkNotice): boolean =>
+  notice.movableItemIds.length > 0 && notice.ownerStoreLive && notice.ownerName !== null;
+
+function reasonText(notice: MarkNotice): ReactNode {
   const { mark } = notice;
   if (mark.outcome !== "not-applied") return "The server could not apply this change.";
   // Marks saved before store names were checked have no reason: they are item names.
   if (!("reason" in mark)) return `The name ${notice.ownerName ?? "you chose"} was already in use.`;
   if (mark.reason === "store-name-taken") {
-    return `There is already a store called ${notice.ownerName ?? notice.requestedName ?? "that"}.`;
+    return (
+      <>
+        There is already a store called {bdi(notice.ownerName ?? notice.requestedName ?? "that")}.
+        {canMove(notice) ? "" : ` ${USE_ANOTHER_NAME}`}
+      </>
+    );
   }
   return mark.limit === "rows"
-    ? "This list has added and removed too many stores to add another."
-    : `You have ${MAX_LIVE_STORES} stores, the most allowed.`;
+    ? "This list has had too many different stores over time to add another. Rename a store you no longer use instead."
+    : STORE_LIMIT;
 }
 
 /** The header button that opens settings. Self-contained: it owns the sheet. */
@@ -97,6 +116,29 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   const [confirming, setConfirming] = useState(false);
   const [viewing, setViewing] = useState<"settings" | "stores">("settings");
   const storesRow = useReturnFocus<HTMLButtonElement>(viewing === "stores");
+  const storesBack: BackRef = useRef(null);
+
+  // Back and Escape leave the Stores view (after an open rename or confirmation inside it) before
+  // they close settings.
+  const back = (): boolean => {
+    if (viewing !== "stores") return false;
+    if (!storesBack.current?.()) setViewing("settings");
+    return true;
+  };
+
+  // Drops the notice quietly when it cannot be acted on any more (gone, or nothing left to move).
+  const move = (opId: string) => {
+    try {
+      store.moveItemsToOwnerStore(opId);
+    } catch (error) {
+      if (!(error instanceof StoreError)) throw error;
+      try {
+        store.dismissMark(opId);
+      } catch (again) {
+        if (!(again instanceof StoreError)) throw again;
+      }
+    }
+  };
 
   const close = () => {
     setConfirming(false);
@@ -105,8 +147,10 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   };
 
   return (
-    <Sheet open={open} onClose={close} title="Settings">
-      {viewing === "stores" ? <StoresSettings onBack={() => setViewing("settings")} /> : null}
+    <Sheet open={open} onClose={close} title="Settings" onBack={back}>
+      {viewing === "stores" ? (
+        <StoresSettings onBack={() => setViewing("settings")} backRef={storesBack} />
+      ) : null}
       <div hidden={viewing === "stores"} className="contents">
         <dl className="flex flex-col gap-3">
           <div>
@@ -145,19 +189,16 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
               {marks.map((notice) => (
                 <li
                   key={notice.mark.opId}
-                  className="flex items-center gap-3 rounded-xl border border-border p-3"
+                  className="flex flex-col gap-3 rounded-xl border border-border p-3"
                 >
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0">
                     <p className="break-words">{actionText(notice)}</p>
-                    <p className="text-sm text-muted">{reasonText(notice)}</p>
+                    <p className="text-sm break-words text-muted">{reasonText(notice)}</p>
                   </div>
-                  <div className="flex shrink-0 flex-col gap-2">
-                    {notice.movableItemIds.length > 0 && notice.ownerName !== null ? (
-                      <Button
-                        variant="secondary"
-                        onClick={() => store.moveItemsToOwnerStore(notice.mark.opId)}
-                      >
-                        Move them to {notice.ownerName}
+                  <div className="flex flex-wrap gap-2">
+                    {canMove(notice) ? (
+                      <Button variant="secondary" onClick={() => move(notice.mark.opId)}>
+                        Move them to {bdi(notice.ownerName ?? "")}
                       </Button>
                     ) : null}
                     <Button variant="secondary" onClick={() => store.dismissMark(notice.mark.opId)}>

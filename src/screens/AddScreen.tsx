@@ -17,6 +17,7 @@ import { PasteReviewSheet } from "../components/PasteReviewSheet.tsx";
 import { SearchBox, SearchResults } from "../components/SearchBox.tsx";
 import { StatusChip } from "../components/StatusChip.tsx";
 import { StorePicker } from "../components/StorePicker.tsx";
+import { SAVE_FAILED } from "../components/storeForms.ts";
 import { useTapGuard } from "../components/tapGuard.ts";
 import { goBack } from "../router.tsx";
 import { Button } from "../ui/Button.tsx";
@@ -330,10 +331,12 @@ export function AddScreen() {
               type="button"
               aria-label={`Store: ${newItemStore.name}`}
               onClick={() => setChoosingStore(true)}
-              className="inline-flex min-h-12 items-center gap-1 rounded-xl px-3 text-sm"
+              className="inline-flex min-h-12 max-w-full items-center gap-1 rounded-xl px-3 text-left text-sm"
             >
               <span className="text-muted">Store:</span>
-              <span className="font-medium text-accent">{newItemStore.name}</span>
+              <span dir="auto" className="min-w-0 break-words font-medium text-accent">
+                {newItemStore.name}
+              </span>
             </button>
           ) : undefined
         }
@@ -444,7 +447,7 @@ export function AddScreen() {
             try {
               setWantedStore(store.addStore(name).storeId);
             } catch {
-              return "Couldn't save that. Try again.";
+              return SAVE_FAILED;
             }
             setChoosingStore(false);
             return null;

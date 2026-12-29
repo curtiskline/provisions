@@ -7,6 +7,7 @@ import type { OpenLine } from "../../shared/views.ts";
 import type { LocalStore } from "../../src/data/store.ts";
 import { dialogOf, type Opened, openAdd, paste, searchInput } from "./add-helpers.tsx";
 import { button, cleanupMounted, click, settle, text, type } from "./app-helpers.tsx";
+import { gatedDisk } from "./helpers.ts";
 import {
   editButton,
   editDialog,
@@ -54,12 +55,25 @@ describe("the list's sections", () => {
     expect(rowNames(m.el)).toEqual(["Milk", "Aspirin", "Paper towels"]);
   });
 
-  it("titles are real headings in the app's quiet label style", async () => {
+  it("titles are level-2 headings that label their sections", async () => {
     const { m } = await renderList(threeStores);
-    const heading = m.el.querySelector("main section h2") as HTMLElement;
-    expect(heading.className).toContain("text-muted");
-    expect(heading.className).toContain("uppercase");
-    expect(heading.closest("section")?.getAttribute("aria-labelledby")).toBe(heading.id);
+    const headings = [...m.el.querySelectorAll("section h2")];
+    expect(headings.map((h) => h.tagName)).toEqual(["H2", "H2", "H2"]);
+    for (const heading of headings) {
+      const region = heading.closest("section") as HTMLElement;
+      expect(region.getAttribute("aria-labelledby")).toBe(heading.id);
+      expect(region.querySelector(`#${heading.id}`)).toBe(heading);
+    }
+  });
+
+  it("a 40-character unbroken store name shows whole as a title", async () => {
+    const long = "W".repeat(40);
+    const { m } = await renderList((s) => {
+      s.addText("Milk");
+      const made = s.addStore(long);
+      s.addText("Screws", { storeId: made.storeId });
+    });
+    expect(sectionTitles(m.el)).toEqual(["Grocery Store", long]);
   });
 
   it("has no titles at all when every open line is in one store, and looks as it always did", async () => {
@@ -119,6 +133,51 @@ describe("the list's sections", () => {
   });
 });
 
+const field = (root: ParentNode, label: string) =>
+  [...root.querySelectorAll("label")].find((l) => l.textContent === label)
+    ?.control as HTMLInputElement | null;
+
+const pressEscape = async (dialog: HTMLElement): Promise<boolean> => {
+  const event = new Event("cancel", { cancelable: true });
+  await act(async () => void dialog.dispatchEvent(event));
+  return event.defaultPrevented;
+};
+const popstate = async () => {
+  await act(async () => void window.dispatchEvent(new PopStateEvent("popstate")));
+};
+
+/** What the browser would focus next with Tab: visible, enabled controls in document order. */
+function tabbable(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>("dialog[open] button, dialog[open] input")]
+    .filter((el) => !el.closest("[hidden]") && !(el as HTMLButtonElement).disabled)
+    .filter((el) => el.tabIndex >= 0);
+}
+
+/**
+ * A key as the browser handles it for a focused control: Tab and Shift-Tab move focus in
+ * document order; Enter (on keydown) and Space (on keyup) activate a button. happy-dom has no
+ * default actions for keys, so this stands in for them; the key events themselves are real.
+ */
+async function press(key: string, init: KeyboardEventInit = {}): Promise<void> {
+  const target = document.activeElement as HTMLElement;
+  await act(async () => {
+    const down = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(down);
+    if (key === "Tab" && !down.defaultPrevented) {
+      const order = tabbable();
+      const at = order.indexOf(target);
+      order[(at + (init.shiftKey ? -1 : 1) + order.length) % order.length]?.focus();
+    }
+    if (key === "Enter" && !down.defaultPrevented && target instanceof HTMLButtonElement) {
+      target.click();
+    }
+    const up = new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(up);
+    if (key === " " && !up.defaultPrevented && target instanceof HTMLButtonElement) target.click();
+  });
+  await settle(3);
+}
+
 const openEditor = async (m: { el: HTMLElement }, name: string) => {
   await click(editButton(m.el, name));
   const dialog = editDialog(m.el);
@@ -161,17 +220,83 @@ describe("choosing a store for a line", () => {
     expect(opsOf(store, "set-store")).toHaveLength(0);
   });
 
-  it("works by keyboard: focus starts on the current store and returns to the row", async () => {
-    const { m } = await renderList(threeStores);
+  it("works by keyboard: Tab order, Enter and Space choose, focus starts on the current store and returns", async () => {
+    const { m, store } = await renderList(threeStores);
     const dialog = await openEditor(m, "Aspirin");
-    const row = button(dialog, "Store: Drugstore");
-    await click(row);
-    expect((document.activeElement as HTMLElement).textContent).toBe("Drugstore");
-    // The choices are plain buttons in a labelled list, so Tab and Enter reach them.
+    await click(button(dialog, "Store: Drugstore"));
+    expect(document.activeElement?.textContent).toBe("Drugstore");
     expect(dialog.querySelector("ul[aria-label='Stores']")).not.toBeNull();
-    await click(button(dialog, "Target"));
+    // Tab moves on to Target (the next store in the list); Enter chooses it.
+    await press("Tab");
+    expect(document.activeElement?.textContent).toBe("Target");
+    await press("Enter");
+    expect(opsOf(store, "set-store").at(-1)).toMatchObject({ storeId: TARGET });
     await settle();
     expect(document.activeElement).toBe(button(dialog, "Store: Target"));
+    // Open again with Space on the row; shift-Tab goes back up and Space chooses.
+    await press(" ");
+    expect(document.activeElement?.textContent).toBe("Target");
+    await press("Tab", { shiftKey: true });
+    await press("Tab", { shiftKey: true });
+    expect(document.activeElement?.textContent).toBe("Grocery Store");
+    await press(" ");
+    expect(opsOf(store, "set-store").at(-1)).toMatchObject({ storeId: "builtin-grocery" });
+  });
+
+  it("marks the chosen store as pressed, by role and state", async () => {
+    const { m } = await renderList(threeStores);
+    const dialog = await openEditor(m, "Aspirin");
+    await click(button(dialog, "Store: Drugstore"));
+    const pressed = [...dialog.querySelectorAll("ul[aria-label='Stores'] button")].map(
+      (b) => `${b.textContent}:${b.getAttribute("aria-pressed")}`,
+    );
+    expect(pressed).toEqual(["Grocery Store:false", "Drugstore:true", "Target:false"]);
+  });
+
+  it("Escape and Back close the picker, not the sheet, and typed text survives to Save", async () => {
+    const { m } = await renderList(threeStores);
+    const dialog = await openEditor(m, "Aspirin");
+    await type(field(dialog, "Item name"), "Aspirin tablets");
+    await type(field(dialog, "Note"), "the blue box");
+    await click(button(dialog, "Store: Drugstore"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(button(dialog, "Store: Drugstore")).not.toBeNull();
+    expect(document.activeElement).toBe(button(dialog, "Store: Drugstore"));
+    expect(editDialog(m.el)?.hasAttribute("open")).toBe(true);
+    // Back does the same.
+    await click(button(dialog, "Store: Drugstore"));
+    const push = vi.spyOn(history, "pushState");
+    await popstate();
+    expect(editDialog(m.el)?.hasAttribute("open")).toBe(true);
+    expect(dialog.querySelector("ul[aria-label='Stores']")).toBeNull();
+    expect(push).toHaveBeenCalledTimes(1);
+    // The next one closes the sheet.
+    expect(await pressEscape(dialog)).toBe(false);
+    await popstate();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(editDialog(m.el)?.hasAttribute("open")).toBe(false);
+  });
+
+  it("what was typed is still there to Save after opening the picker and going Back", async () => {
+    const { m, store } = await renderList(threeStores);
+    const dialog = await openEditor(m, "Aspirin");
+    await type(field(dialog, "Item name"), "Aspirin tablets");
+    await type(field(dialog, "Note"), "the blue box");
+    await click(button(dialog, "Store: Drugstore"));
+    await popstate();
+    expect(field(dialog, "Item name")?.value).toBe("Aspirin tablets");
+    expect(field(dialog, "Note")?.value).toBe("the blue box");
+    await click(button(dialog, "Save"));
+    const add = store
+      .getQueue()
+      .filter((op) => op.type === "add")
+      .at(-1) as AddOp;
+    expect(add).toMatchObject({ name: "Aspirin tablets", note: "the blue box" });
+    // The new item stays in the store the line was in.
+    expect(opsOf(store, "set-store").at(-1)).toMatchObject({
+      itemId: add.itemId,
+      storeId: DRUGSTORE,
+    });
   });
 
   it("Cancel closes the picker without a change and returns focus to the row", async () => {
@@ -209,7 +334,7 @@ describe("choosing a store for a line", () => {
     ["", "Enter a name."],
     ["!!!", "Use at least one letter or number."],
     ["x".repeat(41), "Keep the name to 40 characters or fewer."],
-    [" TARGET ", "A store with that name already exists."],
+    [" TARGET ", "A store with that name already exists. Choose another name."],
   ])("refuses the new store name %j at once and queues nothing", async (typed, message) => {
     const { m, store } = await renderList(threeStores);
     const before = store.getQueue().length;
@@ -219,6 +344,10 @@ describe("choosing a store for a line", () => {
     await type(dialog.querySelector("input"), typed);
     await click(button(dialog, "Save store"));
     expect(text(dialog)).toContain(message);
+    const input = dialog.querySelector("input") as HTMLInputElement;
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const described = document.getElementById(input.getAttribute("aria-describedby") ?? "");
+    expect(described?.textContent).toBe(message);
     expect(store.getQueue()).toHaveLength(before);
   });
 
@@ -409,5 +538,63 @@ describe("choosing a store for an item from its details", () => {
     await click(button(dialog, "Save store"));
     expect(button(dialog, "Store: Corner shop")).not.toBeNull();
     expect(o.store.getQueue().map((op) => op.type)).toEqual(["store-add", "set-store"]);
+  });
+});
+
+describe("the Add screen right after a store is made", () => {
+  it("files a new item under the new store even while the disk write is still pending", async () => {
+    const gate = gatedDisk();
+    const o = await openAdd(REGULARS, true, { openDisk: gate.open });
+    await typeIn(o, "Screws");
+    await click(button(o.m.el, "Store: Grocery Store"));
+    const dialog = dialogOf(o.m.el) as HTMLElement;
+    gate.holding = true; // from here nothing reaches the disk until released
+    await click(button(dialog, "New store…"));
+    await type(dialog.querySelector("input"), "Hardware");
+    await click(button(dialog, "Save store"));
+    // The selector already shows the new store, and the add carries its ID.
+    expect(button(o.m.el, "Store: Hardware")).not.toBeNull();
+    await click(addButton(o.m.el, "Screws"));
+    const made = o.store.getQueue().find((op) => op.type === "store-add") as StoreAddOp;
+    const add = o.store.getQueue().find((op) => op.type === "add") as AddOp;
+    expect(add.storeId).toBe(made.storeId);
+    expect(gate.pending()).toBeGreaterThan(0);
+    gate.holding = false;
+    while (gate.pending() > 0) gate.releaseOne();
+    await settle();
+  });
+
+  it("shows a long unbroken store name whole on the selector", async () => {
+    const long = "W".repeat(40);
+    const o = await openAdd(REGULARS);
+    await act(async () => void o.store.addStore(long));
+    await settle();
+    await typeIn(o, "Screws");
+    await click(button(o.m.el, "Store: Grocery Store"));
+    await click(button(dialogOf(o.m.el) as HTMLElement, long));
+    expect(button(o.m.el, `Store: ${long}`)?.textContent).toBe(`Store:${long}`);
+  });
+});
+
+describe("Back and Escape in an item's details", () => {
+  it("close the picker first, then the sheet, and leave the typed name alone", async () => {
+    const o = await openAdd(REGULARS);
+    await click(button(o.m.el, "Details for Milk"));
+    const dialog = dialogOf(o.m.el) as HTMLElement;
+    await type(field(dialog, "Name"), "Whole milk");
+    await click(button(dialog, "Store: Grocery Store"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialogOf(o.m.el)).toBe(dialog);
+    expect(document.activeElement).toBe(button(dialog, "Store: Grocery Store"));
+    expect(field(dialog, "Name")?.value).toBe("Whole milk");
+    await click(button(dialog, "Store: Grocery Store"));
+    const push = vi.spyOn(history, "pushState");
+    await popstate();
+    expect(dialogOf(o.m.el)).toBe(dialog);
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(await pressEscape(dialog)).toBe(false);
+    await popstate();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(dialogOf(o.m.el)).toBeNull();
   });
 });

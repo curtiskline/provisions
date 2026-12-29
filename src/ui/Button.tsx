@@ -1,13 +1,15 @@
 import type { ButtonHTMLAttributes } from "react";
 import { SpinnerIcon } from "./icons.tsx";
 
-export type ButtonVariant = "primary" | "secondary" | "quiet" | "danger";
+export type ButtonVariant = "primary" | "secondary" | "quiet" | "danger" | "quietDanger";
 
 const VARIANTS: Record<ButtonVariant, string> = {
   primary: "bg-accent text-accent-contrast",
   secondary: "border border-border bg-surface text-text",
   quiet: "text-accent",
   danger: "bg-danger text-background",
+  // A destructive action that is not the point of the screen: outlined, in the danger colour.
+  quietDanger: "border border-border bg-surface text-danger",
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
