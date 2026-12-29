@@ -3453,25 +3453,29 @@ describe("the household restore-to command", () => {
   const UNDO = "0000007c-0000b26f-00001539-1d4f98cc48c4ec6dd63ffeb4ce4cc4a7";
   // The fake clock reads 2026-12-24T10:20:30Z.
   const THEN = "2026-12-24T07:08:30Z"; // 3 hours 12 minutes before
-  const CHECK = { checked: 12, violations: 0, counts: {} };
-  const restored =
-    (extra: Record<string, unknown> = {}) =>
-    (call: Call): Answer =>
-      call.path === "/api/admin/household/restore-to"
-        ? {
-            body: {
-              household: "household",
-              target: TARGET,
-              undo: UNDO,
-              epoch: "new-epoch",
-              check: CHECK,
-              ...extra,
-            },
-          }
-        : {};
-  const sentRestore = (calls: Call[]) =>
-    calls.filter((c) => c.path === "/api/admin/household/restore-to");
+  const RESTORE = "/api/admin/household/restore-to";
+  const baseServer = serverFor();
+  const CLEAN = { phase: "items", checked: 12, counts: {}, ids: {}, next: null };
+  /** The restore route answers as given; every other route is the fake deployment's. */
+  const server =
+    (answer: Answer | ((call: Call) => Answer), check: Answer = { body: CLEAN }) =>
+    (call: Call, n: number): Answer | Promise<Answer> => {
+      if (call.path === RESTORE) return typeof answer === "function" ? answer(call) : answer;
+      if (call.path === "/api/admin/check") return check;
+      return baseServer(call, n);
+    };
+  const done = (extra: Record<string, unknown> = {}): Answer => ({
+    body: { household: "household", target: TARGET, undo: UNDO, epoch: "new-epoch", ...extra },
+  });
+  const restored = (extra: Record<string, unknown> = {}, check?: Answer) =>
+    server(done(extra), check);
+  const sentRestore = (calls: Call[]) => calls.filter((c) => c.path === RESTORE);
   const undoLine = `household restore-to --bookmark ${UNDO} --household household --yes`;
+  const incomplete = (failed: string, extra: Record<string, unknown> = {}): Answer => ({
+    status: 500,
+    body: { error: "restore_incomplete", failed, undo: UNDO, target: TARGET, ...extra },
+  });
+  const UNKNOWN = /may or may not have happened/;
 
   test("without --yes it shows what would happen, how long ago, the warning and the export advice, sends nothing to restore and exits 2", async () => {
     const result = await run(["household", "restore-to", THEN], { handler: restored() });
@@ -3486,7 +3490,7 @@ describe("the household restore-to command", () => {
     expect(result.calls.every((c) => c.path === "/api/admin/households")).toBe(true);
   });
 
-  test("with --yes it sends the time in UTC and the id as confirmation, once, scoped to the household, and prints the undo line", async () => {
+  test("with --yes it sends the time in UTC and the id as confirmation, once, scoped to the household, prints the UNDO line first, then runs the check", async () => {
     const result = await run(["household", "restore-to", "2026-12-24T00:08:30-07:00", "--yes"], {
       handler: restored(),
     });
@@ -3496,13 +3500,20 @@ describe("the household restore-to command", () => {
     expect(sent[0]?.body).toEqual({ time: "2026-12-24T07:08:30.000Z", confirm: "household" });
     expect(sent[0]?.query).toBe("?household=household");
     expect(result.out).toContain("Restored the household Home (household)");
-    expect(result.out).toContain("Checked 12 rows: no violations");
-    expect(result.out).toContain("UNDO:");
     expect(result.out).toContain(undoLine);
+    expect(result.out.indexOf("UNDO:")).toBeLessThan(result.out.indexOf("Checked 12 rows"));
+    expect(result.out).toContain("Checked 12 rows: no violations");
+    // The check ran as its own request, scoped to the same household, after the restore.
+    const paths = result.calls.map((c) => c.path);
+    expect(paths.indexOf("/api/admin/check")).toBeGreaterThan(paths.indexOf(RESTORE));
+    expect(result.calls.find((c) => c.path === "/api/admin/check")?.query).toBe(
+      "?household=household",
+    );
+    expect(result.out).toMatch(/Phones have been told/);
     expect(result.out).toMatch(/had not sent yet are kept/);
   });
 
-  test("a bookmark is sent as given, and the undo line is printed", async () => {
+  test("a bookmark is sent as given, and the undo line is printed; the preview says whose bookmark to use", async () => {
     const result = await run(["household", "restore-to", "--bookmark", TARGET, "--yes"], {
       handler: restored(),
     });
@@ -3514,14 +3525,34 @@ describe("the household restore-to command", () => {
     });
     expect(preview.code).toBe(2);
     expect(preview.out).toContain(`the saved point ${TARGET}`);
+    expect(preview.out).toMatch(/belongs to the household it was printed for/);
   });
 
-  test("the undo line carries --url when the operator gave one", async () => {
-    const result = await run(
+  test("the undo line single-quotes --url, and puts it on its own line when it holds a single quote", async () => {
+    const quoted = await run(
       ["household", "restore-to", THEN, "--yes", "--url", "https://other.example.com"],
       { handler: restored() },
     );
-    expect(result.out).toContain(`${undoLine} --url https://other.example.com`);
+    expect(quoted.out).toContain(`${undoLine} --url 'https://other.example.com'`);
+    const odd = await run(
+      ["household", "restore-to", THEN, "--yes", "--url", "http://localhost/'x"],
+      { handler: restored() },
+    );
+    // (The odd address is refused as a target before anything is sent, so nothing is printed.)
+    expect(odd.out).not.toContain("--url 'http://localhost/'x'");
+  });
+
+  test("an undo of an unusual shape is still printed, quoted, with a note; an unprintable one is not invented", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: restored({ undo: "weird.undo_value$1" }),
+    });
+    expect(result.out).toContain("--bookmark 'weird.undo_value$1'");
+    expect(result.out).toMatch(/not in the usual shape/);
+    const spaced = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: restored({ undo: "has space'quote" }),
+    });
+    expect(spaced.out).not.toContain("UNDO:");
+    expect(spaced.err).toMatch(UNKNOWN);
   });
 
   test("a time with no offset is refused, saying why, and nothing is sent", async () => {
@@ -3596,108 +3627,147 @@ describe("the household restore-to command", () => {
     expect(sentRestore(missing.calls)).toEqual([]);
   });
 
-  test("a failure after the restore still prints the undo line, and exits 1", async () => {
-    const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: (call) =>
-        call.path === "/api/admin/household/restore-to"
-          ? {
-              status: 500,
-              body: {
-                error: "restore_incomplete",
-                failed: "epoch",
-                household: "household",
-                target: TARGET,
-                undo: UNDO,
-              },
-            }
-          : {},
-    });
-    expect(result.code).toBe(1);
-    expect(result.out).toContain('the step "epoch" failed');
-    expect(result.out).toContain("UNDO:");
-    expect(result.out).toContain(undoLine);
-    expect(sentRestore(result.calls)).toHaveLength(1);
-  });
+  test.each([
+    ["restart", /still be WAITING/, /expected to replace the waiting restore/],
+    ["wake", /may or may not be restored yet/, null],
+    ["epoch", /The list itself was restored/, null],
+  ] as const)(
+    "a failure at the %s step says phones have NOT been told, names the next commands and prints the undo line",
+    async (failed, state, replaces) => {
+      const result = await run(["household", "restore-to", THEN, "--yes"], {
+        handler: server(incomplete(failed)),
+      });
+      expect(result.code).toBe(1);
+      expect(result.out).toContain(`the step "${failed}" failed`);
+      expect(result.out).toMatch(/Phones have NOT been told yet/);
+      expect(result.out).toMatch(state);
+      expect(result.out).toContain("check --household household");
+      expect(result.out).toContain("household new-epoch --household household --yes");
+      if (replaces !== null) expect(result.out).toMatch(replaces);
+      expect(result.out).toContain(undoLine);
+      expect(result.out).not.toMatch(/Nothing was changed|nothing was changed/);
+      expect(sentRestore(result.calls)).toHaveLength(1);
+      expect(result.calls.some((c) => c.path === "/api/admin/check")).toBe(false);
+    },
+  );
 
-  test("a restart that did not happen says the restore is still waiting, and prints the undo line", async () => {
+  test("an incomplete answer whose undo is unusable says it may or may not have happened, never 'nothing was changed'", async () => {
     const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: (call) =>
-        call.path === "/api/admin/household/restore-to"
-          ? {
-              status: 500,
-              body: { error: "restore_incomplete", failed: "restart", undo: UNDO, target: TARGET },
-            }
-          : {},
+      handler: server(incomplete("epoch", { undo: "has space" })),
     });
     expect(result.code).toBe(1);
-    expect(result.out).toMatch(/still waiting for its next start/);
-    expect(result.out).toContain(undoLine);
+    expect(result.err).toMatch(UNKNOWN);
+    expect(result.err).not.toMatch(/nothing was changed/i);
   });
 
   test("an answer of the wrong shape after a restore still shows the undo line", async () => {
     const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: restored({ check: "fine" }),
+      handler: restored({ epoch: 7 }),
     });
     expect(result.code).toBe(1);
     expect(result.err).toMatch(/unexpected answer to a household restore-to/);
     expect(result.out).toContain(undoLine);
   });
 
-  test("a check that found problems exits 1 and still prints the undo line", async () => {
+  test("a check that found problems exits 1 and the undo line was already printed", async () => {
     const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: restored({ check: { checked: 5, violations: 2, counts: { "orphan-pointer": 2 } } }),
+      handler: restored(
+        {},
+        {
+          body: {
+            phase: "items",
+            checked: 5,
+            counts: { "add-points-nowhere": 2 },
+            ids: { "add-points-nowhere": ["a1"] },
+            next: null,
+          },
+        },
+      ),
     });
     expect(result.code).toBe(1);
     expect(result.out).toContain("2 violations");
-    expect(result.out).toContain("orphan-pointer: 2");
     expect(result.out).toContain(undoLine);
+    expect(result.out).toMatch(/the check found problems/);
+  });
+
+  test("a check request that fails says the restore itself is done and to run check again", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: restored({}, { status: 500, body: { error: "internal" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toContain(undoLine);
+    expect(result.out).toMatch(/The restore itself is done/);
+    expect(result.out).toContain("check --household household");
   });
 
   test("a server that cannot restore (501) says so and changed nothing", async () => {
     const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: (call) =>
-        call.path === "/api/admin/household/restore-to"
-          ? { status: 501, body: { error: "point_in_time_recovery_unavailable" } }
-          : {},
+      handler: server({ status: 501, body: { error: "point_in_time_recovery_unavailable" } }),
     });
     expect(result.code).toBe(1);
     expect(result.err).toMatch(/point-in-time recovery is not available/);
     expect(result.err).toMatch(/Nothing was changed/);
   });
 
-  test("a server that did not start the restore (500 internal) says nothing was changed", async () => {
-    const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: (call) =>
-        call.path === "/api/admin/household/restore-to"
-          ? { status: 500, body: { error: "internal" } }
-          : {},
+  test("not_scheduled says nothing was changed; schedule_unknown says a restore may be waiting, with no undo known", async () => {
+    const notScheduled = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: server({ status: 500, body: { error: "not_scheduled" } }),
     });
-    expect(result.code).toBe(1);
-    expect(result.err).toMatch(/did not start, so nothing was changed/);
-    expect(sentRestore(result.calls)).toHaveLength(1);
+    expect(notScheduled.code).toBe(1);
+    expect(notScheduled.err).toMatch(/nothing was changed/);
+    const unknown = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: server({ status: 500, body: { error: "schedule_unknown" } }),
+    });
+    expect(unknown.code).toBe(1);
+    expect(unknown.err).toMatch(/may be WAITING/);
+    expect(unknown.err).toMatch(/next time its object starts/);
+    expect(unknown.err).toMatch(/No undo bookmark is known/);
+    expect(unknown.err).toMatch(/"scheduled"/);
+    expect(unknown.err).not.toMatch(/nothing was changed/i);
+    expect(unknown.out).not.toContain("UNDO:");
   });
+
+  test.each([
+    ["a foreign 500 body", { status: 500, body: { error: "internal" } }],
+    ["a 500 that is not JSON", { status: 500, raw: "<html>oops</html>" }],
+    ["a 502", { status: 502, body: {} }],
+    ["a 504", { status: 504, raw: "gateway timeout" }],
+    ["a 524", { status: 524, body: {} }],
+    ["a 501 that is not the route's own", { status: 501, body: { error: "other" } }],
+  ])(
+    "%s is an unknown outcome: never 'nothing was changed', run check, do not run it again",
+    async (_name, answer) => {
+      const result = await run(["household", "restore-to", THEN, "--yes"], {
+        handler: server(answer as Answer),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(UNKNOWN);
+      expect(result.err).toMatch(/Do NOT run it again/);
+      expect(result.err).toContain("check --household household");
+      expect(result.err).not.toMatch(/nothing was changed/i);
+      // Not retried: the tool sent the restore exactly once.
+      expect(sentRestore(result.calls)).toHaveLength(1);
+    },
+  );
 
   test("a lost answer is not retried and warns that it may have happened, without an undo", async () => {
     let calls = 0;
     const result = await run(["household", "restore-to", THEN, "--yes"], {
       handler: (call) => {
-        if (call.path !== "/api/admin/household/restore-to") return {};
+        if (call.path !== RESTORE) return {};
         calls += 1;
         throw new Error("socket closed");
       },
     });
     expect(result.code).toBe(1);
     expect(calls).toBe(1);
-    expect(result.err).toMatch(/may or may not have happened/);
+    expect(result.err).toMatch(UNKNOWN);
     expect(result.err).toMatch(/Do NOT run it again/);
   });
 
-  test("a server from before this route says it is too old and nothing else is sent", async () => {
+  test("a server from before this route says it is too old", async () => {
     const result = await run(["household", "restore-to", THEN, "--yes"], {
-      handler: (call) =>
-        call.path === "/api/admin/household/restore-to"
-          ? { status: 404, body: { error: "not_found" } }
-          : {},
+      handler: server({ status: 404, body: { error: "not_found" } }),
     });
     expect(result.code).toBe(1);
     expect(result.err).toMatch(/older than this tool and has no household restore-to/);
@@ -3714,10 +3784,68 @@ describe("the household restore-to command", () => {
     expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households"]);
   });
 
-  test("the help names the command and says what it does not touch", async () => {
+  test("the help names both commands and says what restore-to does not touch", async () => {
     const result = await run(["--help"]);
     expect(result.out).toContain("household restore-to <time> --yes");
-    expect(result.out).toMatch(/does not touch accounts, members, invitations or connector keys/);
+    expect(result.out).toContain("household new-epoch --yes");
+    expect(result.out).toMatch(/does not touch\s+accounts, members, invitations or connector keys/);
+    expect(result.out).toMatch(
+      /household delete, household restore-to and household new-epoch work on one household/,
+    );
+  });
+});
+
+describe("the household new-epoch command", () => {
+  const NEW_EPOCH = "/api/admin/household/new-epoch";
+  const baseServer = serverFor();
+  const server =
+    (answer: Answer) =>
+    (call: Call, n: number): Answer | Promise<Answer> =>
+      call.path === NEW_EPOCH ? answer : baseServer(call, n);
+
+  test("without --yes it says what it does and exits 2, sending nothing to it", async () => {
+    const result = await run(["household", "new-epoch"], {
+      handler: server({ body: { household: "household", epoch: "e" } }),
+    });
+    expect(result.code).toBe(2);
+    expect(result.out).toMatch(
+      /every phone of that household drops its copy of the list and fetches it afresh, keeping the changes it had not sent yet/,
+    );
+    expect(result.calls.some((c) => c.path === NEW_EPOCH)).toBe(false);
+  });
+
+  test("with --yes it sends the id as confirmation, scoped to the household", async () => {
+    const result = await run(["household", "new-epoch", "--household", "household", "--yes"], {
+      handler: server({ body: { household: "household", epoch: "e" } }),
+    });
+    expect(result.code).toBe(0);
+    const sent = result.calls.filter((c) => c.path === NEW_EPOCH);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ confirm: "household" });
+    expect(sent[0]?.query).toBe("?household=household");
+    expect(result.out).toMatch(/has a new epoch/);
+  });
+
+  test("a list that is not ready, an old server and several households are explained", async () => {
+    const notReady = await run(["household", "new-epoch", "--yes"], {
+      handler: server({ status: 409, body: { error: "not_ready" } }),
+    });
+    expect(notReady.code).toBe(1);
+    expect(notReady.err).toMatch(/not ready/);
+    const old = await run(["household", "new-epoch", "--yes"], {
+      handler: server({ status: 404, body: { error: "not_found" } }),
+    });
+    expect(old.err).toMatch(/older than this tool/);
+    const several = await run(["household", "new-epoch", "--yes"], {
+      handler: serverFor({
+        households: [
+          HOUSEHOLD,
+          { id: "second", name: "Away", createdAt: 1_700_000_000_000, memberCount: 1 },
+        ],
+      }),
+    });
+    expect(several.code).toBe(1);
+    expect(several.calls.some((c) => c.path === NEW_EPOCH)).toBe(false);
   });
 });
 

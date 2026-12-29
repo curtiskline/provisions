@@ -6,8 +6,6 @@
 // route builds `RestoreSteps` from the household's stub, so the order and every failure path can be
 // tested with fakes.
 
-import type { CheckCursor, CheckPage } from "./household-admin.ts";
-
 /** Cloudflare keeps 30 days of point-in-time recovery for an object. */
 export const RESTORE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 /** How far ahead of this clock a requested time may be (clocks differ a little). */
@@ -37,11 +35,16 @@ export class PitrUnavailable extends Error {
   }
 }
 
-/** True for the error that means "this runtime has no durable log" rather than "the call failed". */
+/** The exact wording the local runtime and the test pool throw for these calls. */
+export const LOCAL_RUNTIME_MESSAGE = "storage back-end does not implement point-in-time recovery";
+
+/**
+ * True only for the local runtime's own message for these calls, or this file's own error. A real
+ * Cloudflare error that merely says "not available" or "not supported" is a failure of the call.
+ */
 export function isUnavailable(error: unknown): boolean {
   if (error instanceof PitrUnavailable) return true;
-  const text = error instanceof Error ? `${error.name} ${error.message}` : "";
-  return /does not implement|not (yet )?(supported|implemented|available)|unsupported/i.test(text);
+  return error instanceof Error && error.message.includes(LOCAL_RUNTIME_MESSAGE);
 }
 
 /** The storage's own three calls, or ones that say "unavailable" when the runtime lacks them. */
@@ -146,90 +149,55 @@ export function parseRestoreRequest(body: Record<string, unknown>, now: number):
   return { ok: true, target: { time: Math.min(time, now) } };
 }
 
-// ---- the integrity check summary --------------------------------------------------------------------
-
-export interface CheckSummary {
-  checked: number;
-  violations: number;
-  counts: Record<string, number>;
-}
-
-/** The most pages the summary reads (a page is hundreds of rows). */
-export const MAX_CHECK_PAGES = 10_000;
-
-/** Runs the household's check to the end and totals it. Null when a page fails or the cursor loops. */
-export async function summarizeCheck(
-  page: (cursor: CheckCursor) => Promise<CheckPage | { error: string }>,
-): Promise<CheckSummary | null> {
-  const counts: Record<string, number> = {};
-  let checked = 0;
-  let cursor: CheckCursor = { phase: "items", after: "" };
-  const seen = new Set<string>();
-  for (let pages = 0; pages < MAX_CHECK_PAGES; pages++) {
-    seen.add(JSON.stringify(cursor));
-    const answer = await page(cursor);
-    if ("error" in answer) return null;
-    checked += answer.checked;
-    for (const [kind, n] of Object.entries(answer.counts))
-      counts[kind] = (counts[kind] ?? 0) + (n ?? 0);
-    if (answer.next === null) {
-      const violations = Object.values(counts).reduce((a, b) => a + b, 0);
-      return { checked, violations, counts };
-    }
-    if (seen.has(JSON.stringify(answer.next))) return null;
-    cursor = answer.next;
-  }
-  return null;
-}
-
 // ---- the orchestration ------------------------------------------------------------------------------
 
 export type ScheduleAnswer =
   | { ok: true; target: string; undo: string; instance: string }
-  | { ok: false; error: "unavailable" | "internal" };
+  /** `unknown`: a storage call threw after the restore may have been scheduled. */
+  | { ok: false; error: "unavailable" | "internal" | "unknown" };
 
 export type EpochAnswer =
   | { ok: true; epoch: string }
   | { ok: false; error: "not_ready" | "wipe_incomplete" | "unavailable" | "internal" };
 
+/** The waits before the three more tries of the wake, in milliseconds. */
+export const WAKE_RETRY_DELAYS_MS = [250, 500, 1000] as const;
+
 /** One call per step; the route builds these from the household's stub. */
 export interface RestoreSteps {
   /** Resolve the target bookmark and schedule the restore for the object's next start. */
   schedule(target: RestoreTarget): Promise<ScheduleAnswer>;
+  /** Called as soon as both bookmarks exist, so a request that dies later still leaves them in the logs. */
+  scheduled(target: string, undo: string): void;
   /** Restart the object. Expected to reject with the abort; resolving or another error is no proof. */
   restart(): Promise<unknown>;
-  /** Reach the object again so it starts (and restores). `instance` names the running object. */
+  /** Wait. Injected so tests do not sleep. */
+  sleep(ms: number): Promise<void>;
+  /** Reach the object again (through a fresh stub) so it starts and restores. `instance` names the running object. */
   wake(): Promise<{ ok: true; instance: string } | { ok: false; error: string }>;
   /** Give the household a new epoch. */
   newEpoch(): Promise<EpochAnswer>;
-  /** The integrity check, totalled; null when it could not be completed. */
-  check(): Promise<CheckSummary | null>;
 }
 
-export type FailedStep = "restart" | "wake" | "epoch" | "check";
+export type FailedStep = "restart" | "wake" | "epoch";
 
 export type RestoreOutcome =
   | { kind: "unavailable" }
-  /** Nothing was scheduled, so nothing changed. */
+  /** The object answered that it did not schedule: nothing changed. */
   | { kind: "not-scheduled" }
-  | { kind: "done"; target: string; undo: string; epoch: string; check: CheckSummary }
+  /** The schedule call threw, or its answer was lost: a restore may be waiting, with no undo known. */
+  | { kind: "schedule-unknown" }
+  | { kind: "done"; target: string; undo: string; epoch: string }
   /** The restore was scheduled; a later step failed. `undo` is always carried. */
-  | {
-      kind: "partial";
-      failed: FailedStep;
-      reason?: string;
-      target: string;
-      undo: string;
-      epoch?: string;
-    };
+  | { kind: "partial"; failed: FailedStep; reason?: string; target: string; undo: string };
 
 const nameOf = (error: unknown): string => (error instanceof Error ? error.name : "unknown");
 
 /**
- * The one safe order: schedule, restart, wake, new epoch, check. Once the restore is scheduled every
- * outcome carries `undo`, because the operator needs it whatever fails next. The restart is judged
- * by the object itself: the object that answers the wake must be a different running instance than
- * the one that took the schedule, whatever message the abort produced.
+ * The one safe order: schedule, restart, wake, new epoch. Once the restore is scheduled every outcome
+ * carries `undo`. The restart is judged by the object itself: the object that answers the wake must
+ * be a different running instance than the one that took the schedule, whatever message the abort
+ * produced. A wake that throws or names the same instance is tried again after 250, 500 and 1000 ms.
  */
 export async function runRestore(
   steps: RestoreSteps,
@@ -239,19 +207,24 @@ export async function runRestore(
   try {
     scheduled = await steps.schedule(target);
   } catch {
-    return { kind: "not-scheduled" };
+    return { kind: "schedule-unknown" };
   }
   if (!scheduled.ok) {
-    return scheduled.error === "unavailable" ? { kind: "unavailable" } : { kind: "not-scheduled" };
+    if (scheduled.error === "unavailable") return { kind: "unavailable" };
+    return scheduled.error === "unknown" ? { kind: "schedule-unknown" } : { kind: "not-scheduled" };
   }
   const { target: resolved, undo, instance } = scheduled;
-  const partial = (failed: FailedStep, reason?: string, epoch?: string): RestoreOutcome => ({
+  try {
+    steps.scheduled(resolved, undo);
+  } catch {
+    // Logging must never stop a restore that is already scheduled.
+  }
+  const partial = (failed: FailedStep, reason?: string): RestoreOutcome => ({
     kind: "partial",
     failed,
     ...(reason === undefined ? {} : { reason }),
     target: resolved,
     undo,
-    ...(epoch === undefined ? {} : { epoch }),
   });
 
   let restartError: unknown;
@@ -260,16 +233,26 @@ export async function runRestore(
   } catch (error) {
     restartError = error;
   }
-  let woke: Awaited<ReturnType<RestoreSteps["wake"]>>;
-  try {
-    woke = await steps.wake();
-  } catch (error) {
-    return partial("wake", nameOf(error));
+
+  let lastReason = restartError === undefined ? "not-restarted" : nameOf(restartError);
+  let restarted = false;
+  for (let attempt = 0; attempt <= WAKE_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) await steps.sleep(WAKE_RETRY_DELAYS_MS[attempt - 1] as number);
+    try {
+      const woke = await steps.wake();
+      if (!woke.ok) return partial("wake", woke.error);
+      if (woke.instance !== instance) {
+        restarted = true;
+        break;
+      }
+      lastReason = "same-instance";
+    } catch (error) {
+      lastReason = nameOf(error);
+    }
   }
-  if (!woke.ok) return partial("wake", woke.error);
-  if (woke.instance === instance) {
-    // The object never restarted, so the restore is still waiting for its next start.
-    return partial("restart", restartError === undefined ? "not-restarted" : nameOf(restartError));
+  if (!restarted) {
+    // The object never answered as a new instance: the restore may still be waiting.
+    return partial("restart", lastReason);
   }
 
   let epoch: EpochAnswer;
@@ -279,13 +262,5 @@ export async function runRestore(
     return partial("epoch", nameOf(error));
   }
   if (!epoch.ok) return partial("epoch", epoch.error);
-
-  let summary: CheckSummary | null;
-  try {
-    summary = await steps.check();
-  } catch {
-    summary = null;
-  }
-  if (summary === null) return partial("check", undefined, epoch.epoch);
-  return { kind: "done", target: resolved, undo, epoch: epoch.epoch, check: summary };
+  return { kind: "done", target: resolved, undo, epoch: epoch.epoch };
 }

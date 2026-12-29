@@ -496,23 +496,35 @@ export class Household extends DurableObject<Env> {
         ? isBookmark(target.bookmark)
         : "time" in target && Number.isFinite(target.time);
     if (!valid) return { ok: false, error: "internal" };
+    // Until the second call is made nothing is scheduled, so a failure of the first is a plain
+    // failure; a failure of the second leaves it unknown whether a restore is now waiting.
+    let bookmark: string;
     try {
-      const bookmark =
+      bookmark =
         "bookmark" in target ? target.bookmark : await this.pitr.getBookmarkForTime(target.time);
+    } catch (error) {
+      return { ok: false, error: this.scheduleFailure(error, "internal") };
+    }
+    try {
       const undo = await this.pitr.onNextSessionRestoreBookmark(bookmark);
       return { ok: true, target: bookmark, undo, instance: this.instanceId };
     } catch (error) {
-      if (isUnavailable(error)) return { ok: false, error: "unavailable" };
-      console.error(
-        JSON.stringify({
-          event: "admin.error",
-          household: this.householdId(),
-          action: "restore-schedule",
-          what: error instanceof Error ? error.name : "other",
-        }),
-      );
-      return { ok: false, error: "internal" };
+      return { ok: false, error: this.scheduleFailure(error, "unknown") };
     }
+  }
+
+  /** Logs the kind of failure only, and says whether it means "no recovery on this runtime". */
+  private scheduleFailure(error: unknown, otherwise: "internal" | "unknown") {
+    if (isUnavailable(error)) return "unavailable" as const;
+    console.error(
+      JSON.stringify({
+        event: "admin.error",
+        household: this.householdId(),
+        action: "restore-schedule",
+        what: error instanceof Error ? error.name : "other",
+      }),
+    );
+    return otherwise;
   }
 
   /** Restart this object so a scheduled restore happens. The caller expects this call to fail. */

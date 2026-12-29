@@ -639,6 +639,40 @@ const ADMIN: Record<string, AdminCase> = {
       return { text, reachesObject: true };
     },
   },
+  // Aimed at the OTHER household, and with the OTHER household's id in `confirm`: refused before any
+  // object is reached. Then the actor's own gets a new epoch and the other is left as it was (the
+  // harness compares it).
+  "POST /api/admin/household/new-epoch": {
+    scope: "household",
+    status: 200,
+    run: async (w) => {
+      let text = await bodyOf(
+        await admin(
+          `/household/new-epoch?household=${w.victim.householdId}`,
+          { confirm: w.actor.householdId },
+          { env: w.env },
+        ),
+        400,
+      );
+      text += await bodyOf(
+        await admin(
+          `/household/new-epoch?household=${w.actor.householdId}`,
+          { confirm: w.victim.householdId },
+          { env: w.env },
+        ),
+        400,
+      );
+      expect(w.asked, "nothing was asked for yet").toEqual([]);
+      const own = await admin(
+        `/household/new-epoch?household=${w.actor.householdId}`,
+        { confirm: w.actor.householdId },
+        { env: w.env },
+      );
+      text += await bodyOf(own, 200);
+      expect(text).not.toContain(w.actor.epoch);
+      return { text, reachesObject: true };
+    },
+  },
   "POST /api/admin/households": {
     scope: "deployment",
     status: 200,
@@ -769,7 +803,7 @@ describe("the tables cover everything that exists", () => {
     for (const key of enumerated) {
       expect(ADMIN[key]?.scope, key).toBe(ADMIN_ROUTES.get(key)?.scope);
     }
-    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(14);
+    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(15);
   });
 
   test("every tool the connector serves has an exerciser, and none is stale; no resources or prompts exist", async () => {
