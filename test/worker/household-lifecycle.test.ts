@@ -325,10 +325,13 @@ async function populated(name: string, owner: string, item: string): Promise<Hou
     env: NO_LIST as never,
     body: syncRequest(state.epoch, {
       deviceId: "phone-1",
+      householdId: body.id,
       operations: [op.addTyped("phone-1", NOW, `add-${body.id}`, `item-${body.id}`, item)],
     }),
   });
   expect(pushed.status).toBe(200);
+  // A request that names another household is answered 200 too, and applies nothing.
+  expect(await pushed.json()).toMatchObject({ kind: "ok" });
   return { id: body.id, owner, cookie, item };
 }
 

@@ -59,13 +59,15 @@ test("an address nobody invited sees the same screen, and nothing is made for it
   const { context } = await guardedContext(browser);
   const page = await context.newPage();
   try {
+    await page.goto("/");
     for (const email of [STRANGER_EMAIL, PHONE_C_EMAIL]) {
-      await page.goto("/");
       await page.getByLabel("Email address").fill(email);
       await page.getByRole("button", { name: "Send code" }).click();
       await expect(page.getByLabel("Code")).toBeVisible();
       // The same words for an invited address and a stranger.
       await expect(page.getByText(INVITED_WORDS)).toBeVisible();
+      // The code screen is remembered across a reload, so go back through its own button.
+      await page.getByRole("button", { name: "Use a different address" }).click();
     }
   } finally {
     await context.close();
