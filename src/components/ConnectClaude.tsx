@@ -35,7 +35,9 @@ import {
   KEY_MADE,
   KEY_ONCE,
   KEY_REPLACED,
-  KEY_REREAD,
+  KEY_REREAD_NEW_KEY,
+  KEY_REREAD_NO_NEW_KEY,
+  KEY_REREAD_OLD_STILL_WORKS,
   KEY_REVOKED,
   KEY_UNCONFIRMED,
   NEEDS_CONNECTION,
@@ -57,6 +59,12 @@ type Step =
   | { kind: "replace" }
   | { kind: "revoke" }
   | { kind: "code"; replacing: boolean };
+
+/** What the key's state was: whether a key existed and when it was made. */
+interface KeyBefore {
+  exists: boolean;
+  createdAt: number | null;
+}
 
 /** The key as the server handed it over, held only while it is on screen. */
 interface Shown {
@@ -140,6 +148,9 @@ export function ConnectClaude({
   const stepNow = useRef<Step>({ kind: "none" });
   const haveView = useRef(false);
   const unsureNow = useRef(false);
+  // The key's state as last read or made, and as it was before the make or replace that got no answer.
+  const keyNow = useRef<KeyBefore>({ exists: false, createdAt: null });
+  const keyBefore = useRef<KeyBefore>({ exists: false, createdAt: null });
 
   const steps = useStepTokens();
   // Whether leaving was already tried once while the key was on screen.
@@ -198,11 +209,21 @@ export function ConnectClaude({
     }
     haveView.current = true;
     setRefreshFailed(false);
+    keyNow.current = { exists: result.key.exists, createdAt: result.key.createdAt };
     setLoad({ kind: "ready", key: result.key });
     if (unsureNow.current) {
       unsureNow.current = false;
       setUnsure(false);
-      setSaid(KEY_REREAD);
+      const before = keyBefore.current;
+      const isNew =
+        result.key.exists && (!before.exists || result.key.createdAt !== before.createdAt);
+      setSaid(
+        isNew
+          ? KEY_REREAD_NEW_KEY
+          : before.exists
+            ? KEY_REREAD_OLD_STILL_WORKS
+            : KEY_REREAD_NO_NEW_KEY,
+      );
     }
   }
 
@@ -249,11 +270,13 @@ export function ConnectClaude({
    * goes) and says plainly that a key may now exist that nobody saw. The state is read again when
    * the connection returns or on Try again.
    */
-  const unconfirmed = (stale: boolean) => {
+  const unconfirmed = (stale: boolean, before: KeyBefore) => {
     if (!stale) {
       closeStep(null);
       setFocus("make");
     }
+    // Keep the earliest state if an earlier call is still unresolved.
+    if (!unsureNow.current) keyBefore.current = before;
     unsureNow.current = true;
     setUnsure(true);
     setRefreshFailed(false);
@@ -300,18 +323,20 @@ export function ConnectClaude({
   useInnerBack(closeRef ?? fallback, keyGuard);
 
   /**
-   * A key was made: show it (once), say so, and read the dates again. A `stale` answer (the step it
-   * was asked from is gone) still shows the key, which is true whatever the step, but leaves the
-   * step now open alone.
+   * A key was made: show it (once), say so, and read the dates again. An answer for a step that is
+   * gone still shows the key, which is true whatever the step.
    */
-  const made = async (result: Extract<KeyCreateResult, { kind: "ok" }>, stale = false) => {
-    if (!stale) closeStep(null);
+  const made = async (result: Extract<KeyCreateResult, { kind: "ok" }>) => {
+    // No question may stay open while the key is on screen (a second Escape in Chrome could close
+    // the whole dialog without the warning), so whatever step is open is closed, stale answer or not.
+    closeStep(null);
     unsureNow.current = false;
     setUnsure(false);
     warned.current = false;
     setShown({ key: result.key });
     setSaid(result.replaced ? KEY_REPLACED : KEY_MADE);
     setFocus("new-key");
+    keyNow.current = { exists: true, createdAt: result.createdAt };
     setLoad({
       kind: "ready",
       key: { exists: true, createdAt: result.createdAt, lastUsedAt: null },
@@ -334,6 +359,7 @@ export function ConnectClaude({
       // The step INSTANCE this call was started from: if it was closed or replaced by the time the
       // server answers, what the answer says is not for the step now open.
       const token = steps.take();
+      const before = { ...keyNow.current };
       const result = await api.createConnectorKey();
       if (!alive.current) return;
       const stale = !steps.fresh(token);
@@ -342,11 +368,11 @@ export function ConnectClaude({
         case "problem":
           return trouble(result.kind, setProblem, stale);
         case "failed":
-          return unconfirmed(stale);
+          return unconfirmed(stale, before);
         case "limit":
           return stale ? undefined : setProblem(KEY_LIMIT);
         case "ok":
-          return made(result, stale);
+          return made(result);
         case "confirm":
           if (stale) return;
           setCode("");
@@ -371,14 +397,15 @@ export function ConnectClaude({
       }
       // Cancel is disabled while this runs; a step closed meanwhile (Escape) does not stop the key
       // being made, only what the answer may say in the step now open.
+      const before = { ...keyNow.current };
       const result = await api.createConnectorKey();
       if (!alive.current) return;
       const stale = !steps.fresh(token);
       switch (result.kind) {
         case "ok":
-          return made(result, stale);
+          return made(result);
         case "failed":
-          return unconfirmed(stale);
+          return unconfirmed(stale, before);
         case "signed-out":
         case "problem":
           return trouble(result.kind, setCodeError, stale);
@@ -559,7 +586,7 @@ export function ConnectClaude({
               onCancel={() => closeStep("make")}
               onResend={() => void exclusive(() => sendCode(steps.take()))}
             />
-          ) : (
+          ) : shown !== null ? null : (
             <>
               <p aria-live="polite" className="min-h-[1.5em] text-danger">
                 {problem ?? ""}

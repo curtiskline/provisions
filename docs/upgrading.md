@@ -144,12 +144,13 @@ if one was run, revoke the key again afterwards with the new tool (`connector-ke
 <address>`).
 
 A deployment upgraded from one household, which has no household or member yet when the migration
-runs, gets its keys carried over when its first household is made from `ALLOWED_EMAILS` (the first
-request that needs it); the keys of addresses not on the list are deleted then. An unknown
-key never starts that step; only a sign-in request or a request made with one of the old keys does. A key for an address that has never signed in (it has no account yet) is not carried
-over, and that person makes a new key in Settings once they have signed in. A deployment with an
-empty `ALLOWED_EMAILS` gets no first household, so its old keys stop working until a household
-exists (made with the admin tool).
+runs, gets its keys carried over when its first household is made from `ALLOWED_EMAILS`; the keys
+of addresses not on the list are deleted then. That step is started by the first request from
+someone who is signed in or signing in, or by a request with a key from before the upgrade. A
+request with an unknown key never starts it. A key for an address that has never signed in (it has
+no account yet) is not carried over, and that person makes a new key in Settings once they have
+signed in. A deployment with an empty `ALLOWED_EMAILS` gets no first household, so its old keys
+stop working until a household exists (made with the admin tool).
 
 ## Rolling back
 

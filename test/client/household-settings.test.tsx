@@ -503,7 +503,8 @@ describe("a late answer belongs to the step it was started from", () => {
     return household;
   };
   const hold = (household: ReturnType<typeof fakeHousehold>) => {
-    let release: (answer: "confirm" | "is-owner" | "ok" | "signed-out") => void = () => {};
+    let release: (answer: "confirm" | "is-owner" | "ok" | "signed-out" | "failed") => void =
+      () => {};
     household.removeMember.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -572,6 +573,29 @@ describe("a late answer belongs to the step it was started from", () => {
     await settleUntil(() => text(dialog).includes("Removed sam@example.com."));
     expect(people(dialog)).toHaveLength(2);
     expect(text(dialog)).not.toContain("Remove sam@example.com");
+    expect((dialog.querySelector("[role=alert]") as HTMLElement).textContent).toContain(
+      "Remove kim@example.com?",
+    );
+  });
+
+  it("a late `failed` after the step was closed reads the list again, quietly, and leaves the open step alone", async () => {
+    const household = three();
+    const { dialog } = await open({ household });
+    const answer = hold(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Cancel"));
+    await askToRemove(dialog, "kim@example.com");
+    // The server did remove sam, but the answer never came.
+    household.state.view.members = household.state.view.members.filter(
+      (m) => m.email !== "sam@example.com",
+    );
+    expect(household.state.calls).toEqual(["read"]);
+    await answer("failed");
+    await settleUntil(() => people(dialog).length === 2);
+    expect(household.state.calls).toEqual(["read", "read"]);
+    expect(text(dialog)).not.toContain("sam@example.com");
+    expect(text(dialog)).not.toContain("needs a connection");
+    expect(text(dialog)).not.toContain("Removed");
     expect((dialog.querySelector("[role=alert]") as HTMLElement).textContent).toContain(
       "Remove kim@example.com?",
     );

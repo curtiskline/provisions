@@ -36,8 +36,10 @@ const NOT_REFRESHED = "The key's details could not be refreshed.";
 const LIMIT = "That's the limit for now. Try again in 24 hours.";
 const UNCONFIRMED =
   "No answer came back, so we can't tell whether a new key was made. An earlier key may have stopped working. If this page now shows a key you haven't seen, replace it.";
-const REREAD =
-  "The key's details are up to date. If you have a key you haven't seen, replace it to get one you can copy.";
+const NO_NEW = "No new key was made.";
+const OLD_STILL_WORKS = "No new key was made. Your earlier key still works.";
+const NEW_UNSEEN =
+  "A new key was made, but it could not be shown. Any earlier key has stopped working. Tap Replace key to make one you can see.";
 const LEAVE_WARNING =
   "This key can't be shown again. Copy it first, then choose Done. Going back again leaves without it.";
 const ONCE = "This key can't be shown again. Copy it now and paste it into Claude.";
@@ -284,15 +286,6 @@ describe("revoking a key", () => {
     await click(button(question(dialog), "Cancel"));
     expect(household.state.calls).toEqual(["readKey"]);
     expect(document.activeElement).toBe(button(dialog, "Revoke"));
-  });
-
-  it("revoking the key that was just made hides it too", async () => {
-    const { dialog } = await open();
-    await click(button(dialog, "Create key"));
-    await click(button(dialog, "Revoke"));
-    await click(button(question(dialog), "Revoke"));
-    expect(keyField(dialog)).toBeNull();
-    expect(text(dialog)).not.toContain(KEY);
   });
 });
 
@@ -671,7 +664,7 @@ describe("a make or replace that got no answer", () => {
     await click(button(dialog, "Try again"));
     expect(household.state.calls).toEqual(["readKey", "createKey", "readKey"]);
     expect(text(dialog)).toContain("You have a key.");
-    expect(status(dialog)).toBe(REREAD);
+    expect(status(dialog)).toBe(NEW_UNSEEN);
     expect(button(dialog, "Try again")).toBeNull();
     expect(button(dialog, "Replace key")).not.toBeNull();
   });
@@ -688,7 +681,7 @@ describe("a make or replace that got no answer", () => {
     expect(status(dialog)).toContain(UNCONFIRMED);
     expect(status(dialog)).not.toContain(NOT_REFRESHED);
     await act(async () => void window.dispatchEvent(new Event("online")));
-    await settleUntil(() => status(dialog) === REREAD);
+    await settleUntil(() => status(dialog) === NO_NEW);
   });
 
   it("a replacement that gets no answer keeps the earlier key's details and the same words", async () => {
@@ -715,6 +708,69 @@ describe("a make or replace that got no answer", () => {
     expect(dialog.querySelector("h4")?.textContent).toBe("Your key");
     expect(status(dialog)).toContain(UNCONFIRMED);
     expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+  });
+});
+
+describe("what is said after a lost answer is read again", () => {
+  const lostThenRead = async (
+    household: ReturnType<typeof fakeHousehold>,
+    replacing: boolean,
+    after: { exists: boolean; createdAt: number | null; lastUsedAt: number | null },
+  ) => {
+    const { dialog } = await open({ household });
+    household.state.next.createKey = ["failed"];
+    if (replacing) {
+      await click(button(dialog, "Replace key"));
+      await click(button(question(dialog), "Replace key"));
+    } else {
+      await click(button(dialog, "Create key"));
+    }
+    household.state.key = after;
+    await click(button(dialog, "Try again"));
+    return dialog;
+  };
+
+  it("a replacement and the same createdAt: no new key, the earlier one still works", async () => {
+    const dialog = await lostThenRead(withKey(), true, { ...HAS_KEY });
+    expect(status(dialog)).toBe(OLD_STILL_WORKS);
+  });
+
+  it("a replacement and a newer createdAt: a new key was made, unseen, the earlier one is dead", async () => {
+    const dialog = await lostThenRead(withKey(), true, {
+      ...HAS_KEY,
+      createdAt: Date.UTC(2026, 11, 27),
+    });
+    expect(status(dialog)).toBe(NEW_UNSEEN);
+  });
+
+  it("a create from none and still none: no new key was made", async () => {
+    const dialog = await lostThenRead(fakeHousehold(), false, {
+      exists: false,
+      createdAt: null,
+      lastUsedAt: null,
+    });
+    expect(status(dialog)).toBe(NO_NEW);
+  });
+
+  it("a create from none and now a key: a new key was made, unseen", async () => {
+    const dialog = await lostThenRead(fakeHousehold(), false, { ...HAS_KEY });
+    expect(status(dialog)).toBe(NEW_UNSEEN);
+  });
+});
+
+describe("while the new key is on screen", () => {
+  it("nothing else can be opened: no Replace, Create or Revoke until Done", async () => {
+    const { dialog } = await open({ household: withKey() });
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(button(dialog, "Replace key")).toBeNull();
+    expect(button(dialog, "Create key")).toBeNull();
+    expect(button(dialog, "Revoke")).toBeNull();
+    expect(question(dialog)).toBeNull();
+    await click(button(dialog, "Done"));
+    expect(button(dialog, "Replace key")?.disabled).toBe(false);
+    expect(button(dialog, "Revoke")?.disabled).toBe(false);
   });
 });
 
@@ -826,7 +882,7 @@ describe("a late answer belongs to the step it was started from", () => {
     expect(app.session.getSnapshot().phase).toMatchObject({ kind: "sign-in" });
   });
 
-  it("a late success still shows the key and announces it, and leaves the step now open alone", async () => {
+  it("a late success still shows the key and announces it, and closes the step now open", async () => {
     const household = withKey();
     const { dialog } = await open({ household });
     let release: (answer: unknown) => void = () => {};
@@ -846,7 +902,7 @@ describe("a late answer belongs to the step it was started from", () => {
     await settleUntil(() => keyField(dialog) !== null);
     expect(keyField(dialog)?.value).toBe(KEY);
     expect(status(dialog)).toContain("The old key no longer works.");
-    expect(question(dialog).textContent).toContain("Revoke your key?");
+    expect(question(dialog)).toBeNull();
   });
 });
 

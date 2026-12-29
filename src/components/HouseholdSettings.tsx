@@ -320,6 +320,9 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
       const stale = !steps.fresh(token);
       switch (result) {
         case "failed":
+          // No answer, and its step is gone: the person may in fact have been removed, so the list
+          // is read again, quietly (no message, no step change, no focus move).
+          return stale ? refresh() : trouble(result, setRemoveError, stale);
         case "signed-out":
         case "problem":
           return trouble(result, setRemoveError, stale);
@@ -367,6 +370,7 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
       if (!alive.current) return;
       const stale = !steps.fresh(token);
       if (result === "ok") return removed(address, stale);
+      if (result === "failed" && stale) return refresh();
       if (result === "failed" || result === "signed-out" || result === "problem") {
         return trouble(result, setCodeError, stale);
       }

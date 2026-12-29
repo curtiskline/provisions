@@ -12,9 +12,13 @@ export const STATE_NOT_REFRESHED = "The key's details could not be refreshed.";
 /** A make or replace got no answer: a key may exist that this phone never saw. */
 export const KEY_UNCONFIRMED =
   "No answer came back, so we can't tell whether a new key was made. An earlier key may have stopped working. If this page now shows a key you haven't seen, replace it.";
-/** The details were read again after KEY_UNCONFIRMED. */
-export const KEY_REREAD =
-  "The key's details are up to date. If you have a key you haven't seen, replace it to get one you can copy.";
+/** Read again after KEY_UNCONFIRMED: there was no key and still is none. */
+export const KEY_REREAD_NO_NEW_KEY = "No new key was made.";
+/** Read again after KEY_UNCONFIRMED: the key is the same one as before. */
+export const KEY_REREAD_OLD_STILL_WORKS = "No new key was made. Your earlier key still works.";
+/** Read again after KEY_UNCONFIRMED: a key was made that nobody saw. */
+export const KEY_REREAD_NEW_KEY =
+  "A new key was made, but it could not be shown. Any earlier key has stopped working. Tap Replace key to make one you can see.";
 /** Back, Escape or closing Settings was tried while the new key was still on screen. */
 export const KEY_LEAVE_WARNING =
   "This key can't be shown again. Copy it first, then choose Done. Going back again leaves without it.";
