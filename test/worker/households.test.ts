@@ -316,6 +316,7 @@ describe("joinWithInvite", () => {
 
   test("the address is matched after normalising", async () => {
     await addHousehold("h1");
+    await addMemberUser("uo", email("owner"), "h1", "owner");
     await addUser("u1", "Mixed.Case@Example.com");
     await addInvite({ email: "mixed.case@example.com" });
     expect(await joinWithInvite(db, "u1", "  MIXED.case@example.com ", NOW)).toEqual({
@@ -326,6 +327,7 @@ describe("joinWithInvite", () => {
 
   test("two simultaneous joins of the same user make one row and both report it", async () => {
     await addHousehold("h1");
+    await addMemberUser("uo", email("owner"), "h1", "owner");
     await addUser("u1", email(1));
     await addInvite({ email: email(1) });
     const [a, b] = await Promise.all([
@@ -334,7 +336,7 @@ describe("joinWithInvite", () => {
     ]);
     expect(a).toEqual({ householdId: "h1", role: "member" });
     expect(b).toEqual(a);
-    expect(await count("member")).toBe(1);
+    expect(await count("member", "user_id = 'u1'")).toBe(1);
     expect(await count("invite", "used_at IS NOT NULL")).toBe(1);
   });
 
@@ -2108,5 +2110,93 @@ describe("renameHousehold", () => {
   test("an unknown id reports not-found", async () => {
     expect(await renameHousehold(db, "nope", "Fine")).toBe("not-found");
     expect(await count("household")).toBe(0);
+  });
+});
+
+describe("joinWithInvite: a household always gets an owner", () => {
+  const roleOf = async (userId: string) =>
+    (await all<{ role: string }>("SELECT role FROM member WHERE user_id = ?1", userId))[0]?.role;
+
+  test("an owner invitation cancelled and re-made as a member invitation: that person joins as owner", async () => {
+    await addHousehold("h1");
+    await addUser("u1", email(1));
+    // The operator's `invite cancel` then `invite` leaves only a member invitation.
+    await addInvite({ email: email(1), role: "owner", cancelledAt: NOW - 5 });
+    await addInvite({ email: email(1), role: "member" });
+    expect(await joinWithInvite(db, "u1", email(1), NOW)).toEqual({
+      householdId: "h1",
+      role: "owner",
+    });
+  });
+
+  test('create "X" a b: b joins first while a\'s owner invitation is usable, so b is a member; then a is the owner', async () => {
+    const made = await createHousehold(db, "Alder Family", [email("a"), email("b")], "", NOW);
+    if (made.outcome !== "created") throw new Error(made.outcome);
+    await addUser("ua", email("a"));
+    await addUser("ub", email("b"));
+    expect((await joinWithInvite(db, "ub", email("b"), NOW + 1))?.role).toBe("member");
+    expect((await joinWithInvite(db, "ua", email("a"), NOW + 2))?.role).toBe("owner");
+    expect(await count("member", "role = 'owner'")).toBe(1);
+  });
+
+  test("the owner's invitation expires, then another invitee joins: that person is the owner", async () => {
+    await addHousehold("h1");
+    await addUser("u2", email(2));
+    await addInvite({ email: email(1), role: "owner", expiresAt: NOW + 10 });
+    await addInvite({ email: email(2), role: "member" });
+    expect((await joinWithInvite(db, "u2", email(2), NOW + 11))?.role).toBe("owner");
+  });
+
+  test("a household that has an owner never gains a second one this way", async () => {
+    await addHousehold("h1");
+    await addMemberUser("uo", email("owner"), "h1", "owner");
+    await addUser("u1", email(1));
+    await addUser("u2", email(2));
+    await addInvite({ email: email(1), role: "member" });
+    await addInvite({ email: email(2), role: "member" });
+    expect((await joinWithInvite(db, "u1", email(1), NOW))?.role).toBe("member");
+    expect((await joinWithInvite(db, "u2", email(2), NOW))?.role).toBe("member");
+    expect(await count("member", "role = 'owner'")).toBe(1);
+  });
+
+  test("a void or cancelled owner invitation does not keep the seat for its person", async () => {
+    await addHousehold("h1");
+    await addUser("u2", email(2));
+    await addInvite({ email: email(1), role: "owner", void: true });
+    await addInvite({ email: email(3), role: "owner", usedAt: NOW - 1 });
+    await addInvite({ email: email(2), role: "member" });
+    expect((await joinWithInvite(db, "u2", email(2), NOW))?.role).toBe("owner");
+  });
+
+  test("two joins into an ownerless household in one race produce exactly one owner", async () => {
+    for (let round = 0; round < 5; round++) {
+      await db.batch([
+        db.prepare('DELETE FROM "member"'),
+        db.prepare('DELETE FROM "invite"'),
+        db.prepare('DELETE FROM "user"'),
+        db.prepare('DELETE FROM "household"'),
+      ]);
+      await addHousehold("h1");
+      await addUser("u1", email(1));
+      await addUser("u2", email(2));
+      await addInvite({ email: email(1), role: "member" });
+      await addInvite({ email: email(2), role: "member" });
+      await Promise.all([
+        joinWithInvite(db, "u1", email(1), NOW),
+        joinWithInvite(db, "u2", email(2), NOW),
+      ]);
+      expect(await count("member")).toBe(2);
+      expect(await count("member", "role = 'owner'")).toBe(1);
+      expect([await roleOf("u1"), await roleOf("u2")].sort()).toEqual(["member", "owner"]);
+    }
+  });
+
+  test("the first household made by the upgrade step keeps its roles: the first listed address owns, the others are members", async () => {
+    await ensureFirstHousehold(db, `${email("a")},${email("b")}`, NOW);
+    await addUser("ua", email("a"));
+    await addUser("ub", email("b"));
+    // The second listed address joins first: still a member, because a's owner invitation is usable.
+    expect((await joinWithInvite(db, "ub", email("b"), NOW + 1))?.role).toBe("member");
+    expect((await joinWithInvite(db, "ua", email("a"), NOW + 2))?.role).toBe("owner");
   });
 });

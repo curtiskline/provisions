@@ -117,5 +117,8 @@ test("a phone signed in to one household and then another carries nothing across
   await addMarker.back();
   await expect(b.list.openLine(marker)).toBeVisible({ timeout: SYNC_WAIT });
   await expect(b.list.openLine(unsent)).toHaveCount(0);
+  // Again, now that the phone has really synced (the marker made the round trip): the pending state
+  // has certainly loaded, so these can fail if something leaked.
   await expect(c.list.openLine(unsent)).toHaveCount(0);
+  await expect(c.list.chip(/changes? waiting/)).toHaveCount(0);
 });

@@ -1546,7 +1546,12 @@ async function cmdHouseholdCreate(ctx: Context, args: string[], opts: Options): 
   }
   if (reply.status === 409 && reply.body.error === "holds_earlier_list") {
     throw new ToolError(
-      "this deployment already holds a list from before households, so a new household would open it; nothing was made. To keep that list, set ALLOWED_EMAILS to its members' addresses and make any request (the upgrade step makes its household), then use household create for others.",
+      "this deployment already holds a list from before households, so a new household would open it; nothing was made. To keep that list, set ALLOWED_EMAILS to its members' addresses and run `node scripts/admin.ts households` (that request is the upgrade step, which makes its household), then use household create for others. WARNING: the upgrade step DELETES the accounts, sessions and sign-in codes of every address NOT on ALLOWED_EMAILS, so the list must name every current member.",
+    );
+  }
+  if (reply.status === 500 && reply.body.error === "rollback_failed") {
+    throw new ToolError(
+      "the household could not be finished AND the attempt could not be undone: a half-made household may be listed, with invitations that can be used. Run `households`, then `household delete --household <id> --yes` for it.",
     );
   }
   if (reply.status === 409 && reply.body.error === "owner_unusable") {

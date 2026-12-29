@@ -318,8 +318,10 @@ ever arrive.
 
 `household create` refuses when its first address (the owner) already belongs to a household or has
 an invitation (nothing is made), and when the deployment still holds a list from before households
-that has not been upgraded: set `ALLOWED_EMAILS` to its members and make any request (the upgrade
-step), and use `household create` for others afterwards.
+that has not been upgraded: set `ALLOWED_EMAILS` to its members and make any request (for
+example `node scripts/admin.ts households`; that is the upgrade step), and use `household create`
+for others afterwards. WARNING: the upgrade step deletes the accounts, sessions and sign-in codes of
+every address NOT on that list, so the list must name every current member.
 
 To end someone's sessions without removing them, for example after a lost phone:
 
@@ -379,7 +381,9 @@ Locally, `npm run dev` and the browser tests use a LOCAL form of the generated W
 (`node scripts/config-to-wrangler.ts --local`) that also lists the settings, so a `.dev.vars` file
 can carry them (Wrangler loads only the names the config lists). `npm run build` and `npm run
 deploy` make the normal form, which lists exactly the four secrets, and `npm run deploy` refuses a
-build made from the local form.
+build made from the local form. Deploy only with `npm run deploy` (it rebuilds the deployed form and
+checks the target): a bare `wrangler deploy` after `npm run dev` or a browser-test run would try to
+ship the local form, which fails on a deployment that lacks the optional secrets.
 
 To change one:
 

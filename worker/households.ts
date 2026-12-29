@@ -121,7 +121,9 @@ export async function countHouseholds(db: D1Database): Promise<number> {
  * own address exists, its household still exists and, for a member-made one, the household is below
  * the member cap) and marks the invitation used. The user must exist with that address, so no one can
  * claim an invitation for an address that is not theirs. Two simultaneous calls make one row, and
- * both get the membership. Returns it, or null when there was nothing to use. The caller must, on
+ * both get the membership. The joiner's role is the invitation's, except that a joiner of a household
+ * with no owner and no other usable owner invitation becomes its owner, decided in the same
+ * statement (so two joins cannot both win). Returns it, or null when there was nothing to use. The caller must, on
  * null, refuse the sign-in (and may delete the orphan with `deleteOrphanAccount`).
  */
 export async function joinWithInvite(
@@ -135,7 +137,19 @@ export async function joinWithInvite(
     db
       .prepare(
         `INSERT INTO "member" ("user_id", "household_id", "role", "joined_at")
-         SELECT ?1, i."household_id", i."role", ?3 FROM "invite" i
+         SELECT ?1, i."household_id",
+                CASE
+                  WHEN i."role" = 'owner' THEN 'owner'
+                  WHEN NOT EXISTS (SELECT 1 FROM "member" om
+                                    WHERE om."household_id" = i."household_id" AND om."role" = 'owner')
+                   AND NOT EXISTS (SELECT 1 FROM "invite" oi
+                                    WHERE oi."household_id" = i."household_id" AND oi."role" = 'owner'
+                                      AND oi."used_at" IS NULL AND oi."cancelled_at" IS NULL
+                                      AND oi."void" = 0
+                                      AND (oi."expires_at" IS NULL OR oi."expires_at" > ?3))
+                  THEN 'owner' ELSE 'member'
+                END,
+                ?3 FROM "invite" i
           WHERE i."email" = ?2 AND i."used_at" IS NULL AND i."cancelled_at" IS NULL AND i."void" = 0
             AND (i."expires_at" IS NULL OR i."expires_at" > ?3)
             AND EXISTS (SELECT 1 FROM "user" u WHERE u."id" = ?1 AND lower(u."email") = ?2)
@@ -708,6 +722,28 @@ export type CreateHouseholdResult =
       /** The addresses whose invitation came out void (already a member, or a usable operator-made invitation), in input order. */
       voided: string[];
     };
+
+/**
+ * Read-only: whether `household create` could make this address the owner of a new household. It
+ * cannot when the address is already a member anywhere, or holds a usable invitation the operator
+ * made (either would make the new invitation void). Uses the rules' own fragments. A usable
+ * invitation a MEMBER made does not block: the create replaces it.
+ */
+export async function canOwnNewHousehold(
+  db: D1Database,
+  rawAddress: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const row = await prepareBound(
+    db,
+    `SELECT (${MEMBER_ADDRESS}
+             OR EXISTS (SELECT 1 FROM "invite" ki
+                         WHERE ki."email" = ?2 AND ${USABLE("ki", "?5")} AND ki."invited_by" IS NULL))
+            AS blocked`,
+    [null, normalizeAddress(rawAddress), null, null, now],
+  ).first<{ blocked: number }>();
+  return row?.blocked !== 1;
+}
 
 /**
  * OPERATOR ONLY. Forgets the sign-in code requests of these addresses, so that each starts a fresh

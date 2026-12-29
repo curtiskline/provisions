@@ -87,6 +87,7 @@ import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-adm
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
 import {
   cancelInvite,
+  canOwnNewHousehold,
   createHousehold,
   deleteHouseholdRows,
   ensureFirstHousehold,
@@ -537,6 +538,13 @@ route("/household/create", "household-create", async (c, body) => {
   if (!emails.every((e) => typeof e === "string" && e.length <= 254)) {
     return c.json({ error: "invalid_address" }, 400);
   }
+  // Decided before anything is written: createHousehold cancels member-made invitations for every
+  // address in the batch, and a rollback cannot put them back. (The check after it stays as a
+  // backstop for a race.)
+  if (!(await canOwnNewHousehold(c.env.DB, emails[0] as string))) {
+    log("household-create", { created: 0, ownerVoid: 1 });
+    return c.json({ error: "owner_unusable" }, 409);
+  }
   const created = await createHousehold(c.env.DB, name, emails as string[], c.env.ALLOWED_EMAILS);
   if (created.outcome !== "created") {
     log("household-create", { created: 0 });
@@ -547,10 +555,21 @@ route("/household/create", "household-create", async (c, body) => {
   const ordered = [...new Set((emails as string[]).map(normalizeAddress))];
   // The first address becomes the owner. If its invitation is void (already a member, or already
   // invited by the operator) nobody could own the household: take it all back.
+  // The rollback can itself fail: say so truthfully, never that it was done when it was not.
+  const tryRollBack = async (): Promise<boolean> => {
+    try {
+      await rollBackNewHousehold(c.env.DB, created.id);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   if (voided.has(ordered[0] as string)) {
-    await rollBackNewHousehold(c.env.DB, created.id);
-    log("household-create", { created: 0, rolledBack: 1, ownerVoid: 1 });
-    return c.json({ error: "owner_unusable" }, 409);
+    const rolledBack = await tryRollBack();
+    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0, ownerVoid: 1 });
+    return rolledBack
+      ? c.json({ error: "owner_unusable" }, 409)
+      : c.json({ error: "rollback_failed" }, 500);
   }
   // Make the new household's object ready, as `init` does. If it cannot be (or the call throws),
   // take the rows back: a household whose object is unusable would be listed and could take people in.
@@ -563,12 +582,20 @@ route("/household/create", "household-create", async (c, body) => {
     if (hid !== null && ready !== null) {
       if (ready.ok && ready.created) failure = null;
       // The id `household` is the one a deployment upgraded from a single household uses for its
-      // old list. If that object is not brand new (or holds data), this household would open that
-      // family's list: refuse. A genuinely fresh deployment always reports `created`.
-      else if (
+      // old list. If that object is ready but was not made just now, this household would open
+      // it, unless it verifiably holds nothing at all (an earlier failed attempt of this very
+      // command leaves exactly that behind). `hasData` covers every table: items, item keys,
+      // lines (pointers), purchases and adds (history), stores, applied changes (op_log) and the
+      // change index. When the status cannot be read, refuse.
+      else if (hid === FIRST_HOUSEHOLD_ID && ready.ok && !ready.created) {
+        const status = await householdStub(c.env, hid).adminStatus();
+        const pristine =
+          !("error" in status) && status.state === "ready" && !status.hasData && !status.wiping;
+        failure = pristine ? null : "holds_earlier_list";
+      } else if (
         hid === FIRST_HOUSEHOLD_ID &&
-        ((ready.ok && !ready.created) ||
-          (!ready.ok && (ready.error === "has_data" || ready.error === "importing")))
+        !ready.ok &&
+        (ready.error === "has_data" || ready.error === "importing")
       ) {
         failure = "holds_earlier_list";
       } else if (ready.ok) failure = null;
@@ -578,12 +605,9 @@ route("/household/create", "household-create", async (c, body) => {
     failure = "internal";
   }
   if (failure !== null || hid === null) {
-    try {
-      await rollBackNewHousehold(c.env.DB, created.id);
-    } catch {
-      // Logged below; the answer is still an error.
-    }
-    log("household-create", { created: 0, rolledBack: 1 });
+    const rolledBack = await tryRollBack();
+    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0 });
+    if (!rolledBack) return c.json({ error: "rollback_failed" }, 500);
     return failure === "holds_earlier_list"
       ? c.json({ error: "holds_earlier_list" }, 409)
       : c.json({ error: "internal" }, 500);

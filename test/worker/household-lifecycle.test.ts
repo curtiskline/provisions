@@ -2,6 +2,7 @@
 // Making one readies its list and emails the invitations; deleting one empties its list, then
 // removes every row that belonged to it, and leaves every other household exactly as it was.
 
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { FIRST_HOUSEHOLD_ID } from "../../shared/household-rules.ts";
@@ -504,16 +505,57 @@ describe("household delete", () => {
 });
 
 describe("household create refuses to adopt an existing list, and undoes a throw", () => {
-  test("on a deployment whose first-id list already holds data, nothing is made and the old list is untouched", async () => {
-    // What an upgraded single-household deployment looks like before any request: no marker, an
-    // empty allow-list, and an object that is already ready (and holds the old family's list).
+  const seed: Record<string, string> = {
+    "one item": "INSERT INTO items (id, data) VALUES ('i1', '{}')",
+    "only history (a purchase)":
+      "INSERT INTO purchases (id, item_id, date) VALUES ('p1', 'i1', '2026-01-01')",
+    "only a custom store": "INSERT INTO stores (id, data) VALUES ('s1', '{}')",
+    "only an applied change": "INSERT INTO op_log VALUES ('o1', 'd1', NULL, 1, 'applied')",
+  };
+  test.each(Object.keys(seed))(
+    "on a deployment whose first-id list holds data (%s), nothing is made and the old list is untouched",
+    async (what) => {
+      // What an upgraded single-household deployment looks like before any request: no marker, an
+      // empty allow-list, and an object that is already ready and holds the old family's list.
+      const stub = env.HOUSEHOLD.getByName(FIRST_HOUSEHOLD_ID);
+      expect(await stub.adminInit()).toMatchObject({ ok: true, created: true });
+      await runInDurableObject(stub, (_i, state) => {
+        state.storage.sql.exec(seed[what] as string);
+      });
+      const before = await stub.adminStatus();
+      const { status, body } = await create("Birch Family", [OTHER_OWNER]);
+      expect(status).toBe(409);
+      expect(body.error).toBe("holds_earlier_list");
+      await nothingMade();
+      expect(await stub.adminStatus()).toEqual(before);
+      expect(before).toMatchObject({ state: "ready", hasData: true });
+    },
+  );
+
+  test("a retry after a lost answer succeeds: a ready object that holds nothing is the new household's list", async () => {
+    // The first attempt made the object ready, then its answer was lost and its rows were taken back.
     const stub = env.HOUSEHOLD.getByName(FIRST_HOUSEHOLD_ID);
     expect(await stub.adminInit()).toMatchObject({ ok: true, created: true });
+    expect(await stub.adminStatus()).toMatchObject({ state: "ready", hasData: false });
     const { status, body } = await create("Birch Family", [OTHER_OWNER]);
+    expect(status).toBe(200);
+    expect(body.id).toBe(FIRST_HOUSEHOLD_ID);
+  });
+
+  test("a status that cannot be read is a refusal", async () => {
+    const odd = {
+      getByName: () => ({
+        adminInit: async () => ({ ok: true, created: false, epoch: "e" }),
+        adminStatus: async () => ({ error: "internal" }),
+      }),
+    };
+    const { status, body } = await create("Birch Family", [OTHER_OWNER], {
+      ...SITE,
+      HOUSEHOLD: odd,
+    });
     expect(status).toBe(409);
     expect(body.error).toBe("holds_earlier_list");
     await nothingMade();
-    expect(await stub.adminStatus()).toMatchObject({ state: "ready" });
   });
 
   test("an object that reports data it did not create is refused the same way", async () => {
@@ -660,5 +702,64 @@ describe("an allow-list that does not name the address", () => {
       { email: GUEST, outcome: "not-emailed", reason: "not-listed" },
     ]);
     expect(plunk.calls).toEqual([]);
+  });
+});
+
+describe("household create: the owner check comes first, and a failed rollback is not hidden", () => {
+  test("a refused owner leaves another household's member-made invitation for the batch's other address usable", async () => {
+    await create("Alder Family", [OWNER]);
+    await becomeMemberWith(OWNER, NO_LIST);
+    // A member of the first household has invited GUEST (a member-made invitation, usable).
+    await env.DB.prepare(
+      `INSERT INTO "invite" ("id","email","household_id","role","invited_by","created_at","expires_at","void")
+       SELECT 'inv-x', ?1, ?2, 'member', "user_id", ?3, ?4, 0 FROM "member" LIMIT 1`,
+    )
+      .bind(GUEST, FIRST_HOUSEHOLD_ID, Date.now(), Date.now() + 86_400_000)
+      .run();
+    const usable = () =>
+      count("invite", `WHERE "email" = '${GUEST}' AND "cancelled_at" IS NULL AND "void" = 0`);
+    expect(await usable()).toBe(1);
+    plunk.calls = [];
+    const { status, body } = await create("Birch Family", [OWNER, GUEST]);
+    expect(status).toBe(409);
+    expect(body.error).toBe("owner_unusable");
+    expect(await usable()).toBe(1);
+    expect(await count("household")).toBe(1);
+    expect(plunk.calls).toEqual([]);
+  });
+
+  test("when the rollback itself fails the answer says so, and the log does not claim it was done", async () => {
+    const real = env.DB;
+    let armed = false;
+    const doubled = new Proxy(real, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (prop === "batch") {
+          return (statements: D1PreparedStatement[]) =>
+            armed ? Promise.reject(new Error("db down")) : target.batch(statements);
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as D1Database;
+    const failing = {
+      getByName: () => ({
+        adminInit: async () => {
+          armed = true;
+          throw new Error("object unreachable");
+        },
+      }),
+    };
+    const res = await admin(
+      "/household/create",
+      { name: "Alder Family", emails: [OWNER] },
+      { env: { ...SITE, HOUSEHOLD: failing, DB: doubled } as never },
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "rollback_failed" });
+    // The half-made household is still there, as the answer warns.
+    expect(await count("household")).toBe(1);
+    const line = logged.find((l) => l.includes("household-create")) ?? "";
+    expect(line).toContain('"rolledBack":0');
+    expect(line).not.toContain('"rolledBack":1');
   });
 });
