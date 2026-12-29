@@ -15,6 +15,7 @@ import {
   admin,
   adminJson,
   batchesOf,
+  becomeMember,
   exportRows,
   inHousehold,
   planSample,
@@ -830,6 +831,8 @@ describe("ending sessions and issuing codes", () => {
   });
 
   test("the sign-in code signs in, even after five emailed codes in the hour, and sends nothing", async () => {
+    // A member: the address gets the members' five an hour (an invited address gets fewer a day).
+    await becomeMember();
     for (let i = 0; i < 5; i++) {
       await call("/api/auth/email-otp/send-verification-otp", {
         body: { email: LISTED, type: "sign-in" },

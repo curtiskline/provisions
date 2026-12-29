@@ -36,12 +36,6 @@
   },
   // Names only. A deploy fails when one is missing (current Wrangler "secrets.required").
   "secrets": {
-    "required": [
-      "BETTER_AUTH_SECRET",
-      "ALLOWED_EMAILS",
-      "PLUNK_API_KEY",
-      "EMAIL_FROM",
-      "ADMIN_TOKEN"
-    ]
+    "required": ["BETTER_AUTH_SECRET", "PLUNK_API_KEY", "EMAIL_FROM", "ADMIN_TOKEN"]
   }
 }

@@ -90,3 +90,25 @@ test("a timed-out request is one network_error line with no code or address", as
   expect(logged.join("\n")).not.toContain(CODE);
   expect(logged.join("\n")).not.toContain("someone@example.com");
 });
+
+test("EMAIL_SENDING=off sends nothing and makes no network call, and logs nothing", async () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const result = await sendSignInCode(
+    { ...env, EMAIL_SENDING: "off" },
+    "someone@example.com",
+    CODE,
+  );
+  expect(result).toEqual({ ok: false, error: "sending_off" });
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(plunk.calls).toEqual([]);
+  expect(logged).toEqual([]);
+});
+
+test("only the exact value off stops sending", async () => {
+  for (const value of ["OFF", "on", "", "false", " off"]) {
+    plunk.calls = [];
+    const result = await sendSignInCode({ ...env, EMAIL_SENDING: value }, "a@example.com", CODE);
+    expect(result, value).toEqual({ ok: true });
+    expect(plunk.calls).toHaveLength(1);
+  }
+});

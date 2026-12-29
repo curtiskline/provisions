@@ -56,6 +56,21 @@ describe("sign-in: the two steps", () => {
     expect(m.el.querySelector("input[type=email]")).toBeNull();
   });
 
+  it("after any address is entered the screen says the same words, and does not claim an email was sent", async () => {
+    const seen: string[] = [];
+    for (const address of ["member@example.com", "someone-else@example.com"]) {
+      const m = await screen(makeApp());
+      await requestCodeFor(m, address);
+      const shown = text(m.el);
+      expect(shown).toContain(
+        "If this address was invited, a code is on its way. Use the address your invitation was sent to.",
+      );
+      expect(shown).not.toContain("we sent");
+      seen.push(shown.split(address).join("<address>"));
+    }
+    expect(seen[0]).toBe(seen[1]);
+  });
+
   it("entering the code lands on the list (whole app)", async () => {
     const app = makeApp();
     app.auth.session.mockResolvedValue({ kind: "signed-out" });

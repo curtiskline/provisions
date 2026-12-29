@@ -1,8 +1,11 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { FIRST_HOUSEHOLD_ID } from "../../shared/household-rules.ts";
 import { CODE_LENGTH, createAuth, issueSignInCode } from "../../worker/auth.ts";
 import { claimCodeSlot } from "../../worker/code-limit.ts";
 import { sendSignInCode } from "../../worker/email/send.ts";
+import { inviteAsOperator } from "../../worker/households.ts";
+import { becomeMember } from "./admin-helpers.ts";
 import {
   CODE_PATTERN,
   call,
@@ -145,6 +148,12 @@ describe("requesting a code", () => {
 });
 
 describe("the per-address limit", () => {
+  // These are the MEMBERS' limits (5 an hour, 10 a day). An address that is only invited gets fewer
+  // codes (test/worker/invitation-codes.test.ts), so the address is made a member first.
+  beforeEach(async () => {
+    await becomeMember();
+  });
+
   test("the sixth request in an hour sends nothing but answers the same", async () => {
     const answers: string[] = [];
     for (let i = 0; i < 6; i++) answers.push((await readBody(await requestCode(LISTED))).body);
@@ -178,6 +187,7 @@ describe("the per-address limit", () => {
 
   test("another listed address has its own count", async () => {
     const both = "test@example.com,second@example.com";
+    await inviteAsOperator(env.DB, FIRST_HOUSEHOLD_ID, "second@example.com");
     for (let i = 0; i < 5; i++) await requestCode(LISTED, { env: { ALLOWED_EMAILS: both } });
     await requestCode("second@example.com", { env: { ALLOWED_EMAILS: both } });
     expect(plunk.calls).toHaveLength(6);

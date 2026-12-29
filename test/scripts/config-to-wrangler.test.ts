@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { generate, parseJsonc } from "../../scripts/config-to-wrangler.ts";
+import { generate, LOCAL_ONLY_NAMES, parseJsonc } from "../../scripts/config-to-wrangler.ts";
+import { e2eSecrets, e2eVarsFileText, ensureE2eEnvironment, parseVarsFile } from "../e2e/env.ts";
 
 const BASE = readFileSync(new URL("../../wrangler.base.jsonc", import.meta.url), "utf8");
 
@@ -77,5 +78,56 @@ describe("config-to-wrangler", () => {
 
   test("parseJsonc keeps // inside strings", () => {
     expect(parseJsonc('{ "a": "http://x", /* c */ "b": 1, }')).toEqual({ a: "http://x", b: 1 });
+  });
+});
+
+const FOUR = ["BETTER_AUTH_SECRET", "PLUNK_API_KEY", "EMAIL_FROM", "ADMIN_TOKEN"];
+
+describe("the two forms of the configuration", () => {
+  test("the deployed form lists exactly the four required secrets and adds no vars", () => {
+    const dir = tree({ workerName: "my-list" });
+    generate(dir);
+    const out = read(dir);
+    expect(out.secrets?.required).toEqual(FOUR);
+    expect(Object.keys(out.vars)).toEqual(["APP_NAME"]);
+    expect(readFileSync(join(dir, "wrangler.jsonc"), "utf8")).not.toContain("LOCAL FORM");
+  });
+
+  test("the local form also declares the optional names, and is labelled", () => {
+    const dir = tree();
+    generate(dir, "local");
+    const out = read(dir);
+    expect([...(out.secrets?.required ?? [])].sort()).toEqual(
+      [...FOUR, ...LOCAL_ONLY_NAMES].sort(),
+    );
+    expect(Object.keys(out.vars)).toEqual(["APP_NAME"]);
+    expect(readFileSync(join(dir, "wrangler.jsonc"), "utf8")).toContain("LOCAL FORM");
+    // Regenerating the default form takes the names away again.
+    generate(dir);
+    expect(read(dir).secrets?.required).toEqual(FOUR);
+  });
+
+  test("a vars file with every name loads only through the local form", () => {
+    // Wrangler loads from .dev.vars* only the names `secrets.required` lists. The worker-pool tests
+    // bypass .dev.vars, so this is the check that the browser run's vars file survives.
+    const before = { ...process.env };
+    try {
+      ensureE2eEnvironment();
+      const names = [...parseVarsFile(e2eVarsFileText(e2eSecrets())).found.keys()];
+      expect(names.sort()).toEqual(
+        [...FOUR, "APP_URL", "EMAIL_SENDING", "ADMIN_SIGN_IN_CODES"].sort(),
+      );
+      const deploy = tree();
+      generate(deploy);
+      const local = tree();
+      generate(local, "local");
+      const loaded = (dir: string) => names.filter((n) => read(dir).secrets?.required.includes(n));
+      expect(loaded(local).sort()).toEqual(names.sort());
+      expect(loaded(deploy).sort()).toEqual([...FOUR].sort());
+      // ALLOWED_EMAILS (an old deployment's secret) is loadable locally too.
+      expect(read(local).secrets?.required).toContain("ALLOWED_EMAILS");
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key];
+    }
   });
 });

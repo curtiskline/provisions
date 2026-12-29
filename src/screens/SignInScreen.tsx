@@ -26,6 +26,9 @@ export const MESSAGES = {
   problem: "Something went wrong. Try again in a moment.",
   badAddress: "Enter a valid email address.",
   noAddress: "Enter your email address.",
+  // The same words for every address: the server never says whether one was invited.
+  codeOnItsWay:
+    "If this address was invited, a code is on its way. Use the address your invitation was sent to.",
   shortCode: `Enter the ${CODE_LENGTH}-digit code.`,
 } as const;
 
@@ -203,8 +206,9 @@ export function SignInScreen({
           </>
         ) : (
           <>
+            <p className="text-muted">{MESSAGES.codeOnItsWay}</p>
             <p className="text-muted">
-              Enter the {CODE_LENGTH}-digit code from the email we sent to{" "}
+              Enter the {CODE_LENGTH}-digit code for{" "}
               <strong className="text-text">{pending.email}</strong>.
             </p>
             <TextField

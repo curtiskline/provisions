@@ -37,18 +37,33 @@
 //   /api/admin/members        {}                       -> { members: [{ email, role, joinedAt, listed? }],
 //                                                           invitations: [{ email, createdAt, expiresAt, listed? }] }
 //                                                         (`listed` only while the allow-list is non-empty)
-//   /api/admin/invite         { email }                -> { usable, listed, expiresAt } | 400 bad_request | 409 limit
-//                                                         (the row only: no email is sent; `listed` is false
-//                                                         when a non-empty allow-list does not name the address)
+//   /api/admin/invite         { email }                -> { usable, listed, expiresAt, emailed, reason? } | 400 bad_request
+//                                                         | 409 limit (`listed` is false when a non-empty
+//                                                         allow-list does not name the address; `emailed` says
+//                                                         whether the invitation email went out and, when not,
+//                                                         `reason` is void, no-site-address, sending-off, failed
+//                                                         or refused-name; the invitation exists either way)
 //   /api/admin/invite/cancel  { email }                -> { cancelled } | 404 not_invited
 //   /api/admin/member/remove  { email }                -> { removed: true } | 404 not_a_member
+//   /api/admin/household/delete { confirm }            -> { deleted: true, members } | 400 household_required
+//                                                         | 400 confirm_mismatch | 500 internal
+//                                                         (the household parameter is REQUIRED here, and `confirm`
+//                                                         must repeat it; the object is emptied first, then the
+//                                                         D1 rows go; running it again after a failure is safe)
 //
 // Deployment-wide:
+//   /api/admin/household/create { name, emails }       -> { id, name, invitations: [{ email, outcome, reason? }] }
+//                                                         | 400 invalid_name | invalid_address | no_addresses
+//                                                         | too_many_addresses | 500 internal (nothing is left
+//                                                         behind and nothing is sent). `outcome` is `void`,
+//                                                         `emailed` or `not-emailed` (with `reason` as above).
 //   /api/admin/households     {}                       -> { households: [{ id, name, createdAt, memberCount }] }
 //   /api/admin/sessions/end   { email }                -> { ok: true }
 //   /api/admin/sign-in-code   { email }                -> { code, expiresInSeconds } | 403 not_listed
 //                                                         (not permitted by the list, or neither a member
-//                                                         nor invited)
+//                                                         nor invited). Only while ADMIN_SIGN_IN_CODES is
+//                                                         exactly `on`; otherwise it answers exactly as an
+//                                                         unknown admin route does.
 //   /api/admin/connector-key/create  { email }         -> { key, email, replaced } | 403 not_listed (not a member)
 //   /api/admin/connector-key/list    {}                -> { keys: [{ email, createdAt, lastUsedAt }] }
 //   /api/admin/connector-key/revoke  { email }         -> { revoked }
@@ -61,21 +76,29 @@
 // the token. The key is returned by create and nowhere else.
 
 import type { Context } from "hono";
-import { isHouseholdId } from "../shared/household-rules.ts";
+import { FIRST_HOUSEHOLD_ID, isHouseholdId, normalizeAddress } from "../shared/household-rules.ts";
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
 import { listPermits, normalizeEmail, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
 import { createKey, listKeys, revokeKey } from "./connector-keys.ts";
+import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
+import type { Env } from "./env.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
 import {
   cancelInvite,
+  canOwnNewHousehold,
+  createHousehold,
+  deleteHouseholdRows,
   ensureFirstHousehold,
+  getHousehold,
   inviteAsOperator,
   listHouseholds,
   listMembers,
   listPendingInvites,
   removeMember,
+  resetCodeAllowance,
+  rollBackNewHousehold,
 } from "./households.ts";
 import { authMembership, membershipOfAddress } from "./membership.ts";
 import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
@@ -172,18 +195,23 @@ type Run = (c: Context<AppEnv>, body: Json, household: HouseholdId | null) => Pr
  * Every admin route and how far it reaches. Exported so a test can enumerate it: a route added here
  * without an entry in test/worker/isolation.test.ts fails that test.
  */
-export const ADMIN_ROUTES = new Map<string, { action: string; scope: AdminScope; run: Run }>();
+export const ADMIN_ROUTES = new Map<
+  string,
+  { action: string; scope: AdminScope; run: Run; enabled?: (env: Env) => boolean }
+>();
 
 /** A deployment-wide route: by address, or global. It never receives a household. */
 const route = (
   path: string,
   action: string,
   handle: (c: Context<AppEnv>, body: Json) => Promise<Response>,
+  enabled?: (env: Env) => boolean,
 ) =>
   ADMIN_ROUTES.set(`POST ${PREFIX}${path}`, {
     action,
     scope: "deployment",
     run: (c, body) => handle(c, body),
+    ...(enabled === undefined ? {} : { enabled }),
   });
 
 /** A household-scoped route: `handleAdmin` resolves and checks the household before it runs. */
@@ -321,22 +349,27 @@ route("/sessions/end", "end-sessions", async (c, body) => {
   return c.json({ ok: true });
 });
 
-route("/sign-in-code", "sign-in-code", async (c, body) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  if (!authConfigured(c.env)) return c.json({ error: "not_configured" }, 503);
-  // The list must permit the address AND it must be a member or invited (the first-household step
-  // runs if nobody is found).
-  const code = await issueSignInCode(
-    authFor(c),
-    c.env.ALLOWED_EMAILS,
-    email,
-    authMembership(c.env.DB, c.env.ALLOWED_EMAILS),
-  );
-  log("sign-in-code");
-  if (code === null) return c.json({ error: "not_listed" }, 403);
-  return c.json({ code, expiresInSeconds: CODE_SECONDS });
-});
+route(
+  "/sign-in-code",
+  "sign-in-code",
+  async (c, body) => {
+    const email = addressOf(body);
+    if (email === null) return badRequest(c);
+    if (!authConfigured(c.env)) return c.json({ error: "not_configured" }, 503);
+    // The list must permit the address AND it must be a member or invited (the first-household step
+    // runs if nobody is found).
+    const code = await issueSignInCode(
+      authFor(c),
+      c.env.ALLOWED_EMAILS,
+      email,
+      authMembership(c.env.DB, c.env.ALLOWED_EMAILS),
+    );
+    log("sign-in-code");
+    if (code === null) return c.json({ error: "not_listed" }, 403);
+    return c.json({ code, expiresInSeconds: CODE_SECONDS });
+  },
+  (env) => env.ADMIN_SIGN_IN_CODES === "on",
+);
 
 route("/connector-key/create", "connector-key-create", async (c, body) => {
   const email = addressOf(body);
@@ -422,7 +455,6 @@ scoped("/members", "members", async (c, _body, hid) => {
 scoped("/invite", "invite", async (c, body, hid) => {
   const email = addressOf(body);
   if (email === null) return badRequest(c);
-  // Makes the row only: no email is sent in this version (the person signs in with a code as usual).
   const result = await inviteAsOperator(c.env.DB, hid, email);
   if (result.outcome !== "invited") {
     log("invite", { invited: 0 }, hid);
@@ -431,13 +463,31 @@ scoped("/invite", "invite", async (c, body, hid) => {
     return c.json({ error: "no_household" }, 404);
   }
   // The operator may be told: usable (a person can sign in with it) or void (the address is already
-  // a member, or already has a usable invitation the operator made), and whether the allow-list
-  // would stop them (a non-empty list that does not name the address).
+  // a member, or already has a usable invitation the operator made), whether the allow-list would
+  // stop them (a non-empty list that does not name the address), and whether the email went out.
   const usable = result.serverOnlyEmailToSend !== null;
   const listed = listPermits(c.env.ALLOWED_EMAILS, email);
-  log("invite", { invited: 1, usable: usable ? 1 : 0, listed: listed ? 1 : 0 }, hid);
+  // A usable invitation means the address is not a member: give it a fresh code allowance (the
+  // operator's remedy for an invited person locked out for the day). Never for a void invitation.
+  if (usable) await resetCodeAllowance(c.env.DB, [email]);
+  const outcome = await emailInvitation(c.env, hid, result.serverOnlyEmailToSend);
+  log(
+    "invite",
+    {
+      invited: 1,
+      usable: usable ? 1 : 0,
+      listed: listed ? 1 : 0,
+      emailed: outcome === "sent" ? 1 : 0,
+    },
+    hid,
+  );
   const pending = (await listPendingInvites(c.env.DB, hid)).find((i) => i.email === email);
-  return c.json({ usable, listed, expiresAt: pending?.expiresAt ?? null });
+  return c.json({
+    usable,
+    listed,
+    expiresAt: pending?.expiresAt ?? null,
+    ...emailAnswer(outcome),
+  });
 });
 
 scoped("/invite/cancel", "invite-cancel", async (c, body, hid) => {
@@ -469,6 +519,155 @@ scoped("/member/remove", "member-remove", async (c, body, hid) => {
   log("member-remove", { removed: result === "removed" ? 1 : 0 }, hid);
   if (result !== "removed") return c.json({ error: "not_a_member" }, 404);
   return c.json({ removed: true });
+});
+
+/** What the operator is told about one invitation's email. Operator routes only: a member-facing route must not show this. */
+const emailAnswer = (
+  outcome: InvitationOutcome,
+): { emailed: boolean; reason?: InvitationOutcome } =>
+  outcome === "sent" ? { emailed: true } : { emailed: false, reason: outcome };
+
+/** The most addresses one `household/create` request may name. */
+export const MAX_CREATE_ADDRESSES = 10;
+
+route("/household/create", "household-create", async (c, body) => {
+  const { name, emails } = body;
+  if (typeof name !== "string" || name.length > 200) return c.json({ error: "invalid_name" }, 400);
+  if (!Array.isArray(emails) || emails.length === 0) return c.json({ error: "no_addresses" }, 400);
+  if (emails.length > MAX_CREATE_ADDRESSES) return c.json({ error: "too_many_addresses" }, 400);
+  if (!emails.every((e) => typeof e === "string" && e.length <= 254)) {
+    return c.json({ error: "invalid_address" }, 400);
+  }
+  // Decided before anything is written: createHousehold cancels member-made invitations for every
+  // address in the batch, and a rollback cannot put them back. (The check after it stays as a
+  // backstop for a race.)
+  if (!(await canOwnNewHousehold(c.env.DB, emails[0] as string))) {
+    log("household-create", { created: 0, ownerVoid: 1 });
+    return c.json({ error: "owner_unusable" }, 409);
+  }
+  const created = await createHousehold(c.env.DB, name, emails as string[], c.env.ALLOWED_EMAILS);
+  if (created.outcome !== "created") {
+    log("household-create", { created: 0 });
+    return c.json({ error: created.outcome.replace("-", "_") }, 400);
+  }
+  const voided = new Set(created.voided);
+  // The ordered, normalised, de-duplicated addresses (the input order, as createHousehold used).
+  const ordered = [...new Set((emails as string[]).map(normalizeAddress))];
+  // The first address becomes the owner. If its invitation is void (already a member, or already
+  // invited by the operator) nobody could own the household: take it all back.
+  // The rollback can itself fail: say so truthfully, never that it was done when it was not.
+  const tryRollBack = async (): Promise<boolean> => {
+    try {
+      await rollBackNewHousehold(c.env.DB, created.id);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (voided.has(ordered[0] as string)) {
+    const rolledBack = await tryRollBack();
+    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0, ownerVoid: 1 });
+    return rolledBack
+      ? c.json({ error: "owner_unusable" }, 409)
+      : c.json({ error: "rollback_failed" }, 500);
+  }
+  // Make the new household's object ready, as `init` does. If it cannot be (or the call throws),
+  // take the rows back: a household whose object is unusable would be listed and could take people in.
+  let hid: HouseholdId | null = null;
+  let stored: Awaited<ReturnType<typeof getHousehold>> = null;
+  let failure: "internal" | "holds_earlier_list" | null = "internal";
+  try {
+    hid = await existingHouseholdId(c.env.DB, created.id);
+    const ready = hid === null ? null : await householdStub(c.env, hid).adminInit();
+    if (hid !== null && ready !== null) {
+      if (ready.ok && ready.created) failure = null;
+      // The id `household` is the one a deployment upgraded from a single household uses for its
+      // old list. If that object is ready but was not made just now, this household would open
+      // it, unless it verifiably holds nothing at all (an earlier failed attempt of this very
+      // command leaves exactly that behind). `hasData` covers every table: items, item keys,
+      // lines (pointers), purchases and adds (history), stores, applied changes (op_log) and the
+      // change index. When the status cannot be read, refuse.
+      else if (hid === FIRST_HOUSEHOLD_ID && ready.ok && !ready.created) {
+        const status = await householdStub(c.env, hid).adminStatus();
+        const pristine =
+          !("error" in status) && status.state === "ready" && !status.hasData && !status.wiping;
+        failure = pristine ? null : "holds_earlier_list";
+      } else if (
+        hid === FIRST_HOUSEHOLD_ID &&
+        !ready.ok &&
+        (ready.error === "has_data" || ready.error === "importing")
+      ) {
+        failure = "holds_earlier_list";
+      } else if (ready.ok) failure = null;
+    }
+    if (failure === null && hid !== null) stored = await getHousehold(c.env.DB, hid);
+  } catch {
+    failure = "internal";
+  }
+  if (failure !== null || hid === null) {
+    const rolledBack = await tryRollBack();
+    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0 });
+    if (!rolledBack) return c.json({ error: "rollback_failed" }, 500);
+    return failure === "holds_earlier_list"
+      ? c.json({ error: "holds_earlier_list" }, 409)
+      : c.json({ error: "internal" }, 500);
+  }
+  const householdName = stored?.name ?? "";
+  // The operator gave these addresses a usable invitation: each starts a fresh code allowance.
+  await resetCodeAllowance(c.env.DB, created.toEmail);
+  const outcomes = new Map<string, InvitationOutcome>();
+  await Promise.all(
+    created.toEmail.map(async (address) => {
+      let outcome: InvitationOutcome;
+      try {
+        outcome = await emailInvitation(c.env, hid, {
+          address,
+          householdName,
+          inviterAddress: null,
+        });
+      } catch {
+        outcome = "failed";
+      }
+      outcomes.set(address, outcome);
+    }),
+  );
+  const invitations = ordered.map((address) => {
+    const outcome: InvitationOutcome = voided.has(address)
+      ? "void"
+      : (outcomes.get(address) ?? "failed");
+    if (outcome === "void") return { email: address, outcome: "void" };
+    return outcome === "sent"
+      ? { email: address, outcome: "emailed" }
+      : { email: address, outcome: "not-emailed", reason: outcome };
+  });
+  log(
+    "household-create",
+    {
+      created: 1,
+      addresses: ordered.length,
+      emailed: [...outcomes.values()].filter((o) => o === "sent").length,
+    },
+    hid,
+  );
+  return c.json({ id: hid, name: householdName, invitations });
+});
+
+scoped("/household/delete", "household-delete", async (c, body, hid) => {
+  // Deleting is never aimed at "the only household": the id must be in the query AND repeated in
+  // the body, and the server compares both with the household it resolved.
+  const given = new URL(c.req.url).searchParams.getAll("household");
+  if (given.length !== 1) return c.json({ error: "household_required" }, 400);
+  if (body.confirm !== hid) return c.json({ error: "confirm_mismatch" }, 400);
+  // The object first: if this fails nothing else is touched. If the D1 step fails after it, the
+  // household still exists (now empty) and the same command can be run again.
+  const emptied = await householdStub(c.env, hid).destroy();
+  if (!emptied.ok) {
+    log("household-delete", { deleted: 0 }, hid);
+    return internal(c);
+  }
+  const { householdDeleted, membersRemoved } = await deleteHouseholdRows(c.env.DB, hid);
+  log("household-delete", { deleted: householdDeleted ? 1 : 0, members: membersRemoved }, hid);
+  return c.json({ deleted: true, members: membersRemoved });
 });
 
 // ---- the household parameter -------------------------------------------------------------------
@@ -518,7 +717,8 @@ export async function handleAdmin(c: Context<AppEnv>): Promise<Response> {
   }
 
   const entry = ADMIN_ROUTES.get(`${c.req.method} ${raw}`);
-  if (entry === undefined) {
+  // A route that is switched off answers exactly as a route that does not exist.
+  if (entry === undefined || (entry.enabled !== undefined && !entry.enabled(c.env))) {
     log("unknown");
     return notFound(c);
   }

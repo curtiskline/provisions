@@ -105,6 +105,21 @@ Use the admin tool from the same version as the server:
   If the file has stores, it stops before it changes anything and says the server is older than the
   tool. Deploy the current version first, then run it again.
 
+## An existing deployment and invitations
+
+Nothing is required: a deployment from before invitation emails keeps working as it is, including
+its `ALLOWED_EMAILS`. Invitation emails need the Worker to know its own address. Until `APP_URL` is
+set, `invite` records the invitation and says the email was NOT sent, and you tell the person
+yourself. Set it once, to the address people use (`https://host`, no path):
+
+```sh
+echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-name>
+```
+
+`npm run setup` on an existing deployment sets it too when it is missing (it never overwrites one).
+The optional settings `EMAIL_SENDING` and `ADMIN_SIGN_IN_CODES` are described in
+[self-hosting](self-hosting.md#the-secrets).
+
 ## Rolling back
 
 After the stores release has run, do not go back to a version from before it. That old version

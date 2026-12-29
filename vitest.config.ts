@@ -43,6 +43,9 @@ export default defineConfig({
                 PLUNK_API_KEY: "test-plunk-key",
                 EMAIL_FROM: "sender@example.com",
                 ADMIN_TOKEN: "test-admin-token",
+                // The tests make people members with admin sign-in codes; a test of the switch
+                // overrides this.
+                ADMIN_SIGN_IN_CODES: "on",
               },
             },
           })),

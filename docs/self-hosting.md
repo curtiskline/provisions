@@ -42,9 +42,9 @@ Nothing else runs. The Worker's only request to anywhere else is to Plunk, to se
 2. A Plunk account and a sending domain that Plunk shows as verified. See
    [the email domain](#the-email-domain).
 3. git, Node 24 or newer and npm. `openssl` is needed only for [setup by hand](#setup-by-hand).
-4. The addresses of the people who may sign in. The first time the app runs, this list becomes the
-   first household's members; after that, a person gets in by being a member or holding an
-   invitation (see [people](#people)).
+4. The addresses of the first household's people (up to 10 at setup; more can be invited later). Setup
+   makes the household from them as its last step and emails each an invitation. After that, a
+   person gets in by being a member or holding an invitation (see [people](#people)).
 
 ## Setup with the script
 
@@ -61,7 +61,8 @@ The script asks for, or reads from flags and the environment:
 | Worker name | `--worker-name` | `PROVISIONS_WORKER_NAME` |
 | App name (shown on the phone) | `--app-name` | `PROVISIONS_APP_NAME` |
 | Custom domain, or `none` | `--domain` | `PROVISIONS_DOMAIN` |
-| Addresses allowed to sign in | `--emails` | `PROVISIONS_ALLOWED_EMAILS` |
+| Addresses of the first household's people | `--emails` | `PROVISIONS_ALLOWED_EMAILS` |
+| Name of the first household (default `Home`) | `--household-name` | `PROVISIONS_HOUSEHOLD_NAME` |
 | Sender address | `--email-from` | `PROVISIONS_EMAIL_FROM` |
 | Plunk secret API key | none | `PLUNK_API_KEY`, or asked for without echo |
 
@@ -70,8 +71,9 @@ The key is never accepted as a flag, so it does not reach your shell history. Ot
 is an error), `--set-secrets` sets the secrets again on a Worker that already exists, and
 `--adopt-existing` confirms a deploy over a Worker this folder has no record of (see below).
 
-Both people's addresses go in the one allow-list question, separated by commas. Setup's question
-accepts up to 20 addresses; the Worker itself sets no limit.
+The people's addresses go in the one question, separated by commas. Setup accepts up to 10, which
+is what `household create` takes. There is no allow-list: a fresh deployment is never given
+`ALLOWED_EMAILS`.
 
 The steps, in order:
 
@@ -82,11 +84,21 @@ The steps, in order:
 5. Create the admin token file if there is none (see [the admin token](#the-admin-token)). It never
    replaces an existing file and never prints the token.
 6. Build the app.
-7. Deploy. The first deploy creates the five secrets (see [the secrets](#the-secrets)) from a file
+7. Deploy. The first deploy creates the four secrets (see [the secrets](#the-secrets)) from a file
    in a private folder outside the repository. The file is deleted afterwards, also when the deploy
-   fails. Later runs deploy without touching the secrets.
-8. Wait for `/api/health`, then run `node scripts/admin.ts init`, which makes the list ready and
-   empty.
+   fails. Later runs deploy without touching the secrets. Right after the deploy, setup tells the
+   Worker its address as the secret `APP_URL` (the way invitation emails know where to point; the
+   address comes from the deploy output, so it cannot be set earlier). A re-run on an existing
+   Worker looks at the secret names and sets `APP_URL` only when it is missing (an earlier run may
+   have stopped first); it never overwrites one that is there, so a deployment on its own domain
+   keeps its value (`--set-secrets` sets it again). Setup never sets `ADMIN_SIGN_IN_CODES` or
+   `EMAIL_SENDING`.
+8. Wait for `/api/health`.
+9. Make the first household, last. Setup asks the deployment for its households
+   (`node scripts/admin.ts households`) and, only when there are none, runs
+   `node scripts/admin.ts household create "<name>" <addresses...>`, which emails each person an
+   invitation. A deployment that already has a household is left alone. If any invitation was not
+   emailed, the last lines of setup say so (instead of "finished") and how to send it again.
 
 Every answer is checked before step 2, so a mistyped address stops the run with nothing created. If
 a step fails, the message names it. Run `npm run setup` again and it carries on: what exists is
@@ -116,8 +128,10 @@ A Worker that is already there, when this folder did not deploy it:
   use a separate clone.
 
 On a re-run only the Worker name, app name and domain are asked (with the saved answers as
-defaults). The addresses, sender and Plunk key are asked only on the first deploy, or with
-`--set-secrets`.
+defaults). The addresses are asked only for a new Worker; the sender and Plunk key only on the first
+deploy or with `--set-secrets` (which also sets `APP_URL` again). `--emails` with `--set-secrets`
+changes nothing about who may sign in: setup prints that, and an old deployment's `ALLOWED_EMAILS`
+is changed by hand with `npx wrangler secret put ALLOWED_EMAILS`.
 
 ## Setup by hand
 
@@ -154,7 +168,7 @@ placeholders.
    openssl rand -hex 32 > ~/.config/provisions/admin-token
    ```
 
-5. Write the five secrets to a JSON file outside the repository that only you can read. A Worker
+5. Write the four secrets to a JSON file outside the repository that only you can read. A Worker
    that does not exist yet cannot take `wrangler secret put`, so the first deploy carries them. Use
    JSON, not a `.env` file: Wrangler expands `$` in `.env` values.
 
@@ -162,7 +176,6 @@ placeholders.
    {
      "BETTER_AUTH_SECRET": "<64 random hex characters>",
      "ADMIN_TOKEN": "<the contents of the admin token file>",
-     "ALLOWED_EMAILS": "<address-one>,<address-two>",
      "PLUNK_API_KEY": "<your Plunk secret key>",
      "EMAIL_FROM": "<an address on your verified sending domain>"
    }
@@ -178,10 +191,13 @@ placeholders.
    rm <path-to-the-secrets-file>
    ```
 
-7. Set the list up. The address is the one Wrangler printed, or your custom domain:
+7. Tell the Worker its own address (the one Wrangler printed, or your custom domain, with no path),
+   so invitation emails can link to it, then make the first household. Both take the address
+   again on the command line:
 
    ```sh
-   node scripts/admin.ts init --url https://<your-address>
+   echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-name>
+   node scripts/admin.ts household create --url https://<your-address> -- "Home" <address-one> <address-two>
    ```
 
 Worker names are per account. If the name is already used by a Worker on your account, a deploy
@@ -210,11 +226,12 @@ For Plunk's limits and cost, see its pricing page (useplunk.com).
 Work down this list.
 
 1. **The address is not allowed in.** An address that is not a member of a household and holds no
-   invitation, or that is not on `ALLOWED_EMAILS` while that list is set, gets nothing, by design,
-   and the app behaves the same as for anyone else, so nobody can learn who is a member. Check the
-   spelling against the list you set and run `node scripts/admin.ts members` (see
-   [people](#people)).
-2. **The limits.** Each address can be sent at most 5 codes in an hour and 10 in 24 hours. Past
+   invitation (or, on a deployment that still has `ALLOWED_EMAILS`, is not on that list) gets
+   nothing, by design, and the app behaves the same as for anyone else, so nobody can learn who is
+   a member. The sign-in screen says only "If this address was invited, a code is on its way." Check
+   the spelling and run `node scripts/admin.ts members` (see [people](#people)).
+2. **The limits.** A member can be sent at most 5 codes in an hour and 10 in 24 hours; an address
+   that is only invited (not yet a member) at most 3 in 24 hours. Past
    that, nothing is sent, and nothing is logged. See
    [sign-in codes and the daily limit](#sign-in-codes-and-the-daily-limit). Look in the spam folder.
 3. **Plunk.** Check that the domain still shows as verified in Plunk, that `PLUNK_API_KEY` is the
@@ -225,7 +242,9 @@ Work down this list.
    answer) or `network_error`. A failure earlier in the process writes `email.request_failed`
    with a `stage` and an error class. The lines never carry the address or the code.
 5. **Meanwhile**, get in with a code from the admin tool, which uses no email:
-   `node scripts/admin.ts sign-in-code <address>`.
+   `node scripts/admin.ts sign-in-code <address>`. This works only when the deployment has the
+   setting `ADMIN_SIGN_IN_CODES` set to exactly `on`; otherwise the tool says codes from the tool
+   are switched off. See [the settings](#the-secrets).
 
 ## The address is permanent
 
@@ -244,48 +263,65 @@ Decide before the first deploy:
 ## People
 
 A person gets in by being a **member** of a household or by holding an **invitation** to one, and
-signing in with an emailed code. The secret `ALLOWED_EMAILS` (addresses separated by commas) is an
-additional gate while it is set: an address that is not on it is refused, and nothing is deleted.
-Addresses match after trimming and lowercasing, nothing more. `a+b@example.com` is a different
-address from `a@example.com`. A list that is empty or missing gates nobody.
+signing in with an emailed code. Addresses match after trimming and lowercasing, nothing more.
+`a+b@example.com` is a different address from `a@example.com`. Each household has a name that is
+shown in the invitation email. A deployment can have many households; nobody sees another's list.
 
-When the app first runs after an upgrade from a version without households, the current list is
-turned into the first household: the people on it who already have accounts become its members (the
-first one that has an account is the owner) and the others get invitations that do not expire.
-
-At that one moment (the first request after upgrading, and never again) everything that belongs to an
-address that is NOT on the list is deleted: its account, its sessions, its Claude connector key and
-any sign-in codes waiting for it. The list's data (the items, the history) is not touched. So make
-sure `ALLOWED_EMAILS` is right before you upgrade, and do not edit it in the same step. After that
-moment, taking an address off the list only refuses that person; nothing is deleted.
-
-To add a person, invite them, and while `ALLOWED_EMAILS` is set also add their address to it
-(`npx wrangler secret put ALLOWED_EMAILS` asks for the full new list and takes effect at once):
+To make a household, with the people to invite (up to 10), and to email each of them:
 
 ```sh
-node scripts/admin.ts invite <address>
+node scripts/admin.ts household create "<name>" <address> [<address>...]
 ```
 
-This records the invitation only: no email is sent yet. Tell the person yourself; they ask for a
-code on the sign-in screen as usual and join on their first sign-in. `node scripts/admin.ts members`
-lists the members and pending invitations and marks anyone the list is blocking, and
-`invite cancel <address> --yes` withdraws an invitation.
+It prints the household's id and, for each address, whether the invitation email was sent. The
+first address becomes the owner when they join. If an email could not be sent (see below), it says
+why, and you tell that person yourself: they open the site and sign in with the address.
+
+To invite one more person to a household:
+
+```sh
+node scripts/admin.ts invite <address> [--household <id>]
+```
+
+The person gets an email that says who invited them, the household's name, the site's address,
+that they sign in with a code (there is no password) and that it lasts 7 days. They ask for a code
+on the sign-in screen as usual and join on their first sign-in. The wording is fixed and nothing in
+it comes from the person typing it except the household's name, which the Worker refuses to email
+if it looks like a link or contains control characters. `node scripts/admin.ts members` lists the
+members and pending invitations, and `invite cancel <address> --yes` withdraws an invitation.
+
+The email is sent only when `APP_URL` is set to the site's own address (see below) and
+`EMAIL_SENDING` is not `off`; otherwise the tool says "NOT sent" and why, and you tell the person
+yourself.
 
 To remove a person, run `node scripts/admin.ts member remove <address> --yes`. That deletes their
-account, sessions and Claude connector key. Taking an address off `ALLOWED_EMAILS` does NOT remove
-anyone: while the list is set, a person who is not on it is refused (their sessions end as soon as
-any of their phones next makes a request, and each phone shows "Sign in to sync"), and putting the
-address back lets them sign in again. Before you delete the list, remove or cancel whoever it was
-blocking.
+account, sessions and Claude connector key. It does not delete anything that person added to the
+list, which belongs to the household.
 
 Removing a member:
 
 - ends all of that person's sessions on the server at once;
 - deletes that person's Claude connector key;
-- does not delete anything that person added to the list, which belongs to the household;
 - does not clear the phone's copy. The app keeps the list and any waiting changes on that phone
   until someone signs out in the app or removes it. Only signing out deletes the local copy. If that
   matters, ask them to sign out or remove the app and its data.
+
+An invited person who has not signed in yet can be sent only 3 codes a day (a stranger who knows the
+address, or the person themselves using Safari and then the Home Screen app, can use them up). The
+fix is the operator's: `invite cancel <address> --yes` and then `invite <address> [--household <id>]`
+(or `household create`) forgets that address's code requests and gives a fresh allowance. It never
+does this for a member. The other way out is `ADMIN_SIGN_IN_CODES=on` and `sign-in-code <address>`.
+
+An address that the old `ALLOWED_EMAILS` (if the deployment still has one) does not name is not
+emailed: `invite` and `household create` say "not on ALLOWED_EMAILS" for it, because no code would
+ever arrive.
+
+`household create` refuses when its first address (the owner) already belongs to a household or has
+an invitation (nothing is made), and when the deployment still holds a list from before households
+that has not been upgraded: set `ALLOWED_EMAILS` to its members and make any request (for
+example `node scripts/admin.ts households`; that is the upgrade step), and use `household create`
+for others afterwards. WARNING: the upgrade step deletes the accounts, sessions and sign-in codes of
+every address NOT on that list, so the list must name every current member.
 
 To end someone's sessions without removing them, for example after a lost phone:
 
@@ -295,17 +331,59 @@ node scripts/admin.ts end-sessions <address>
 
 They then sign in again with a new code. The address you type is in your shell history.
 
+### Deleting a household
+
+EXPORT FIRST. Deleting a household removes its list, history, members' accounts, sessions, connector
+keys, invitations and waiting sign-in codes, and it cannot be undone:
+
+```sh
+node scripts/admin.ts export --household <id>
+node scripts/admin.ts household delete --household <id> --yes
+```
+
+`--household` is always required, even when there is only one household. Without `--yes` the tool
+shows what would be deleted and deletes nothing. If a delete does not finish, run the same command
+again: it carries on.
+
+### A deployment that has `ALLOWED_EMAILS`
+
+A deployment set up before households keeps working untouched. While the secret `ALLOWED_EMAILS` is
+set it is still an additional gate: an address that is not on it is refused, and putting it back
+lets that person in again. The first time the app ran after upgrading, the list became the first
+household (people who already had accounts became members, the first of them the owner; the others
+got invitations that do not expire), and everything belonging to an address not on the list was
+deleted at that one moment. New deployments never have this secret. Once `members` shows the right
+people you can remove it (`npx wrangler secret delete ALLOWED_EMAILS`); remove or cancel anyone it
+was blocking first. While it is set, to add a person also add their address to it (`npx wrangler
+secret put ALLOWED_EMAILS` asks for the full new list and takes effect at once).
+
 ## The secrets
 
-There are five. They are Worker secrets, set through Wrangler, never in the repository.
+There are four secrets, and three settings. They are all Worker secrets, set through Wrangler, never in the repository.
 
 | Secret | What it is for | If you change it |
 |---|---|---|
 | `BETTER_AUTH_SECRET` | Signs the session cookies. At least 32 characters. | Everyone is signed out and signs in again. |
 | `ADMIN_TOKEN` | Lets the admin tool in. At least 32 characters. Shorter or missing: the admin routes answer 404. | The admin tool stops working until the token file holds the same value. |
-| `ALLOWED_EMAILS` | An additional gate on who may sign in, while it is set. | Takes effect at once. See [people](#people). |
 | `PLUNK_API_KEY` | Sends the codes. | A wrong key stops codes being sent. People already signed in stay signed in. |
 | `EMAIL_FROM` | The sender of the codes. | A sender Plunk does not accept stops codes being sent. |
+
+The settings are optional:
+
+| Setting | What it is for | Notes |
+|---|---|---|
+| `APP_URL` | The site's own address, `https://host` with no path, used only in invitation emails (never taken from a request). Setup sets it. | Missing or invalid: invitations are recorded but not emailed, and the tool says so. |
+| `EMAIL_SENDING` | The exact value `off` stops every email the Worker would send, invitations and sign-in codes alike. | Anything else, or unset, sends. For testing only. |
+| `ADMIN_SIGN_IN_CODES` | The exact value `on` lets the admin tool's `sign-in-code` command work. | Anything else: the route answers as if it did not exist and the tool says codes are switched off. Setup never sets it. |
+| `ALLOWED_EMAILS` | Old deployments only: an additional gate on who may sign in. See [people](#people). | Takes effect at once. |
+
+Locally, `npm run dev` and the browser tests use a LOCAL form of the generated Wrangler config
+(`node scripts/config-to-wrangler.ts --local`) that also lists the settings, so a `.dev.vars` file
+can carry them (Wrangler loads only the names the config lists). `npm run build` and `npm run
+deploy` make the normal form, which lists exactly the four secrets, and `npm run deploy` refuses a
+build made from the local form. Deploy only with `npm run deploy` (it rebuilds the deployed form and
+checks the target): a bare `wrangler deploy` after `npm run dev` or a browser-test run would try to
+ship the local form, which fails on a deployment that lacks the optional secrets.
 
 To change one:
 
@@ -319,12 +397,12 @@ Do not put a secret on a command line. To change the sign-in secret without seei
 openssl rand -hex 32 | npx wrangler secret put BETTER_AUTH_SECRET
 ```
 
-`npm run setup -- --set-secrets` sets the other four again from your answers and the token file. It
+`npm run setup -- --set-secrets` sets the other secrets and `APP_URL` again from your answers and the token file. It
 leaves the sign-in secret alone, because changing it signs everyone out.
 
 ## Connector keys
 
-Besides the five secrets, a deployment can hold API keys for the Claude connector. They are not
+Besides the secrets, a deployment can hold API keys for the Claude connector. They are not
 Worker secrets: each is made with the admin tool and kept in the D1 database as a scrambled copy
 (a SHA-256 hash), one per member address.
 
@@ -372,12 +450,14 @@ Keep it as private as a password.
 
 ## Sign-in codes and the daily limit
 
-Each address can be sent at most 5 sign-in codes in an hour and 10 in 24 hours. A code lasts 10
-minutes and allows 5 tries. A session lasts 180 days.
+A member can be sent at most 5 sign-in codes in an hour and 10 in 24 hours. An address that is only
+invited (not yet a member) can be sent at most 3 in 24 hours, so a guessed invited address cannot
+be used to send many emails. A code lasts 10 minutes and allows 5 tries. A session lasts 180 days.
 
-The limit counts requests for listed addresses, and anyone can make a request. So someone who knows
-a listed address can use up that address's codes for the day, and the real owner then gets no email.
-The way round it is a code from the admin tool, which does not use the limit or email:
+The limit counts requests for known addresses, and anyone can make a request. So someone who knows
+an address can use up its codes for the day, and the real owner then gets no email. The way round
+it, when the deployment has `ADMIN_SIGN_IN_CODES=on`, is a code from the admin tool, which does not
+use the limit or email:
 
 ```sh
 node scripts/admin.ts sign-in-code <address>

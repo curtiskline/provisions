@@ -11,18 +11,48 @@
 //    .provisions.local.json;
 //  - the build in dist/ is the browser-test build. That run (test/e2e/serve.ts) builds with fake
 //    secrets and leaves a copy of them in dist/<worker>/.dev.vars; deploying it would publish the
-//    test configuration. The fake sending key and the first test address are the marks of it.
+//    test configuration. Its marks are the fake sending key, the test server's APP_URL and
+//    ADMIN_SIGN_IN_CODES=on in that vars file, and the LOCAL form of the Worker configuration (which
+//    declares the optional settings; see scripts/config-to-wrangler.ts) in wrangler.jsonc or the
+//    build's own configuration.
 // It never prints a file's content, only what is wrong.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseJsonc, validateLocal } from "./config-to-wrangler.ts";
-import { E2E_FAKE_KEY_PREFIX, E2E_PHONE_A_EMAIL } from "./e2e-marks.ts";
+import { LOCAL_ONLY_NAMES, parseJsonc, validateLocal } from "./config-to-wrangler.ts";
+import { E2E_APP_URL, E2E_FAKE_KEY_PREFIX } from "./e2e-marks.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** What the browser-test build writes (see scripts/e2e-marks.ts, which test/e2e/env.ts also uses). */
-export const E2E_MARKS = [E2E_FAKE_KEY_PREFIX, E2E_PHONE_A_EMAIL] as const;
+/**
+ * What the browser-test build writes into its vars file, by name: a value that makes the build a
+ * test build (see scripts/e2e-marks.ts, which test/e2e/env.ts builds its values from).
+ */
+export const E2E_VAR_MARKS: Record<string, (value: string) => boolean> = {
+  PLUNK_API_KEY: (value) => value.startsWith(E2E_FAKE_KEY_PREFIX),
+  APP_URL: (value) => value === E2E_APP_URL,
+  ADMIN_SIGN_IN_CODES: (value) => value === "on",
+};
+
+/** The names of a vars file whose values are test marks. Never returns a value. */
+export function markedVarNames(text: string): string[] {
+  const names: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^([A-Z][A-Z0-9_]*)=(['"`]?)(.*)\2$/.exec(line.trim());
+    const mark = match?.[1] === undefined ? undefined : E2E_VAR_MARKS[match[1]];
+    if (match !== null && mark?.(match[3] as string)) names.push(match[1] as string);
+  }
+  return names;
+}
+
+/** True when a Worker configuration is the local form: it declares a name only that form declares. */
+export function isLocalForm(config: unknown): boolean {
+  const required = (config as { secrets?: { required?: unknown } } | null)?.secrets?.required;
+  return (
+    Array.isArray(required) &&
+    LOCAL_ONLY_NAMES.some((name) => (required as unknown[]).includes(name))
+  );
+}
 
 function readJson(path: string): { value?: unknown; error?: string } {
   try {
@@ -69,10 +99,18 @@ export function checkTarget(root: string): string[] {
   const generated = join(root, "wrangler.jsonc");
   if (!existsSync(generated)) {
     problems.push("wrangler.jsonc has not been generated: run `npm run config`");
-  } else if (databaseIdOf(readJson(generated).value) !== localId) {
-    problems.push(
-      "wrangler.jsonc names a different database from .provisions.local.json: run `npm run config`",
-    );
+  } else {
+    const config = readJson(generated).value;
+    if (databaseIdOf(config) !== localId) {
+      problems.push(
+        "wrangler.jsonc names a different database from .provisions.local.json: run `npm run config`",
+      );
+    }
+    if (isLocalForm(config)) {
+      problems.push(
+        "wrangler.jsonc is the local form (for `npm run dev` and the browser tests): run `npm run config`",
+      );
+    }
   }
 
   const dist = join(root, "dist");
@@ -86,8 +124,7 @@ export function checkTarget(root: string): string[] {
     if (!statSync(folder).isDirectory()) continue;
     const vars = join(folder, ".dev.vars");
     if (existsSync(vars)) {
-      const text = readFileSync(vars, "utf8");
-      if (E2E_MARKS.some((mark) => text.includes(mark))) {
+      if (markedVarNames(readFileSync(vars, "utf8")).length > 0) {
         problems.push(
           `dist/${entry} is the browser-test build (it carries the test secrets): run \`npm run build\` again`,
         );
@@ -97,6 +134,11 @@ export function checkTarget(root: string): string[] {
     if (existsSync(built)) {
       builds++;
       const config = readJson(built).value as { name?: unknown } | undefined;
+      if (isLocalForm(config)) {
+        problems.push(
+          `dist/${entry} was built from the local form of the configuration: run \`npm run build\` again`,
+        );
+      }
       if (databaseIdOf(config) !== localId) {
         problems.push(
           `dist/${entry} was built for a different database: run \`npm run build\` again`,

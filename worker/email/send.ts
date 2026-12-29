@@ -5,13 +5,19 @@ export type MailEnv = {
   PLUNK_API_KEY?: string;
   EMAIL_FROM?: string;
   APP_NAME?: string;
+  /** The exact value `off` stops every outbound email before any network call. */
+  EMAIL_SENDING?: string;
 };
 
 export type SendResult =
   | { ok: true }
-  | { ok: false; error: "not_configured" | "http_error" | "network_error"; status?: number };
+  | {
+      ok: false;
+      error: "not_configured" | "http_error" | "network_error" | "sending_off";
+      status?: number;
+    };
 
-const escapeHtml = (s: string) =>
+export const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 /** Plain, short sign-in email: the code, its lifetime, the app name. */
@@ -34,11 +40,16 @@ export function signInCodeEmail(
 }
 
 /**
- * Sends the sign-in code. Never throws. The only things logged are the event name, an error
- * class and the HTTP status: never the code, the address, the key or Plunk's response.
+ * The one place every outbound email passes through (sign-in codes and invitations). The exact
+ * setting EMAIL_SENDING=off stops it before the sender is even looked at, so no network call is
+ * made. Never throws. The only things logged are the event name, an error class and the HTTP
+ * status: never the code, the address, the key or Plunk's response.
  */
-export async function sendSignInCode(env: MailEnv, to: string, code: string): Promise<SendResult> {
-  const email = signInCodeEmail(env, to, code);
+export async function deliver(
+  env: MailEnv,
+  email: PlunkEmail | { error: "not_configured" },
+): Promise<SendResult> {
+  if (env.EMAIL_SENDING === "off") return { ok: false, error: "sending_off" };
   const apiKey = env.PLUNK_API_KEY;
   if ("error" in email || !apiKey) return fail({ ok: false, error: "not_configured" });
   try {
@@ -48,6 +59,11 @@ export async function sendSignInCode(env: MailEnv, to: string, code: string): Pr
   } catch {
     return fail({ ok: false, error: "network_error" });
   }
+}
+
+/** Sends the sign-in code through `deliver`. */
+export function sendSignInCode(env: MailEnv, to: string, code: string): Promise<SendResult> {
+  return deliver(env, signInCodeEmail(env, to, code));
 }
 
 function fail(result: Extract<SendResult, { ok: false }>): SendResult {

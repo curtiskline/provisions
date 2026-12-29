@@ -1,9 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { checkTarget, E2E_MARKS, main } from "../../scripts/check-deploy-target.ts";
-import { e2eSecrets, ensureE2eEnvironment } from "../e2e/env.ts";
+import {
+  checkTarget,
+  E2E_VAR_MARKS,
+  main,
+  markedVarNames,
+} from "../../scripts/check-deploy-target.ts";
+import { buildConfig, parseJsonc } from "../../scripts/config-to-wrangler.ts";
+import { e2eSecrets, e2eVarsFileText, ensureE2eEnvironment } from "../e2e/env.ts";
 
 const REAL_ID = "11111111-2222-4333-8444-555555555555";
 const OTHER_ID = "99999999-8888-4777-8666-555555555555";
@@ -116,19 +122,53 @@ describe("deploy target check", () => {
     expect(problems).not.toContain(fake.PLUNK_API_KEY);
   });
 
-  test("also recognises the test build by its test address", () => {
+  test("recognises the test build by each thing the test build really contains", () => {
+    // The vars file is made by the browser run's own builder; one line at a time, so a mark that
+    // the builder stopped producing (or a guard that stopped looking for it) shows up here.
+    const secrets = fakeSecrets();
+    const flagged = Object.keys(secrets).filter((name) => {
+      ready();
+      put("dist/my-list/.dev.vars", e2eVarsFileText({ [name]: secrets[name] as string }));
+      return checkTarget(root).join("\n").includes("browser-test build");
+    });
+    expect(flagged.sort()).toEqual(Object.keys(E2E_VAR_MARKS).sort());
+    // And the whole file, as the run writes it, is of course refused without printing a value.
+    ready();
+    put("dist/my-list/.dev.vars", e2eVarsFileText(secrets));
+    const problems = checkTarget(root).join("\n");
+    expect(problems).toContain("browser-test build");
+    for (const value of Object.values(secrets)) expect(problems).not.toContain(value);
+    expect(markedVarNames(e2eVarsFileText(secrets)).sort()).toEqual(
+      Object.keys(E2E_VAR_MARKS).sort(),
+    );
+  });
+
+  test("a real deployment's vars file is not mistaken for the test build", () => {
     ready();
     put(
       "dist/my-list/.dev.vars",
-      `ALLOWED_EMAILS='${fakeSecrets().ALLOWED_EMAILS.split(",")[0]}'\n`,
+      "APP_URL='https://list.example.com'\nADMIN_SIGN_IN_CODES='off'\nPLUNK_API_KEY='sk_real'\n",
     );
-    expect(checkTarget(root).join("\n")).toContain("browser-test build");
+    expect(checkTarget(root)).toEqual([]);
   });
 
-  test("the marks it looks for are what the browser-test run really uses", () => {
-    const fake = fakeSecrets();
-    expect(E2E_MARKS.some((mark) => fake.PLUNK_API_KEY.includes(mark))).toBe(true);
-    expect(E2E_MARKS.some((mark) => fake.ALLOWED_EMAILS.includes(mark))).toBe(true);
+  test("refuses the local form of the configuration, in wrangler.jsonc and in the build", () => {
+    const base = parseJsonc(
+      readFileSync(new URL("../../wrangler.base.jsonc", import.meta.url), "utf8"),
+    ) as Parameters<typeof buildConfig>[0];
+    const localForm = (id: string) =>
+      JSON.stringify(buildConfig(base, { workerName: "my-list", d1DatabaseId: id }, "local"));
+    const deployForm = (id: string) =>
+      JSON.stringify(buildConfig(base, { workerName: "my-list", d1DatabaseId: id }, "deploy"));
+    ready();
+    put("wrangler.jsonc", deployForm(REAL_ID));
+    put("dist/my-list/wrangler.json", deployForm(REAL_ID));
+    expect(checkTarget(root)).toEqual([]);
+    put("wrangler.jsonc", localForm(REAL_ID));
+    expect(checkTarget(root).join("\n")).toContain("wrangler.jsonc is the local form");
+    put("wrangler.jsonc", deployForm(REAL_ID));
+    put("dist/my-list/wrangler.json", localForm(REAL_ID));
+    expect(checkTarget(root).join("\n")).toContain("built from the local form");
   });
 
   test("main returns the exit code and prints only what is wrong", () => {
