@@ -32,6 +32,15 @@ import type { AddOp } from "../shared/ops.ts";
 import { parseEntry } from "../shared/parse-entry.ts";
 import { PROTOCOL_VERSION } from "../shared/protocol.ts";
 import { applySync, type ServerStore } from "../shared/server-apply.ts";
+import {
+  cleanStoreName,
+  DEFAULT_STORE_ID,
+  type LiveStore,
+  liveStores,
+  MAX_STORE_NAME_LENGTH,
+  storeIdOf,
+  storeNameKey,
+} from "../shared/stores.ts";
 import { cleanNoteText, replaceControlCharacters } from "../shared/value-rules.ts";
 import { listView, searchView, type ViewInput, type ViewTime } from "../shared/views.ts";
 import type { AdminSql } from "./household-admin.ts";
@@ -45,6 +54,8 @@ export type ConnectorFailure = {
 export interface RequestedItem {
   name: string;
   note?: string;
+  /** A store NAME, matched against the live stores. Optional. */
+  store?: string;
 }
 
 export type AddStatus = "added" | "already_on_list" | "invalid";
@@ -59,12 +70,25 @@ export interface AddResult {
   note?: string;
   /** Why an entry was refused. Present only for "invalid". */
   reason?: string;
+  /** Only when a `store` was asked for: the store the item is under now (a live store's name). */
+  store?: string;
+  /** The item was already known under another store than the one asked for; it stayed there. */
+  keptStore?: string;
+  /** The store name asked for matched no live store; the item is under the default store. */
+  storeNotFound?: string;
 }
 
 export interface ListedLine {
   name: string;
   note: string;
   urgent: boolean;
+  /** The current name of the store the line is under. */
+  store: string;
+}
+
+export interface ListedStore {
+  name: string;
+  isDefault: boolean;
 }
 
 export interface FoundItem {
@@ -96,13 +120,24 @@ function openLines(view: ViewInput, now: number) {
   return open;
 }
 
-/** The open lines, in the order the list screen shows them. */
-export function listOpenLines(admin: AdminSql, now: number): ListedLine[] {
-  return openLines(loadView(admin, false), now).map((line) => ({
-    name: line.name,
-    note: line.note,
-    urgent: line.urgent,
-  }));
+/** The open lines, in the order the list screen shows them, each with its store's current name. */
+export function listOpenLines(
+  admin: AdminSql,
+  now: number,
+): { items: ListedLine[]; stores: ListedStore[] } {
+  const view = loadView(admin, false);
+  const live = liveStores(admin.allStores());
+  const nameById = new Map(live.map((s) => [s.id, s.name]));
+  const itemsById = new Map(view.items.map((item) => [item.id, item]));
+  return {
+    items: openLines(view, now).map((line) => ({
+      name: line.name,
+      note: line.note,
+      urgent: line.urgent,
+      store: nameById.get(storeIdOf(itemsById.get(line.itemId), live)) ?? "",
+    })),
+    stores: live.map((s) => ({ name: s.name, isDefault: s.id === DEFAULT_STORE_ID })),
+  };
 }
 
 /**
@@ -151,9 +186,26 @@ const joinNotes = (notes: string[]): string => notes.join("; ");
 function interpret(
   raw: RequestedItem,
   store: ServerStore,
-): { ok: true; name: string; key: string; note: string } | { ok: false; reason: string } {
+):
+  | { ok: true; name: string; key: string; note: string; wantedStore: string | undefined }
+  | { ok: false; reason: string } {
   if (typeof raw.name !== "string" || (raw.note !== undefined && typeof raw.note !== "string")) {
     return { ok: false, reason: "name and note must be text" };
+  }
+  // The store is checked before any matching: an unusable one makes the entry invalid.
+  let wantedStore: string | undefined;
+  if (raw.store !== undefined) {
+    const cleaned =
+      typeof raw.store === "string" && raw.store.length <= MAX_RAW_NAME_LENGTH
+        ? cleanStoreName(raw.store)
+        : null;
+    if (cleaned === null) {
+      return {
+        ok: false,
+        reason: `the store must be a name of 1 to ${MAX_STORE_NAME_LENGTH} characters with a letter or digit`,
+      };
+    }
+    wantedStore = cleaned;
   }
   if (raw.name.length > MAX_RAW_NAME_LENGTH) {
     return { ok: false, reason: `the name is longer than ${MAX_NAME_LENGTH} characters` };
@@ -182,8 +234,14 @@ function interpret(
     };
   }
   if (key === "") return { ok: false, reason: "the name has no letters or digits" };
-  return { ok: true, name, key, note };
+  return { ok: true, name, key, note, wantedStore };
 }
+
+/** The live store a typed name means (ignoring case and invisible characters), if any. */
+const findLiveStore = (live: readonly LiveStore[], name: string): LiveStore | undefined => {
+  const key = storeNameKey(name);
+  return live.find((s) => s.nameKey === key);
+};
 
 const NOT_TAKEN = "the list could not take this entry";
 
@@ -248,6 +306,10 @@ export function addItems(
   }
   // Items this call is creating, by match key (their IDs are not in the store until applied).
   const created = new Map<string, { name: string; notes: string[] }>();
+  // The store (ID) each of those was filed under.
+  const createdStore = new Map<string, string>();
+  const live = liveStores(admin.allStores());
+  const liveById = new Map(live.map((s) => [s.id, s]));
   let open = onList.size;
 
   const results: AddResult[] = [];
@@ -269,11 +331,30 @@ export function addItems(
       };
       return;
     }
-    const { name, key, note } = meaning;
+    const { name, key, note, wantedStore } = meaning;
     keys[index] = key;
     const ownerId = store.getKeyOwner(key);
     const existing = ownerId === undefined ? created.get(key) : onList.get(ownerId);
     const shown = ownerId === undefined ? name : (store.getItem(ownerId)?.name ?? name);
+
+    // The store asked for (by name), and what to say about it. Only a brand-new item takes it.
+    const asked = wantedStore === undefined ? undefined : findLiveStore(live, wantedStore);
+    const isNew = ownerId === undefined && !created.has(key);
+    const filedUnder = isNew
+      ? (asked?.id ?? DEFAULT_STORE_ID)
+      : ownerId === undefined
+        ? (createdStore.get(key) ?? DEFAULT_STORE_ID)
+        : storeIdOf(store.getItem(ownerId), live);
+    const storeReport: Pick<AddResult, "store" | "keptStore" | "storeNotFound"> =
+      wantedStore === undefined
+        ? {}
+        : {
+            store: liveById.get(filedUnder)?.name ?? "",
+            ...(asked !== undefined && !isNew && asked.id !== filedUnder
+              ? { keptStore: liveById.get(filedUnder)?.name ?? "" }
+              : {}),
+            ...(asked === undefined ? { storeNotFound: wantedStore } : {}),
+          };
 
     // Notes are compared trimmed: a phone may have stored " 2 boxes ".
     if (existing !== undefined && (note === "" || existing.notes.some((n) => n.trim() === note))) {
@@ -282,6 +363,7 @@ export function addItems(
         status: "already_on_list",
         name: existing.name,
         ...(existing.notes.length > 0 ? { note: joinNotes(existing.notes) } : {}),
+        ...storeReport,
       };
       return;
     }
@@ -306,15 +388,18 @@ export function addItems(
       itemId: ownerId ?? crypto.randomUUID(),
       // Typed text that matched no item proposes a new one; a known item is named by its ID.
       ...(ownerId === undefined ? { name } : {}),
+      ...(isNew && asked !== undefined ? { storeId: asked.id } : {}),
       note,
       urgent: false,
     };
     const line = existing ?? { name: shown, notes: [] };
     if (note !== "") line.notes.push(note);
-    if (ownerId === undefined) created.set(key, line);
-    else onList.set(ownerId, line);
+    if (ownerId === undefined) {
+      created.set(key, line);
+      if (isNew) createdStore.set(key, filedUnder);
+    } else onList.set(ownerId, line);
     planned.push({ index, op, key, name: line.name, note: joinNotes(line.notes) });
-    results[index] = { requested, status: "added", name: line.name };
+    results[index] = { requested, status: "added", name: line.name, ...storeReport };
   });
 
   if (planned.length === 0) return results;

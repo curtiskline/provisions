@@ -18,6 +18,8 @@ the addresses you list.
 ## What it does
 
 - One flat list, shared by the phones of one household. A change on one phone reaches the other.
+- Each item belongs to a store: Grocery Store by default, plus Drugstore, Target and any you add.
+  When the open items are in more than one store, the list is shown in a section for each.
 - Keeps working offline. Changes wait on the phone and are sent when there is a connection.
 - Add by tapping. The grid shows what you buy most, in fixed positions. It starts empty and fills as
   you buy, or from an import. Search finds anything bought before.
@@ -28,7 +30,8 @@ the addresses you list.
 - Imports a simple CSV you can make from any list, or a Todoist export, so the grid starts out
   knowing what you buy.
 - Optionally, lets Claude add items to the list and read it, through a key you make and can revoke.
-  See [Connecting Claude](docs/claude-connector.md).
+  See [Connecting Claude](docs/claude-connector.md). Claude can see which store each item is under
+  and file a new item under one; managing stores stays in the app.
 
 ## What you need before you start
 

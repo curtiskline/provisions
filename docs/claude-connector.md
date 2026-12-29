@@ -18,13 +18,20 @@ Claude can:
   does. An item that is already on the list is not added a second time, unless you give a note
   the line does not have yet: then the note is added to its line.
 - **Read the list**: what is still to buy, urgent items first.
+- **See and use stores.** Each item belongs to a store (Grocery Store, Drugstore, Target, and any
+  the household added). When Claude reads the list it sees the store each line is under and the
+  household's stores, default first. When it adds an item, it can name a store. That is used only
+  for an item the household has never had; an item it already has stays at its own store, and Claude
+  is told so. A store name that does not exist is not created: a new item goes to the default store, a
+  known item stays where it is, and Claude is told either way.
 - **Look up items the household already uses**, so it can reuse "Cherry tomatoes" instead of adding
   "cherry tomato" next to it. Adding already matches an existing item by name (case, singular or
   plural), so this is only for names that differ.
 
-Claude cannot remove an item, check one off, change one, or see anything but the names, notes and
-urgent marks of the open lines and the names of items the household has used before. It cannot see who added
-what (the app does not record that either). An item it adds looks like any other, and you remove or
+Claude cannot create, rename or remove a store, or move an item from one store to another (do
+that in the app). It cannot remove an item, check one off, change one, or see anything but the
+names, notes, urgent marks and stores of the open lines and the names of items the household has
+used before. It cannot see who added what (the app does not record that either). An item it adds looks like any other, and you remove or
 check it off on your phone as usual.
 
 ## What Claude and Anthropic can see
@@ -87,6 +94,18 @@ Start a conversation and ask, for example:
 - "What is on the shopping list right now?"
 - "Do we already have an item for tomatoes? If so, add two tins."
 - "Add milk, eggs and 500 g of butter to the list."
+- "Add plasters to the list, under the drugstore."
+
+An exchange might go like this:
+
+> **You:** Add plasters and a toothbrush to the list, under the drugstore.
+>
+> **Claude:** Added 2 items: plasters, toothbrush, both under Drugstore.
+>
+> **You:** Also add soap, from Target.
+>
+> **Claude:** Soap was already on your list under Drugstore, so I left it there. I cannot move it
+> to Target; you can do that in the app.
 
 Open the app on a phone. The new lines arrive within a few seconds.
 

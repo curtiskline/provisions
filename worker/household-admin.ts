@@ -223,6 +223,19 @@ export class AdminSql {
     };
   }
 
+  /** Every store row (a household has few; they are read page by page all the same). */
+  allStores(): StoreRow[] {
+    const all: StoreRow[] = [];
+    let after = "";
+    for (;;) {
+      const { rows, more } = this.storePage(after, EXPORT_PAGE_ROWS);
+      all.push(...rows);
+      const last = rows[rows.length - 1];
+      if (!more || last === undefined) return all;
+      after = last.id;
+    }
+  }
+
   /** Every imported purchase as (item, date), in one statement that reads only those two columns. */
   purchaseDays(): { itemId: string; date: string }[] {
     return this.all<{ item_id: string; date: string }>("SELECT item_id, date FROM purchases").map(
