@@ -7,7 +7,7 @@ import { type Disk, type OpenDisk, openDisk } from "../../src/data/db.ts";
 import { LocalStore } from "../../src/data/store.ts";
 import { addRowButton, announced, searchInput } from "./add-helpers.tsx";
 import { cleanupMounted, click, makeApp, renderApp, settle, text, type } from "./app-helpers.tsx";
-import { dbName, testClock } from "./helpers.ts";
+import { dbName, registerHold, testClock } from "./helpers.ts";
 import { lineOf, opsOf, rowButton, rowNames, tap } from "./list-helpers.tsx";
 
 /** The real disk, except that commits can be held back (a slow disk, a write queued behind one). */
@@ -35,6 +35,7 @@ function slowDisk() {
       for (const resolve of waiting) resolve();
     },
   };
+  registerHold(() => held !== null);
   return control;
 }
 
@@ -119,7 +120,7 @@ describe("the screens show a change when it is on disk", () => {
     expect(text(m.el)).not.toContain("Checked");
 
     disk.release();
-    await settle(3);
+    await settle();
     expect(text(m.el)).toContain("Checked");
   });
 
@@ -140,7 +141,7 @@ describe("the screens show a change when it is on disk", () => {
     expect(queued(app.store)).toBe(1);
     expect(announced(m.el)).not.toContain("Added cheddar");
     disk.release();
-    await settle(3);
+    await settle();
     expect(announced(m.el)).toContain("Added cheddar");
   });
 });

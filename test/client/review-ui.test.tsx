@@ -141,7 +141,7 @@ describe("a tile the other phone just cleared (F15)", () => {
   it("a tap within a second is ignored, and after a second it adds", async () => {
     const { m, store, app } = await openAdd(REGULARS);
     await act(async () => otherPhoneAdds(store, idOf("Hummus")));
-    await settle(3);
+    await settle();
     app.clock.ms += 5000; // not recent any more
     expect(tile(m.el, "Hummus").getAttribute("aria-pressed")).toBe("true");
 
@@ -153,7 +153,7 @@ describe("a tile the other phone just cleared (F15)", () => {
         ),
       );
     });
-    await settle(3);
+    await settle();
     expect(tile(m.el, "Hummus").getAttribute("aria-pressed")).toBe("false");
     const before = queueTypes(store);
 
@@ -178,19 +178,19 @@ describe("a question that closed itself (F14)", () => {
 
     // The line vanishes (the other phone removed it): the question closes.
     await act(async () => void store.removeLine(openLine(store, "Milk") as never));
-    await settle(3);
+    await settle();
     expect(dialogOf(m.el)).toBeNull();
 
     // Added again: it must not ask a question nobody asked.
     await act(async () => void store.addItem(idOf("Milk"), { note: "2" }));
-    await settle(3);
+    await settle();
     expect(dialogOf(m.el)).toBeNull();
   });
 });
 
 async function inActEdit(store: Awaited<ReturnType<typeof openAdd>>["store"]) {
   await act(async () => void store.editLine(openLine(store, "Milk") as never, { urgent: true }));
-  await settle(3);
+  await settle();
 }
 
 describe("notices wait for the disk (F19)", () => {
@@ -206,7 +206,7 @@ describe("notices wait for the disk (F19)", () => {
     expect(announced(m.el)).not.toContain("Added 2 items");
     gate.holding = false;
     await act(async () => gate.releaseOne());
-    await settle(5);
+    await settle();
     expect(announced(m.el)).toContain("Added 2 items");
   });
 
@@ -221,7 +221,7 @@ describe("notices wait for the disk (F19)", () => {
     expect(announced(m.el)).not.toContain("Renamed");
     gate.holding = false;
     await act(async () => gate.releaseOne());
-    await settle(5);
+    await settle();
     expect(announced(m.el)).toContain("Renamed to Whole milk");
   });
 });

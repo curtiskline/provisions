@@ -12,6 +12,69 @@ export const dbName = () => `test-db-${++counter}-${Math.random().toString(36).s
 
 export const START = 1_800_000_000_000;
 
+// ---------------------------------------------------------------- idleness
+// Tests wait for "the app is idle", not for a number of event-loop turns. A store being driven
+// registers a check (is everything it queued on the disk?), and a disk double that deliberately
+// holds writes back registers a hold (the test is looking at the state BEFORE the write lands, so
+// there is nothing to wait for). `settle` in app-helpers.tsx reads both.
+
+const idleChecks = new Set<() => boolean>();
+const holdChecks = new Set<() => boolean>();
+const landed = new WeakSet<Promise<void>>();
+
+/** Add a check that is true once the thing under test has nothing in flight. */
+export function registerIdle(check: () => boolean): void {
+  idleChecks.add(check);
+}
+
+/** Add a check that is true while a disk double is holding writes (or reads) back on purpose. */
+export function registerHold(check: () => boolean): void {
+  holdChecks.add(check);
+}
+
+/** Idle once the last commit the store queued has settled (landed, or failed and been handled). */
+export function registerStoreIdle(store: LocalStore): void {
+  registerIdle(() => {
+    const tail = store.commitTail();
+    if (landed.has(tail)) return true;
+    const mark = () => void landed.add(tail);
+    tail.then(mark, mark);
+    return false;
+  });
+}
+
+/**
+ * The fake IndexedDB runs every step of every request and transaction as its own `setImmediate`
+ * task. Counting the ones in flight says exactly whether the "disk" still has work to do (an open,
+ * a read, a commit), whatever the machine's speed. Installed once from setup.ts.
+ */
+let tasksInFlight = 0;
+export function countImmediateTasks(): void {
+  // Node's `setImmediate` is not in the browser types this project compiles the client tests with.
+  type Immediate = (fn: (...args: unknown[]) => void, ...args: unknown[]) => unknown;
+  const host = globalThis as unknown as { setImmediate: Immediate };
+  const real = host.setImmediate;
+  host.setImmediate = (fn, ...args) => {
+    tasksInFlight += 1;
+    return real(() => {
+      try {
+        fn(...args);
+      } finally {
+        tasksInFlight -= 1;
+      }
+    });
+  };
+}
+
+export const isHeld = (): boolean => [...holdChecks].some((held) => held());
+export const isIdle = (): boolean => tasksInFlight === 0 && [...idleChecks].every((idle) => idle());
+
+/** Forget every registration (between tests). */
+export function resetIdle(): void {
+  idleChecks.clear();
+  holdChecks.clear();
+}
+
 export interface TestClock extends DeviceClock {
   ms: number;
   offset: number;
@@ -167,5 +230,6 @@ export function gatedDisk() {
       return wrapped;
     }) as OpenDisk,
   };
+  registerHold(() => gate.holding || gate.holdingReads || commits.length > 0 || reads.length > 0);
   return gate;
 }

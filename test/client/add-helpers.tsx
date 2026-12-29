@@ -178,7 +178,7 @@ export async function inAct(change: () => void): Promise<void> {
     change();
   });
   // A change is shown once it is on disk (a few ticks of the test database).
-  await settle(3);
+  await settle();
 }
 
 /** The text of every polite live region on screen. */
@@ -202,5 +202,5 @@ export async function pointerTap(el: Element | null): Promise<void> {
       new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail: 1 }),
     );
   });
-  await settle(3);
+  await settle();
 }

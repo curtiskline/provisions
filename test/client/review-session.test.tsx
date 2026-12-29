@@ -308,7 +308,7 @@ describe("the app comes back after the browser closed the storage connection", (
     await act(async () => {
       app.wake();
     });
-    await settle(6);
+    await settle();
     expect(seen.opens).toBe(2);
     expect(store.getSnapshot().error).toBeNull();
     expect(text(m.el)).toContain("Oat milk");
@@ -328,16 +328,16 @@ describe("the app comes back after the browser closed the storage connection", (
     await act(async () => {
       app.wake();
     });
-    await settle(3);
+    await settle();
     await act(async () => {
       app.wake();
       app.wake();
     });
-    await settle(3);
+    await settle();
     expect(seen.opens).toBe(2); // one reopen, however many wakes
     gate.holdingReads = false;
     gate.releaseRead();
-    await settle(6);
+    await settle();
     expect(store.getSnapshot().error).toBeNull();
     expect(seen.opens).toBe(2);
   });
@@ -357,14 +357,14 @@ describe("the app comes back after the browser closed the storage connection", (
     const m = await renderApp(app);
     broken.on = true;
     store.addText("Flour");
-    await settle(4);
+    await settle();
     expect(store.getSnapshot().error?.code).toBe("commit-failed");
     expect(store.getSnapshot().error?.reloadFailed).toBe(true);
     broken.on = false;
     await act(async () => {
       app.wake();
     });
-    await settle(6);
+    await settle();
     expect(seen.opens).toBe(2);
     expect(store.getSnapshot().error).toBeNull();
     expect(text(m.el)).toContain("Oat milk");
@@ -382,13 +382,13 @@ describe("the app comes back after the browser closed the storage connection", (
     await act(async () => {
       app.wake();
     });
-    await settle(4);
+    await settle();
     expect(seen.opens).toBe(1);
     visible = true;
     await act(async () => {
       app.wake();
     });
-    await settle(6);
+    await settle();
     expect(seen.opens).toBe(2);
     expect(store.getSnapshot().error).toBeNull();
   });
@@ -418,7 +418,7 @@ describe("the app comes back after the browser closed the storage connection", (
     await act(async () => {
       app.wake();
     });
-    await settle(4);
+    await settle();
     expect(opens).toBe(1);
   });
 
@@ -429,13 +429,13 @@ describe("the app comes back after the browser closed the storage connection", (
     await renderApp(app);
     flaky.failAt.add(flaky.attempts() + 1);
     store.addText("Flour");
-    await settle(4);
+    await settle();
     expect(store.getSnapshot().error?.code).toBe("commit-failed");
     expect(store.getSnapshot().error?.reloadFailed).toBe(false);
     await act(async () => {
       app.wake();
     });
-    await settle(4);
+    await settle();
     expect(seen.opens).toBe(1);
     expect(store.getSnapshot().error?.code).toBe("commit-failed");
   });

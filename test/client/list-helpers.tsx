@@ -90,7 +90,7 @@ export async function tap(el: Element): Promise<void> {
   await act(async () => {
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
   });
-  await settle(3);
+  await settle();
 }
 
 /** Timers that only move when told: `advance(ms)` runs what has come due. */
