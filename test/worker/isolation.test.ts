@@ -608,6 +608,37 @@ const ADMIN: Record<string, AdminCase> = {
       return { text, reachesObject: true };
     },
   },
+  // Aimed at the OTHER household, and with the OTHER household's id in `confirm` while the query
+  // names the actor's: both refused before any object is reached. Then the actor's own is asked (the
+  // test runtime keeps no recovery log, so it answers 501 and changes nothing) and only the actor's
+  // object is ever asked for.
+  "POST /api/admin/household/restore-to": {
+    scope: "household",
+    status: 501,
+    run: async (w) => {
+      const when = new Date(Date.now() - 3_600_000).toISOString();
+      const aimedAtOther = await admin(
+        `/household/restore-to?household=${w.victim.householdId}`,
+        { time: when, confirm: w.actor.householdId },
+        { env: w.env },
+      );
+      let text = await bodyOf(aimedAtOther, 400);
+      const confirmedForOther = await admin(
+        `/household/restore-to?household=${w.actor.householdId}`,
+        { time: when, confirm: w.victim.householdId },
+        { env: w.env },
+      );
+      text += await bodyOf(confirmedForOther, 400);
+      expect(w.asked, "nothing was asked for yet").toEqual([]);
+      const own = await admin(
+        `/household/restore-to?household=${w.actor.householdId}`,
+        { time: when, confirm: w.actor.householdId },
+        { env: w.env },
+      );
+      text += await bodyOf(own, 501);
+      return { text, reachesObject: true };
+    },
+  },
   "POST /api/admin/households": {
     scope: "deployment",
     status: 200,
@@ -738,7 +769,7 @@ describe("the tables cover everything that exists", () => {
     for (const key of enumerated) {
       expect(ADMIN[key]?.scope, key).toBe(ADMIN_ROUTES.get(key)?.scope);
     }
-    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(13);
+    expect(enumerated.filter((k) => ADMIN_ROUTES.get(k)?.scope === "household").length).toBe(14);
   });
 
   test("every tool the connector serves has an exerciser, and none is stale; no resources or prompts exist", async () => {

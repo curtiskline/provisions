@@ -50,6 +50,16 @@
 //                                                         (the household parameter is REQUIRED here, and `confirm`
 //                                                         must repeat it; the object is emptied first, then the
 //                                                         D1 rows go; running it again after a failure is safe)
+//   /api/admin/household/restore-to { time | bookmark, confirm }
+//                                                       -> { household, target, undo, epoch, check }
+//                                                         | 400 bad_request | target_required | invalid_time
+//                                                         | time_in_future | time_too_old | invalid_bookmark
+//                                                         | confirm_mismatch (all before the object is reached)
+//                                                         | 501 point_in_time_recovery_unavailable
+//                                                         | 500 internal (nothing was scheduled)
+//                                                         | 500 restore_incomplete { failed, target, undo, epoch? }
+//                                                         (`confirm` must repeat the resolved household's id; `undo`
+//                                                         is a bookmark that restores the state from just before)
 //
 // Deployment-wide:
 //   /api/admin/household/create { name, emails }       -> { id, name, invitations: [{ email, outcome, reason? }] }
@@ -85,6 +95,13 @@ import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
 import type { Env } from "./env.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
+import {
+  parseRestoreRequest,
+  type RestoreOutcome,
+  type RestoreSteps,
+  runRestore,
+  summarizeCheck,
+} from "./household-restore.ts";
 import {
   cancelInvite,
   canOwnNewHousehold,
@@ -668,6 +685,82 @@ scoped("/household/delete", "household-delete", async (c, body, hid) => {
   const { householdDeleted, membersRemoved } = await deleteHouseholdRows(c.env.DB, hid);
   log("household-delete", { deleted: householdDeleted ? 1 : 0, members: membersRemoved }, hid);
   return c.json({ deleted: true, members: membersRemoved });
+});
+
+// ---- restore one household to an earlier moment -----------------------------------------------
+
+/** The one log line of a restore: the household, how it went, and the two bookmarks. Nothing else. */
+const logRestore = (household: HouseholdId, outcome: string, target?: string, undo?: string) =>
+  console.log(
+    JSON.stringify({
+      event: "admin",
+      action: "household-restore-to",
+      household,
+      outcome,
+      ...(target === undefined ? {} : { target }),
+      ...(undo === undefined ? {} : { undo }),
+    }),
+  );
+
+/** The steps of a restore, each one call on this household's object (and no other). */
+function restoreSteps(c: Context<AppEnv>, hid: HouseholdId): RestoreSteps {
+  const stub = () => householdStub(c.env, hid);
+  return {
+    schedule: (target) => stub().adminScheduleRestore(target),
+    restart: () => stub().adminRestart(),
+    wake: async () => {
+      const woke = await stub().adminWake();
+      return woke.ok ? woke : { ok: false, error: woke.error };
+    },
+    newEpoch: () => stub().adminNewEpoch(),
+    check: () =>
+      summarizeCheck(async (cursor) => {
+        const page = await stub().adminCheckPage(cursor);
+        return page;
+      }),
+  };
+}
+
+function restoreAnswer(c: Context<AppEnv>, hid: HouseholdId, outcome: RestoreOutcome): Response {
+  switch (outcome.kind) {
+    case "unavailable":
+      logRestore(hid, "unavailable");
+      return c.json({ error: "point_in_time_recovery_unavailable" }, 501);
+    case "not-scheduled":
+      logRestore(hid, "not-scheduled");
+      return c.json({ error: "internal" }, 500);
+    case "partial":
+      logRestore(hid, `failed-${outcome.failed}`, outcome.target, outcome.undo);
+      return c.json(
+        {
+          error: "restore_incomplete",
+          failed: outcome.failed,
+          ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+          household: hid,
+          target: outcome.target,
+          undo: outcome.undo,
+          ...(outcome.epoch === undefined ? {} : { epoch: outcome.epoch }),
+        },
+        500,
+      );
+    case "done":
+      logRestore(hid, "done", outcome.target, outcome.undo);
+      return c.json({
+        household: hid,
+        target: outcome.target,
+        undo: outcome.undo,
+        epoch: outcome.epoch,
+        check: outcome.check,
+      });
+  }
+}
+
+scoped("/household/restore-to", "household-restore-to", async (c, body, hid) => {
+  // Everything that can be refused is refused BEFORE the object is reached.
+  if (body.confirm !== hid) return c.json({ error: "confirm_mismatch" }, 400);
+  const request = parseRestoreRequest(body, Date.now());
+  if (!request.ok) return c.json({ error: request.error }, 400);
+  return restoreAnswer(c, hid, await runRestore(restoreSteps(c, hid), request.target));
 });
 
 // ---- the household parameter -------------------------------------------------------------------

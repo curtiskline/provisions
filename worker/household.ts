@@ -6,7 +6,7 @@
 // Its RPC surface is reachable only through the Durable Object stub from Worker code:
 //   sync(request, now, bodyBytes)  serve one sync round (called by worker/sync.ts)
 //   adminStatus, adminInit, adminImportBegin, adminImportBatch, adminImportFinish, adminExportPage,
-//   adminCheckPage, adminRekey,
+//   adminCheckPage, adminRekey, adminScheduleRestore, adminRestart, adminWake, adminNewEpoch,
 //   destroy                        the admin routes (worker/admin.ts); they return a result
 //                                  object instead of throwing, so a refusal or a stored row that
 //                                  cannot be read is not an uncaught error
@@ -50,6 +50,15 @@ import {
   listOpenLines,
   type RequestedItem,
 } from "./household-connector.ts";
+import {
+  isBookmark,
+  isUnavailable,
+  type PitrStorage,
+  pitrOf,
+  RESTART_REASON,
+  type RestoreTarget,
+  type ScheduleAnswer,
+} from "./household-restore.ts";
 import { prepareSchema, SCHEMA_VERSION } from "./household-schema.ts";
 import { HouseholdStore, StoredRowError } from "./household-store.ts";
 
@@ -130,9 +139,17 @@ export class Household extends DurableObject<Env> {
   readonly store: HouseholdStore;
   private readonly admin: AdminSql;
   private compatible: boolean;
+  /** The point-in-time-recovery calls (a test substitutes a fake). See adminScheduleRestore. */
+  pitr: PitrStorage;
+  /** Restarts this object (`ctx.abort`); a test substitutes a fake, because a real abort ends the test run. */
+  restartSelf: () => void;
+  /** Names this running instance: a restart makes a new one (see adminWake). */
+  private readonly instanceId = crypto.randomUUID();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.pitr = pitrOf(ctx.storage);
+    this.restartSelf = () => ctx.abort(RESTART_REASON);
     const transaction = <T>(fn: () => T): T => ctx.storage.transactionSync(fn);
     this.compatible = prepareSchema(ctx.storage.sql, transaction);
     this.store = new HouseholdStore(ctx.storage.sql, transaction);
@@ -455,6 +472,84 @@ export class Household extends DurableObject<Env> {
         );
         return result;
       },
+      { ok: false, error: "internal" },
+    );
+  }
+
+  // ---- Restore to an earlier moment ----------------------------------------------------------
+  // Used only by the admin route household/restore-to (worker/admin.ts), in this order:
+  // adminScheduleRestore, adminRestart, adminWake, adminNewEpoch, then the check pages. Cloudflare
+  // replaces the whole object's storage with an earlier state when the object next starts; the
+  // constructor then runs prepareSchema over that older storage, which brings an older schema
+  // version forward exactly as it does for any older object.
+
+  /**
+   * Resolve the target (a time, or a bookmark taken as given) and schedule the restore for the
+   * object's next start. Returns both bookmarks: `target` and `undo` (restoring to `undo` puts
+   * back what the restore removes). Does not restart the object. `unavailable` when this runtime
+   * keeps no durable log (local development, the test pool): nothing is scheduled then. Logs
+   * the kind of failure only.
+   */
+  async adminScheduleRestore(target: RestoreTarget): Promise<ScheduleAnswer> {
+    const valid =
+      "bookmark" in target
+        ? isBookmark(target.bookmark)
+        : "time" in target && Number.isFinite(target.time);
+    if (!valid) return { ok: false, error: "internal" };
+    try {
+      const bookmark =
+        "bookmark" in target ? target.bookmark : await this.pitr.getBookmarkForTime(target.time);
+      const undo = await this.pitr.onNextSessionRestoreBookmark(bookmark);
+      return { ok: true, target: bookmark, undo, instance: this.instanceId };
+    } catch (error) {
+      if (isUnavailable(error)) return { ok: false, error: "unavailable" };
+      console.error(
+        JSON.stringify({
+          event: "admin.error",
+          household: this.householdId(),
+          action: "restore-schedule",
+          what: error instanceof Error ? error.name : "other",
+        }),
+      );
+      return { ok: false, error: "internal" };
+    }
+  }
+
+  /** Restart this object so a scheduled restore happens. The caller expects this call to fail. */
+  adminRestart(): void {
+    this.restartSelf();
+  }
+
+  /** Reach the object (starting it, and so restoring it) and name the running instance. */
+  adminWake(): { ok: true; instance: string } | { ok: false; error: "unavailable" } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return { ok: true, instance: this.instanceId };
+  }
+
+  /**
+   * A NEW epoch for a ready list, so every phone is told its rows and cursor belong to another
+   * history (the same signal an import's finish gives). The state, rows and sequence are not touched.
+   * Refused unless "ready" and no wipe is unfinished: a list restored to a point before it was set
+   * up, or in the middle of an import, is not given an epoch.
+   */
+  adminNewEpoch():
+    | { ok: true; epoch: string }
+    | { ok: false; error: "not_ready" | "wipe_incomplete" | "unavailable" | "internal" } {
+    if (!this.usable()) return { ok: false, error: "unavailable" };
+    return this.attempt<ReturnType<Household["adminNewEpoch"]>, { ok: false; error: "internal" }>(
+      "new-epoch",
+      () =>
+        this.store.transaction(() => {
+          if (this.store.getState() !== "ready") {
+            return { ok: false as const, error: "not_ready" as const };
+          }
+          if (this.store.isWiping()) {
+            return { ok: false as const, error: "wipe_incomplete" as const };
+          }
+          const epoch = crypto.randomUUID();
+          this.store.setStateAndEpoch("ready", epoch);
+          return { ok: true as const, epoch };
+        }),
       { ok: false, error: "internal" },
     );
   }

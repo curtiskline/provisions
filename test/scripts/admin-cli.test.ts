@@ -3448,6 +3448,279 @@ describe("the household delete command", () => {
   });
 });
 
+describe("the household restore-to command", () => {
+  const TARGET = "0000007b-0000b26e-00001538-0c3e87bb37b3db5cc52eedb93cd3b96b";
+  const UNDO = "0000007c-0000b26f-00001539-1d4f98cc48c4ec6dd63ffeb4ce4cc4a7";
+  // The fake clock reads 2026-12-24T10:20:30Z.
+  const THEN = "2026-12-24T07:08:30Z"; // 3 hours 12 minutes before
+  const CHECK = { checked: 12, violations: 0, counts: {} };
+  const restored =
+    (extra: Record<string, unknown> = {}) =>
+    (call: Call): Answer =>
+      call.path === "/api/admin/household/restore-to"
+        ? {
+            body: {
+              household: "household",
+              target: TARGET,
+              undo: UNDO,
+              epoch: "new-epoch",
+              check: CHECK,
+              ...extra,
+            },
+          }
+        : {};
+  const sentRestore = (calls: Call[]) =>
+    calls.filter((c) => c.path === "/api/admin/household/restore-to");
+  const undoLine = `household restore-to --bookmark ${UNDO} --household household --yes`;
+
+  test("without --yes it shows what would happen, how long ago, the warning and the export advice, sends nothing to restore and exits 2", async () => {
+    const result = await run(["household", "restore-to", THEN], { handler: restored() });
+    expect(result.code).toBe(2);
+    expect(result.out).toContain("Home (household)");
+    expect(result.out).toContain("2026-12-24T07:08:30Z UTC");
+    expect(result.out).toContain("3 hours 12 minutes ago");
+    expect(result.out).toMatch(/GONE from the server/);
+    expect(result.out).toContain("export --household household");
+    expect(result.out).toContain("Nothing was changed");
+    expect(sentRestore(result.calls)).toEqual([]);
+    expect(result.calls.every((c) => c.path === "/api/admin/households")).toBe(true);
+  });
+
+  test("with --yes it sends the time in UTC and the id as confirmation, once, scoped to the household, and prints the undo line", async () => {
+    const result = await run(["household", "restore-to", "2026-12-24T00:08:30-07:00", "--yes"], {
+      handler: restored(),
+    });
+    expect(result.code).toBe(0);
+    const sent = sentRestore(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ time: "2026-12-24T07:08:30.000Z", confirm: "household" });
+    expect(sent[0]?.query).toBe("?household=household");
+    expect(result.out).toContain("Restored the household Home (household)");
+    expect(result.out).toContain("Checked 12 rows: no violations");
+    expect(result.out).toContain("UNDO:");
+    expect(result.out).toContain(undoLine);
+    expect(result.out).toMatch(/had not sent yet are kept/);
+  });
+
+  test("a bookmark is sent as given, and the undo line is printed", async () => {
+    const result = await run(["household", "restore-to", "--bookmark", TARGET, "--yes"], {
+      handler: restored(),
+    });
+    expect(result.code).toBe(0);
+    expect(sentRestore(result.calls)[0]?.body).toEqual({ bookmark: TARGET, confirm: "household" });
+    expect(result.out).toContain(undoLine);
+    const preview = await run(["household", "restore-to", "--bookmark", TARGET], {
+      handler: restored(),
+    });
+    expect(preview.code).toBe(2);
+    expect(preview.out).toContain(`the saved point ${TARGET}`);
+  });
+
+  test("the undo line carries --url when the operator gave one", async () => {
+    const result = await run(
+      ["household", "restore-to", THEN, "--yes", "--url", "https://other.example.com"],
+      { handler: restored() },
+    );
+    expect(result.out).toContain(`${undoLine} --url https://other.example.com`);
+  });
+
+  test("a time with no offset is refused, saying why, and nothing is sent", async () => {
+    for (const time of ["2026-12-24T07:08:30", "2026-12-24 07:08", "2026-12-24T07:08:30.5"]) {
+      const result = await run(["household", "restore-to", time, "--yes"], {
+        handler: restored(),
+      });
+      expect(result.code, time).toBe(2);
+      expect(result.err).toMatch(/will not guess a time zone/);
+      expect(result.calls, time).toEqual([]);
+    }
+  });
+
+  test("a future time, one more than 30 days back, and nonsense are refused before any request", async () => {
+    const cases: [string, number, RegExp][] = [
+      ["2026-12-24T12:00:00Z", 1, /in the future/],
+      ["2026-11-23T10:00:00Z", 1, /more than 30 days back/],
+      ["2026-02-30T10:00:00Z", 2, /ISO 8601/],
+      ["tomorrow", 2, /ISO 8601/],
+    ];
+    for (const [time, code, message] of cases) {
+      const result = await run(["household", "restore-to", time, "--yes"], {
+        handler: restored(),
+      });
+      expect(result.code, time).toBe(code);
+      expect(result.err, time).toMatch(message);
+      expect(result.calls, time).toEqual([]);
+    }
+  });
+
+  test("a time and a bookmark together, neither, and a malformed bookmark are usage errors with nothing sent", async () => {
+    for (const argv of [
+      ["household", "restore-to", THEN, "--bookmark", TARGET, "--yes"],
+      ["household", "restore-to", "--yes"],
+      ["household", "restore-to", "--bookmark", "drop; table", "--yes"],
+      ["household", "restore-to", THEN, "extra", "--yes"],
+    ]) {
+      const result = await run(argv, { handler: restored() });
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+    const stray = await run(["check", "--bookmark", TARGET]);
+    expect(stray.code).toBe(2);
+    expect(stray.calls).toEqual([]);
+  });
+
+  test("with several households and no --household it stops and lists them, sending nothing to restore", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: serverFor({
+        households: [
+          HOUSEHOLD,
+          { id: "second", name: "Away", createdAt: 1_700_000_000_000, memberCount: 1 },
+        ],
+      }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("--household <id>");
+    expect(result.err).toContain("second");
+    expect(sentRestore(result.calls)).toEqual([]);
+  });
+
+  test("--household names the household, and an id that is not listed is refused", async () => {
+    const ok = await run(["household", "restore-to", THEN, "--household", "household", "--yes"], {
+      handler: restored(),
+    });
+    expect(ok.code).toBe(0);
+    const missing = await run(["household", "restore-to", THEN, "--household", "other", "--yes"], {
+      handler: restored(),
+    });
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("There is no household with that id");
+    expect(sentRestore(missing.calls)).toEqual([]);
+  });
+
+  test("a failure after the restore still prints the undo line, and exits 1", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/restore-to"
+          ? {
+              status: 500,
+              body: {
+                error: "restore_incomplete",
+                failed: "epoch",
+                household: "household",
+                target: TARGET,
+                undo: UNDO,
+              },
+            }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('the step "epoch" failed');
+    expect(result.out).toContain("UNDO:");
+    expect(result.out).toContain(undoLine);
+    expect(sentRestore(result.calls)).toHaveLength(1);
+  });
+
+  test("a restart that did not happen says the restore is still waiting, and prints the undo line", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/restore-to"
+          ? {
+              status: 500,
+              body: { error: "restore_incomplete", failed: "restart", undo: UNDO, target: TARGET },
+            }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/still waiting for its next start/);
+    expect(result.out).toContain(undoLine);
+  });
+
+  test("an answer of the wrong shape after a restore still shows the undo line", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: restored({ check: "fine" }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/unexpected answer to a household restore-to/);
+    expect(result.out).toContain(undoLine);
+  });
+
+  test("a check that found problems exits 1 and still prints the undo line", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: restored({ check: { checked: 5, violations: 2, counts: { "orphan-pointer": 2 } } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("2 violations");
+    expect(result.out).toContain("orphan-pointer: 2");
+    expect(result.out).toContain(undoLine);
+  });
+
+  test("a server that cannot restore (501) says so and changed nothing", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/restore-to"
+          ? { status: 501, body: { error: "point_in_time_recovery_unavailable" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/point-in-time recovery is not available/);
+    expect(result.err).toMatch(/Nothing was changed/);
+  });
+
+  test("a server that did not start the restore (500 internal) says nothing was changed", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/restore-to"
+          ? { status: 500, body: { error: "internal" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/did not start, so nothing was changed/);
+    expect(sentRestore(result.calls)).toHaveLength(1);
+  });
+
+  test("a lost answer is not retried and warns that it may have happened, without an undo", async () => {
+    let calls = 0;
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) => {
+        if (call.path !== "/api/admin/household/restore-to") return {};
+        calls += 1;
+        throw new Error("socket closed");
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(calls).toBe(1);
+    expect(result.err).toMatch(/may or may not have happened/);
+    expect(result.err).toMatch(/Do NOT run it again/);
+  });
+
+  test("a server from before this route says it is too old and nothing else is sent", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: (call) =>
+        call.path === "/api/admin/household/restore-to"
+          ? { status: 404, body: { error: "not_found" } }
+          : {},
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/older than this tool and has no household restore-to/);
+    expect(sentRestore(result.calls)).toHaveLength(1);
+  });
+
+  test("a server from before households stops at the households route, sending no restore", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: () => ({ status: 404, body: { error: "not_found" } }),
+      handlesHouseholds: true,
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/older than this tool/);
+    expect(result.calls.map((c) => c.path)).toEqual(["/api/admin/households"]);
+  });
+
+  test("the help names the command and says what it does not touch", async () => {
+    const result = await run(["--help"]);
+    expect(result.out).toContain("household restore-to <time> --yes");
+    expect(result.out).toMatch(/does not touch accounts, members, invitations or connector keys/);
+  });
+});
+
 describe("the sign-in-code command when the deployment switched it off", () => {
   test("a 404 not_found says codes from the tool are switched off and names the setting", async () => {
     const result = await run(["sign-in-code", "who@example.com"], {
