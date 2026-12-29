@@ -30,23 +30,19 @@ export function authConfigured(env: Env): boolean {
 }
 
 /**
- * Builds the Better Auth instance for this request. Its base URL and trusted origin are the
- * origin the request arrived on, so the app works on any hostname without configuring one.
- * Cloudflare routes by hostname, so a client cannot choose a hostname that is not ours.
+ * Builds the Better Auth instance with no request in hand: the deployment's settings, the origin
+ * to use as its base URL and trusted origin, and the way to run work after the response
+ * (ctx.waitUntil). The admin actions use it (the web pages have no Hono context).
  */
-export function authFor(c: Context<AppEnv>): Auth {
-  const env = c.env;
-  let waitUntil: (p: Promise<unknown>) => void;
-  try {
-    const ctx = c.executionCtx;
-    waitUntil = (p) => ctx.waitUntil(p);
-  } catch {
-    waitUntil = (p) => void p.catch(() => {});
-  }
+export function authForEnv(
+  env: Env,
+  origin: string,
+  waitUntil: (promise: Promise<unknown>) => void,
+): Auth {
   return createAuth({
     database: env.DB,
     secret: env.BETTER_AUTH_SECRET,
-    origin: new URL(c.req.url).origin,
+    origin,
     allowedEmails: env.ALLOWED_EMAILS,
     membership: authMembership(env.DB, env.ALLOWED_EMAILS),
     claimCodeSlot: (email) => claimCodeSlot(env.DB, email),
@@ -55,6 +51,22 @@ export function authFor(c: Context<AppEnv>): Auth {
     },
     waitUntil,
   });
+}
+
+/**
+ * Builds the Better Auth instance for this request. Its base URL and trusted origin are the
+ * origin the request arrived on, so the app works on any hostname without configuring one.
+ * Cloudflare routes by hostname, so a client cannot choose a hostname that is not ours.
+ */
+export function authFor(c: Context<AppEnv>): Auth {
+  let waitUntil: (p: Promise<unknown>) => void;
+  try {
+    const ctx = c.executionCtx;
+    waitUntil = (p) => ctx.waitUntil(p);
+  } catch {
+    waitUntil = (p) => void p.catch(() => {});
+  }
+  return authForEnv(c.env, new URL(c.req.url).origin, waitUntil);
 }
 
 /**

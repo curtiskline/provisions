@@ -120,3 +120,5 @@ export const LAST_USED_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_ADMIN_FORM_BYTES = 16 * 1024;
 /** The longest Access token (characters) the admin gate hands to the signature check; real ones are about 1 KiB. */
 export const MAX_ACCESS_TOKEN_LENGTH = 8 * 1024;
+/** The most invitations the operator may send from the admin web pages in one day (the command-line tool has no such ceiling). */
+export const MAX_PAGE_INVITES_PER_DAY = 30;

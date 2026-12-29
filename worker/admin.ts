@@ -98,12 +98,24 @@
 // the token. The key is returned by create and nowhere else.
 
 import type { Context } from "hono";
-import { FIRST_HOUSEHOLD_ID, isHouseholdId, normalizeAddress } from "../shared/household-rules.ts";
+import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
-import { listPermits, normalizeEmail, parseAllowList } from "./allowlist.ts";
+import {
+  type ActionDeps,
+  type ActionLog,
+  type CreateHouseholdError,
+  cancelInviteAction,
+  createHouseholdAction,
+  endSessionsAction,
+  inviteAction,
+  MAX_CREATE_ADDRESSES,
+  parseAddress,
+  removeMemberAction,
+  revokeConnectorKeyAction,
+} from "./admin-actions.ts";
+import { listPermits, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
-import { listHouseholdKeys, revokeKeyOfMember } from "./connector-keys.ts";
-import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
+import { listHouseholdKeys } from "./connector-keys.ts";
 import type { Env } from "./env.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
@@ -114,23 +126,18 @@ import {
   runRestore,
 } from "./household-restore.ts";
 import {
-  cancelInvite,
-  canOwnNewHousehold,
-  createHousehold,
   deleteHouseholdRows,
   ensureFirstHousehold,
-  getHousehold,
-  inviteAsOperator,
   listHouseholds,
   listMembers,
   listPendingInvites,
-  removeMember,
-  resetCodeAllowance,
-  rollBackNewHousehold,
 } from "./households.ts";
 import { authMembership } from "./membership.ts";
 import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
+
+/** The most addresses one `household/create` request may name (it lives with the action). */
+export { MAX_CREATE_ADDRESSES };
 
 const PREFIX = "/api/admin";
 
@@ -203,13 +210,21 @@ const internal = (c: Context<AppEnv>) => c.json({ error: "internal" }, 500);
 const objectFailure = (c: Context<AppEnv>, error: string) =>
   error === "internal" ? internal(c) : unavailable(c);
 
-function addressOf(body: Json): string | null {
-  const email = body.email;
-  if (typeof email !== "string") return null;
-  const normalized = normalizeEmail(email);
-  return normalized.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)
-    ? normalized
-    : null;
+/** What the action functions need from this request: the settings, the origin it arrived on, and waitUntil. */
+function depsOf(c: Context<AppEnv>): ActionDeps {
+  let waitUntil: (p: Promise<unknown>) => void;
+  try {
+    const ctx = c.executionCtx;
+    waitUntil = (p) => ctx.waitUntil(p);
+  } catch {
+    waitUntil = (p) => void p.catch(() => {});
+  }
+  return { env: c.env, origin: new URL(c.req.url).origin, waitUntil };
+}
+
+/** Emits the one log line an action's result describes, if it describes one. */
+function logResult(action: string, result: { log?: ActionLog }): void {
+  if (result.log !== undefined) log(action, result.log.counts, result.log.household);
 }
 
 // ---- routes ------------------------------------------------------------------------------------
@@ -366,14 +381,13 @@ scoped("/rekey", "rekey", async (c, _body, hid) => {
 });
 
 route("/sessions/end", "end-sessions", async (c, body) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  if (!authConfigured(c.env)) return c.json({ error: "not_configured" }, 503);
-  const context = await authFor(c).$context;
-  // An address with no user gets the same answer as one that had sessions.
-  const found = await context.internalAdapter.findUserByEmail(email);
-  if (found?.user) await context.internalAdapter.deleteUserSessions(found.user.id);
-  log("end-sessions");
+  const result = await endSessionsAction(depsOf(c), body.email);
+  if (!result.ok) {
+    return result.error === "bad_request"
+      ? badRequest(c)
+      : c.json({ error: "not_configured" }, 503);
+  }
+  logResult("end-sessions", result);
   return c.json({ ok: true });
 });
 
@@ -381,7 +395,7 @@ route(
   "/sign-in-code",
   "sign-in-code",
   async (c, body) => {
-    const email = addressOf(body);
+    const email = parseAddress(body.email);
     if (email === null) return badRequest(c);
     if (!authConfigured(c.env)) return c.json({ error: "not_configured" }, 503);
     // The list must permit the address AND it must be a member or invited (the first-household step
@@ -406,12 +420,10 @@ scoped("/connector-key/list", "connector-key-list", async (c, _body, hid) => {
 });
 
 scoped("/connector-key/revoke", "connector-key-revoke", async (c, body, hid) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  // Only a member of THIS household: the same address in another household's scope changes nothing.
-  const revoked = await revokeKeyOfMember(c.env.DB, hid, email);
-  log("connector-key-revoke", { revoked: revoked ? 1 : 0 }, hid);
-  return c.json({ revoked });
+  const result = await revokeConnectorKeyAction(depsOf(c), hid, body.email);
+  if (!result.ok) return badRequest(c);
+  logResult("connector-key-revoke", result);
+  return c.json({ revoked: result.revoked });
 });
 
 route("/households", "households", async (c) => {
@@ -460,209 +472,56 @@ scoped("/members", "members", async (c, _body, hid) => {
 });
 
 scoped("/invite", "invite", async (c, body, hid) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  // The operator's invitation is for getting the FIRST person into a household (for example after
-  // the owner's invitation expired). A household with members invites its own people from Settings.
-  if ((await listMembers(c.env.DB, hid)).length > 0) {
-    log("invite", { invited: 0, hasMembers: 1 }, hid);
-    return c.json({ error: "has_members" }, 409);
+  const result = await inviteAction(depsOf(c), hid, body.email);
+  logResult("invite", result);
+  if (!result.ok) {
+    if (result.error === "bad_request") return badRequest(c);
+    return result.error === "no_household"
+      ? c.json({ error: "no_household" }, 404)
+      : c.json({ error: result.error }, 409);
   }
-  const result = await inviteAsOperator(c.env.DB, hid, email);
-  if (result.outcome !== "invited") {
-    log("invite", { invited: 0 }, hid);
-    if (result.outcome === "invalid-address") return badRequest(c);
-    if (result.outcome === "limit") return c.json({ error: "limit" }, 409);
-    return c.json({ error: "no_household" }, 404);
-  }
-  // The operator may be told: usable (a person can sign in with it) or void (the address is a member
-  // of, or invited to, ANOTHER household, or already holds the operator's invitation), whether the allow-list would
-  // stop them (a non-empty list that does not name the address), and whether the email went out.
-  const usable = result.serverOnlyEmailToSend !== null;
-  const listed = listPermits(c.env.ALLOWED_EMAILS, email);
-  // A usable invitation means the address is not a member: give it a fresh code allowance (the
-  // operator's remedy for an invited person locked out for the day). Never for a void invitation.
-  if (usable) await resetCodeAllowance(c.env.DB, [email]);
-  const outcome = await emailInvitation(c.env, hid, result.serverOnlyEmailToSend);
-  log(
-    "invite",
-    {
-      invited: 1,
-      usable: usable ? 1 : 0,
-      listed: listed ? 1 : 0,
-      emailed: outcome === "sent" ? 1 : 0,
-    },
-    hid,
-  );
-  const pending = (await listPendingInvites(c.env.DB, hid)).find((i) => i.email === email);
   return c.json({
-    usable,
-    listed,
-    expiresAt: pending?.expiresAt ?? null,
-    ...emailAnswer(outcome),
+    usable: result.usable,
+    listed: result.listed,
+    expiresAt: result.expiresAt,
+    emailed: result.emailed,
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
   });
 });
 
 scoped("/invite/cancel", "invite-cancel", async (c, body, hid) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  // Every pending invitation of that address in THIS household (first-household ones, which never
-  // expire, included), looked up from the household's own pending list.
-  const pending = (await listPendingInvites(c.env.DB, hid)).filter((i) => i.email === email);
-  let cancelled = 0;
-  for (const invite of pending) {
-    if (await cancelInvite(c.env.DB, hid, invite.id)) cancelled += 1;
-  }
-  log("invite-cancel", { cancelled }, hid);
-  if (cancelled === 0) return c.json({ error: "not_invited" }, 404);
-  return c.json({ cancelled });
+  const result = await cancelInviteAction(depsOf(c), hid, body.email);
+  if (!result.ok && result.error === "bad_request") return badRequest(c);
+  logResult("invite-cancel", result);
+  if (!result.ok) return c.json({ error: "not_invited" }, 404);
+  return c.json({ cancelled: result.cancelled });
 });
 
 scoped("/member/remove", "member-remove", async (c, body, hid) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  // The address must belong to a member of THIS household, whatever other households hold.
-  const member = (await listMembers(c.env.DB, hid)).find((m) => m.email === email);
-  if (member === undefined) {
-    log("member-remove", { removed: 0 }, hid);
-    return c.json({ error: "not_a_member" }, 404);
-  }
-  // The operator may remove an owner (no refuseOwner); another owner is promoted if needed.
-  const result = await removeMember(c.env.DB, hid, member.userId);
-  log("member-remove", { removed: result === "removed" ? 1 : 0 }, hid);
-  if (result !== "removed") return c.json({ error: "not_a_member" }, 404);
+  const result = await removeMemberAction(depsOf(c), hid, body.email);
+  if (!result.ok && result.error === "bad_request") return badRequest(c);
+  logResult("member-remove", result);
+  if (!result.ok) return c.json({ error: "not_a_member" }, 404);
   return c.json({ removed: true });
 });
 
-/** What the operator is told about one invitation's email. Operator routes only: a member-facing route must not show this. */
-const emailAnswer = (
-  outcome: InvitationOutcome,
-): { emailed: boolean; reason?: InvitationOutcome } =>
-  outcome === "sent" ? { emailed: true } : { emailed: false, reason: outcome };
-
-/** The most addresses one `household/create` request may name. */
-export const MAX_CREATE_ADDRESSES = 10;
+/** The status each create refusal answers with. */
+const CREATE_STATUS: Record<CreateHouseholdError, 400 | 409 | 500> = {
+  invalid_name: 400,
+  no_addresses: 400,
+  too_many_addresses: 400,
+  invalid_address: 400,
+  owner_unusable: 409,
+  holds_earlier_list: 409,
+  rollback_failed: 500,
+  internal: 500,
+};
 
 route("/household/create", "household-create", async (c, body) => {
-  const { name, emails } = body;
-  if (typeof name !== "string" || name.length > 200) return c.json({ error: "invalid_name" }, 400);
-  if (!Array.isArray(emails) || emails.length === 0) return c.json({ error: "no_addresses" }, 400);
-  if (emails.length > MAX_CREATE_ADDRESSES) return c.json({ error: "too_many_addresses" }, 400);
-  if (!emails.every((e) => typeof e === "string" && e.length <= 254)) {
-    return c.json({ error: "invalid_address" }, 400);
-  }
-  // Decided before anything is written: createHousehold cancels member-made invitations for every
-  // address in the batch, and a rollback cannot put them back. (The check after it stays as a
-  // backstop for a race.)
-  if (!(await canOwnNewHousehold(c.env.DB, emails[0] as string))) {
-    log("household-create", { created: 0, ownerVoid: 1 });
-    return c.json({ error: "owner_unusable" }, 409);
-  }
-  const created = await createHousehold(c.env.DB, name, emails as string[], c.env.ALLOWED_EMAILS);
-  if (created.outcome !== "created") {
-    log("household-create", { created: 0 });
-    return c.json({ error: created.outcome.replace("-", "_") }, 400);
-  }
-  const voided = new Set(created.voided);
-  // The ordered, normalised, de-duplicated addresses (the input order, as createHousehold used).
-  const ordered = [...new Set((emails as string[]).map(normalizeAddress))];
-  // The first address becomes the owner. If its invitation is void (already a member, or already
-  // invited by the operator) nobody could own the household: take it all back.
-  // The rollback can itself fail: say so truthfully, never that it was done when it was not.
-  const tryRollBack = async (): Promise<boolean> => {
-    try {
-      await rollBackNewHousehold(c.env.DB, created.id);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (voided.has(ordered[0] as string)) {
-    const rolledBack = await tryRollBack();
-    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0, ownerVoid: 1 });
-    return rolledBack
-      ? c.json({ error: "owner_unusable" }, 409)
-      : c.json({ error: "rollback_failed" }, 500);
-  }
-  // Make the new household's object ready, as `init` does. If it cannot be (or the call throws),
-  // take the rows back: a household whose object is unusable would be listed and could take people in.
-  let hid: HouseholdId | null = null;
-  let stored: Awaited<ReturnType<typeof getHousehold>> = null;
-  let failure: "internal" | "holds_earlier_list" | null = "internal";
-  try {
-    hid = await existingHouseholdId(c.env.DB, created.id);
-    const ready = hid === null ? null : await householdStub(c.env, hid).adminInit();
-    if (hid !== null && ready !== null) {
-      if (ready.ok && ready.created) failure = null;
-      // The id `household` is the one a deployment upgraded from a single household uses for its
-      // old list. If that object is ready but was not made just now, this household would open
-      // it, unless it verifiably holds nothing at all (an earlier failed attempt of this very
-      // command leaves exactly that behind). `hasData` covers every table: items, item keys,
-      // lines (pointers), purchases and adds (history), stores, applied changes (op_log) and the
-      // change index. When the status cannot be read, refuse.
-      else if (hid === FIRST_HOUSEHOLD_ID && ready.ok && !ready.created) {
-        const status = await householdStub(c.env, hid).adminStatus();
-        const pristine =
-          !("error" in status) && status.state === "ready" && !status.hasData && !status.wiping;
-        failure = pristine ? null : "holds_earlier_list";
-      } else if (
-        hid === FIRST_HOUSEHOLD_ID &&
-        !ready.ok &&
-        (ready.error === "has_data" || ready.error === "importing")
-      ) {
-        failure = "holds_earlier_list";
-      } else if (ready.ok) failure = null;
-    }
-    if (failure === null && hid !== null) stored = await getHousehold(c.env.DB, hid);
-  } catch {
-    failure = "internal";
-  }
-  if (failure !== null || hid === null) {
-    const rolledBack = await tryRollBack();
-    log("household-create", { created: 0, rolledBack: rolledBack ? 1 : 0 });
-    if (!rolledBack) return c.json({ error: "rollback_failed" }, 500);
-    return failure === "holds_earlier_list"
-      ? c.json({ error: "holds_earlier_list" }, 409)
-      : c.json({ error: "internal" }, 500);
-  }
-  const householdName = stored?.name ?? "";
-  // The operator gave these addresses a usable invitation: each starts a fresh code allowance.
-  await resetCodeAllowance(c.env.DB, created.toEmail);
-  const outcomes = new Map<string, InvitationOutcome>();
-  await Promise.all(
-    created.toEmail.map(async (address) => {
-      let outcome: InvitationOutcome;
-      try {
-        outcome = await emailInvitation(c.env, hid, {
-          address,
-          householdName,
-          inviterAddress: null,
-        });
-      } catch {
-        outcome = "failed";
-      }
-      outcomes.set(address, outcome);
-    }),
-  );
-  const invitations = ordered.map((address) => {
-    const outcome: InvitationOutcome = voided.has(address)
-      ? "void"
-      : (outcomes.get(address) ?? "failed");
-    if (outcome === "void") return { email: address, outcome: "void" };
-    return outcome === "sent"
-      ? { email: address, outcome: "emailed" }
-      : { email: address, outcome: "not-emailed", reason: outcome };
-  });
-  log(
-    "household-create",
-    {
-      created: 1,
-      addresses: ordered.length,
-      emailed: [...outcomes.values()].filter((o) => o === "sent").length,
-    },
-    hid,
-  );
-  return c.json({ id: hid, name: householdName, invitations });
+  const result = await createHouseholdAction(depsOf(c), body.name, body.emails);
+  logResult("household-create", result);
+  if (!result.ok) return c.json({ error: result.error }, CREATE_STATUS[result.error]);
+  return c.json({ id: result.id, name: result.name, invitations: result.invitations });
 });
 
 scoped("/household/delete", "household-delete", async (c, body, hid) => {
