@@ -106,7 +106,11 @@ export abstract class JournaledState implements ClientState {
     this.stores = new Map(snapshot.stores.map((row) => [row.id, deepFreeze(row)]));
     this.marks = new Map(snapshot.marks.map((mark) => [mark.opId, deepFreeze(mark)]));
     const meta = snapshot.meta;
-    this.householdId = typeof meta.householdId === "string" ? meta.householdId : "";
+    const loadedHousehold = typeof meta.householdId === "string" ? meta.householdId : "";
+    // A reload that finds ANOTHER household (another tab rebound the database) invalidates every
+    // answer still on its way, like a bind here does. One that finds the same household must not.
+    if (loadedHousehold !== this.householdId) this.householdGeneration += 1;
+    this.householdId = loadedHousehold;
     this.queue = [...snapshot.queue]
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
       .map((record) => ({

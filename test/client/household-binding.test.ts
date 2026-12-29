@@ -19,6 +19,7 @@ import {
   createSyncEngine,
   type FetchLike,
   type SyncEngine,
+  type SyncEnvironment,
   type SyncTiming,
 } from "../../src/data/sync.ts";
 import { MemoryServerStore } from "../shared/memory-server-store.ts";
@@ -135,6 +136,7 @@ function makeEngine(
     tabId?: string;
     own?: string[];
     timing?: Partial<SyncTiming>;
+    env?: Partial<SyncEnvironment>;
   } = {},
 ): SyncEngine {
   const engine = createSyncEngine(store, {
@@ -144,6 +146,7 @@ function makeEngine(
       locks: null,
       isVisible: () => true,
       isOnline: () => true,
+      ...options.env,
     },
     timing: { pollMs: 3_600_000, ...options.timing },
     ...(options.tabId === undefined ? {} : { tabId: options.tabId }),
@@ -737,6 +740,81 @@ describe("in flight, whatever the answer", () => {
   });
 });
 
+/** Time that moves only when told to: timers fire in order, and the app settles between them. */
+class FakeTime {
+  ms = 0;
+  /** Every delay asked for, in order. */
+  readonly delays: number[] = [];
+  private nextId = 1;
+  private readonly timers = new Map<number, { at: number; callback: () => void }>();
+  readonly env = {
+    setTimeout: (callback: () => void, delay: number): unknown => {
+      this.delays.push(delay);
+      const id = this.nextId++;
+      this.timers.set(id, { at: this.ms + delay, callback });
+      return id;
+    },
+    clearTimeout: (handle: unknown): void => {
+      this.timers.delete(handle as number);
+    },
+    now: (): number => START + this.ms,
+    random: (): number => 1,
+  };
+  async advance(total: number, step: number, settle: () => Promise<void>): Promise<void> {
+    const end = this.ms + total;
+    while (this.ms < end) {
+      this.ms = Math.min(end, this.ms + step);
+      for (const [id, timer] of [...this.timers]) {
+        if (timer.at <= this.ms) {
+          this.timers.delete(id);
+          timer.callback();
+        }
+      }
+      await settle();
+    }
+  }
+}
+
+describe("a server that keeps flipping the household", () => {
+  const flip = (request: SyncRequest) => ({
+    kind: "wrong-household",
+    householdId: request.householdId === B ? C : B,
+  });
+
+  it("is waited for longer after each trip: about a hundred wipes an hour, not thousands, and one ok answer returns the wait to the base", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B, C], B);
+    net.override = flip;
+    const store = await openedStore(name);
+    const reset = vi.spyOn(store, "resetForHousehold");
+    const time = new FakeTime();
+    const engine = makeEngine(store, net, {
+      env: time.env,
+      timing: { backoffBaseMs: 3000, backoffCapMs: 60_000 },
+    });
+    const settle = () => idle(engine);
+    engine.start();
+    await settle();
+    await time.advance(3_600_000, 10_000, settle);
+    expect(reset.mock.calls.length).toBeGreaterThan(20);
+    expect(reset.mock.calls.length).toBeLessThanOrEqual(200);
+    expect(Math.max(...time.delays.filter((delay) => delay <= 60_000))).toBe(60_000);
+    // The server answers properly once: the count of trips starts again.
+    net.override = null;
+    net.session = store.getHouseholdId();
+    await time.advance(70_000, 5000, settle);
+    expect(engine.getSnapshot().state).toBe("idle");
+    net.override = flip;
+    const before = time.delays.length;
+    store.addText("Rice");
+    await time.advance(20_000, 1000, settle);
+    const waits = time.delays.slice(before).filter((delay) => delay >= 3000 && delay <= 60_000);
+    expect(waits).toContain(3000);
+    expect(waits).not.toContain(60_000);
+  }, 60_000);
+});
+
 describe("races inside one tab", () => {
   it("A to B to A while a request made under A is in flight: its late answer moves no epoch or cursor and adds no rows", async () => {
     const name = dbName();
@@ -768,6 +846,62 @@ describe("races inside one tab", () => {
     expect(store.getCursor()).toBe(0);
     expect(store.listItems()).toEqual([]);
     expect((await readDisk(name)).meta.epoch).toBe("");
+  });
+
+  it("a reload that finds another household drops an answer still on its way (A, reload B, reload A)", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A, B], A);
+    net.override = (request, n) =>
+      n === 1 && request.householdId === A
+        ? { kind: "epoch-changed", epoch: "epoch-a-restored" }
+        : undefined;
+    const store = await openedStore(name);
+    const other = await openedStore(name);
+    const engine = makeEngine(store, net);
+    let release: () => void = () => undefined;
+    net.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.start();
+    await idle();
+    expect(net.requests).toHaveLength(1);
+    const generation = store.householdGeneration;
+    await other.learnHousehold(B);
+    await store.reloadFromDisk();
+    expect(store.householdGeneration).toBeGreaterThan(generation);
+    await other.learnHousehold(A);
+    await store.reloadFromDisk();
+    expect(store.getHouseholdId()).toBe(A);
+    net.session = null;
+    net.hold = null;
+    release();
+    await idle(engine);
+    expect(store.getEpoch()).not.toBe("epoch-a-restored");
+    expect(store.listItems()).toEqual([]);
+  });
+
+  it("a reload that finds the same household bumps nothing, and an answer across it is applied", async () => {
+    const name = dbName();
+    await phoneBoundToA(name);
+    const net = new Network([A], A);
+    net.override = (request) =>
+      request.householdId === A ? { kind: "epoch-changed", epoch: "epoch-a-restored" } : undefined;
+    const store = await openedStore(name);
+    const engine = makeEngine(store, net);
+    let release: () => void = () => undefined;
+    net.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.start();
+    await idle();
+    const generation = store.householdGeneration;
+    await store.reloadFromDisk();
+    expect(store.householdGeneration).toBe(generation);
+    net.hold = null;
+    release();
+    await idle(engine);
+    expect(store.getEpoch()).toBe("epoch-a-restored");
   });
 
   it("an action made just before, or during, a rebind never reaches the new household's queue or a request", async () => {
@@ -927,6 +1061,42 @@ describe("two tabs", () => {
     const engine = makeEngine(again, net);
     engine.start();
     await idle(engine);
+    expect(net.household(B).store.snapshot().adds).toHaveLength(1);
+  });
+
+  it("an action made in a tab that has not heard of the first binding is kept under the household the disk now holds", async () => {
+    const name = dbName();
+    const one = await openedStore(name);
+    const two = await openedStore(name);
+    expect(await one.learnHousehold(B)).toBe("bound");
+    const result = two.addText("Late milk");
+    if (result.kind !== "added") throw new Error("expected an add");
+    await result.persisted;
+    await two.whenSettled();
+    expect(two.getSnapshot().error).toBeNull();
+    expect(two.getHouseholdId()).toBe(B);
+    expect(two.getList().map((line) => line.name)).toEqual(["Late milk"]);
+    const onDisk = await readDisk(name);
+    expect(onDisk.queue).toHaveLength(1);
+    expect(onDisk.queue.map((record) => record.householdId)).toEqual([B]);
+    expect(two.getQueue()).toHaveLength(1);
+    // Either tab sends it once; the server holds it once.
+    const net = new Network([B], B);
+    const bodiesTwo: string[] = [];
+    const engineTwo = makeEngine(two, net, { own: bodiesTwo });
+    engineTwo.start();
+    await idle(engineTwo);
+    await one.reloadFromDisk();
+    const bodiesOne: string[] = [];
+    const engineOne = makeEngine(one, net, { own: bodiesOne });
+    engineOne.start();
+    await idle(engineOne);
+    const opId =
+      (two.getQueue()[0] ?? onDisk.queue[0]?.op)?.id ?? (onDisk.queue[0] as { op: Op }).op.id;
+    for (const body of [...bodiesTwo, ...bodiesOne]) {
+      expect(body.split(opId).length - 1).toBeLessThanOrEqual(1);
+    }
+    expect(bodiesTwo[0]?.split(opId).length).toBe(2);
     expect(net.household(B).store.snapshot().adds).toHaveLength(1);
   });
 

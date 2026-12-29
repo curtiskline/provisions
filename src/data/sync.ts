@@ -328,6 +328,12 @@ export class SyncEngine {
    * reason to delete everything again; the count starts afresh after that, so a retry is never stuck.
    */
   private wrongRun = 0;
+  /**
+   * How many times the guard tripped since the last "ok" answer. Only an "ok" resets it (not
+   * succeed(), not another answer kind, not a trip), so a server that keeps flipping is waited for
+   * longer and longer, up to the backoff cap, instead of being wiped for twice every few seconds.
+   */
+  private tripCount = 0;
   private stopCount = 0;
   private householdListener: (() => void) | null = null;
 
@@ -570,11 +576,8 @@ export class SyncEngine {
     }, this.timing.debounceMs);
   }
 
-  private backoff(): number {
-    const nominal = Math.min(
-      this.timing.backoffCapMs,
-      this.timing.backoffBaseMs * 2 ** (this.failures - 1),
-    );
+  private backoff(exponent = this.failures - 1): number {
+    const nominal = Math.min(this.timing.backoffCapMs, this.timing.backoffBaseMs * 2 ** exponent);
     return Math.round(nominal * (0.75 + 0.25 * this.env.random()));
   }
 
@@ -888,6 +891,7 @@ export class SyncEngine {
       const response = classified.response;
       // Any answer that is not "wrong-household" ends a run of them.
       if (response.kind !== "wrong-household") this.wrongRun = 0;
+      if (response.kind === "ok") this.tripCount = 0;
       // The answer belongs to the household the request was made under. If the phone has been
       // bound or rebound since (this tab's session answer, or another tab), applying it could put
       // one household's rows into another's list: drop it, and ask again under the current one.
@@ -946,7 +950,12 @@ export class SyncEngine {
   ): Promise<Verdict | null> {
     if (response.householdId === request.householdId || this.wrongRun >= 2) {
       this.wrongRun = 0;
-      return this.fail("server-problem");
+      const verdict = this.fail("server-problem");
+      // The wait grows with each trip since the last ok answer (the next wrong-household answer's
+      // succeed() clears `failures`, so the ordinary backoff alone would stay at its first step).
+      this.retryDelay = this.backoff(this.tripCount);
+      this.tripCount += 1;
+      return verdict;
     }
     this.wrongRun += 1;
     await this.store.readHouseholdFromDisk(response.householdId);

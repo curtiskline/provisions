@@ -442,6 +442,9 @@ export class LocalStore extends JournaledState implements ClientState {
         // Another tab rebound the database: this tab's work was made for a household that is not the
         // disk's. It is dropped, and memory shows what the disk now holds. Not a storage failure.
         if (cause instanceof StoreError && cause.code === "household-changed") {
+          // First binding made in another tab while this one was still unbound: the action is
+          // this person's and belongs to the household the disk now holds, so it is kept.
+          if (household === "" && (await this.reapplyUnderBound(disk, writes))) return;
           await this.reloadAfterHouseholdMoved(disk);
           return;
         }
@@ -456,6 +459,43 @@ export class LocalStore extends JournaledState implements ClientState {
     // Handled here so a caller that never awaits it cannot cause an unhandled rejection.
     this.tail.catch(noop);
     this.emit();
+  }
+
+  /**
+   * Write `writes` again under the household another tab bound the disk to, queue records stamped
+   * with it, then show what is on disk. False (nothing written) if the disk is not bound, the writes
+   * are not a plain user action, or the disk moved again.
+   */
+  private async reapplyUnderBound(disk: Disk, writes: Write[]): Promise<boolean> {
+    try {
+      const bound = (await disk.readAll()).meta.householdId;
+      if (typeof bound !== "string" || bound === "") return false;
+      const plain = writes.every(
+        (write) =>
+          write.kind !== "clear" &&
+          write.kind !== "stamp-unbound" &&
+          (write.kind !== "meta" || write.key === "clock"),
+      );
+      if (!plain) return false;
+      const stamped = writes.map((write) =>
+        write.kind === "put" && write.store === "queue"
+          ? {
+              ...write,
+              value: { ...(write.value as object), householdId: bound } as typeof write.value,
+            }
+          : write,
+      );
+      try {
+        await disk.commit(stamped, bound);
+      } catch (cause) {
+        if (cause instanceof StoreError && cause.code === "household-changed") return false;
+        throw cause;
+      }
+      await this.reloadAfterHouseholdMoved(disk);
+      return true;
+    } catch (cause) {
+      throw this.commitFailed(cause);
+    }
   }
 
   private async reloadAfterHouseholdMoved(disk: Disk): Promise<void> {
