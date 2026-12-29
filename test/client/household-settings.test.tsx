@@ -31,6 +31,9 @@ afterEach(async () => {
 const SENT =
   "If that address can be invited, an email is on its way. They sign in with that address.";
 const NEEDS_CONNECTION = "Household settings need a connection.";
+const WENT_WRONG = "Something went wrong. Try again.";
+const ONLY_OWNER = "Only the owner can do that.";
+const NOT_REFRESHED = "The list could not be refreshed.";
 const settings = (root: ParentNode) =>
   root.querySelector("dialog[aria-label='Settings']") as HTMLElement;
 
@@ -200,6 +203,288 @@ describe("offline and failed calls", () => {
     await click(button(dialog, "Remove sam@example.com"));
     await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Remove"));
     expect(text(dialog)).toContain(NEEDS_CONNECTION);
+  });
+});
+
+const askToRemove = async (dialog: HTMLElement, who = "sam@example.com") => {
+  await click(button(dialog, `Remove ${who}`));
+  return dialog.querySelector("[role=alert]") as HTMLElement;
+};
+
+describe("a session that is gone", () => {
+  /** The phone as it is: its data and its queue. */
+  const phone = (app: {
+    store: Parameters<typeof dump>[0] & { getQueue(): { id: string }[] };
+  }) => ({
+    data: dump(app.store),
+    queue: app.store.getQueue().map((op) => op.id),
+  });
+  const withInvitation = () =>
+    fakeHousehold({ invitations: [{ id: "i1", email: "kim@example.com", expiresAt: null }] });
+
+  it.each([
+    [
+      "load",
+      async () => {
+        const household = fakeHousehold();
+        household.state.next.read = ["signed-out"];
+        return { household, act: async () => {} };
+      },
+    ],
+    [
+      "invite",
+      async () => {
+        const household = fakeHousehold();
+        household.state.next.invite = ["signed-out"];
+        return {
+          household,
+          act: async (dialog: HTMLElement) => {
+            await type(field(dialog, "Invite someone"), "kim@example.com");
+            await click(button(dialog, "Invite"));
+          },
+        };
+      },
+    ],
+    [
+      "cancel",
+      async () => {
+        const household = withInvitation();
+        household.state.next.cancelInvite = ["signed-out"];
+        return {
+          household,
+          act: async (dialog: HTMLElement) =>
+            click(button(dialog, "Cancel invitation for kim@example.com")),
+        };
+      },
+    ],
+    [
+      "remove",
+      async () => {
+        const household = fakeHousehold();
+        household.state.next.removeMember = ["signed-out"];
+        return {
+          household,
+          act: async (dialog: HTMLElement) => {
+            await click(button(await askToRemove(dialog), "Remove"));
+          },
+        };
+      },
+    ],
+    [
+      "rename",
+      async () => {
+        const household = fakeHousehold();
+        household.state.next.rename = ["signed-out"];
+        return {
+          household,
+          act: async (dialog: HTMLElement) => {
+            await click(button(dialog, "Rename Alder Family"));
+            await type(field(dialog, "New name for Alder Family"), "Birch");
+            await click(button(dialog, "Save"));
+          },
+        };
+      },
+    ],
+  ])(
+    "a 401 on %s takes the app's signed-out path, not the connection message",
+    async (_name, make) => {
+      const { household, act: doIt } = await make();
+      const { app, dialog, auth } = await open({ household });
+      const before = phone(app);
+      await doIt(dialog);
+      await settle();
+      // The engine is put where a sync 401 puts it, and the sign-in form is shown as "Sign in to sync" shows it.
+      expect(app.engine.calls).toContain("engine.noteSignedOut");
+      expect(app.session.getSnapshot().phase).toMatchObject({ kind: "sign-in", canCancel: true });
+      expect(text(document.body)).not.toContain(NEEDS_CONNECTION);
+      expect(text(document.body)).not.toContain(WENT_WRONG);
+      // The data on the device is treated exactly as a sync 401 treats it: kept.
+      expect(auth.signOut).not.toHaveBeenCalled();
+      expect(app.destroySpy).not.toHaveBeenCalled();
+      expect(phone(app)).toEqual(before);
+    },
+  );
+});
+
+describe("a role that changed, and answers that are not about the connection", () => {
+  it("a 403 forbidden on remove reads the list again and says only the owner can do that", async () => {
+    const household = fakeHousehold();
+    household.state.next.removeMember = ["forbidden"];
+    const { dialog } = await open({ household });
+    household.state.view.role = "member";
+    await click(button(await askToRemove(dialog), "Remove"));
+    expect(household.state.calls).toEqual(["read", "remove sam@example.com", "read"]);
+    expect(status(dialog)).toBe(ONLY_OWNER);
+    expect(dialog.querySelector("[role=alert]")).toBeNull();
+    expect(button(dialog, /^Remove/)).toBeNull();
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+  });
+
+  it("a 403 forbidden on rename does the same", async () => {
+    const household = fakeHousehold();
+    household.state.next.rename = ["forbidden"];
+    const { dialog } = await open({ household });
+    household.state.view.role = "member";
+    await click(button(dialog, "Rename Alder Family"));
+    await type(field(dialog, "New name for Alder Family"), "Birch");
+    await click(button(dialog, "Save"));
+    expect(household.state.calls).toEqual(["read", "rename Birch", "read"]);
+    expect(status(dialog)).toBe(ONLY_OWNER);
+    expect(button(dialog, "Rename Alder Family")).toBeNull();
+    expect(field(dialog, "New name for Alder Family")).toBeNull();
+  });
+
+  it("a 5xx says something went wrong, never that a connection is needed, and keeps the view", async () => {
+    const household = fakeHousehold({
+      invitations: [{ id: "i1", email: "kim@example.com", expiresAt: null }],
+    });
+    const { dialog } = await open({ household });
+    household.state.next.invite = ["problem"];
+    await type(field(dialog, "Invite someone"), "lee@example.com");
+    await click(button(dialog, "Invite"));
+    expect(text(dialog)).toContain(WENT_WRONG);
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+
+    household.state.next.cancelInvite = ["problem"];
+    await click(button(dialog, "Cancel invitation for kim@example.com"));
+    expect(status(dialog)).toBe(WENT_WRONG);
+
+    household.state.next.removeMember = ["problem"];
+    const ask = await askToRemove(dialog);
+    await click(button(ask, "Remove"));
+    expect(ask.textContent).toContain(WENT_WRONG);
+
+    await click(button(ask, "Cancel"));
+    household.state.next.rename = ["problem"];
+    await click(button(dialog, "Rename Alder Family"));
+    await type(field(dialog, "New name for Alder Family"), "Birch");
+    await click(button(dialog, "Save"));
+    expect(text(dialog)).toContain(WENT_WRONG);
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+    expect(people(dialog)).toHaveLength(2);
+  });
+
+  it("a first read that is answered with a 5xx says something went wrong, with a retry", async () => {
+    const household = fakeHousehold();
+    household.state.next.read = ["problem"];
+    const { dialog } = await open({ household });
+    expect(dialog.querySelector("[role=status]")?.textContent).toBe(WENT_WRONG);
+    await click(button(dialog, "Try again"));
+    expect(people(dialog)).toHaveLength(2);
+  });
+});
+
+describe("a list that cannot be read again after a change", () => {
+  it.each(["failed", "problem"] as const)(
+    "keeps the view and the announcement, with one quiet line and Try again (%s)",
+    async (kind) => {
+      const household = fakeHousehold();
+      const { dialog } = await open({ household });
+      household.state.next.read = [kind];
+      await type(field(dialog, "Invite someone"), "kim@example.com");
+      await click(button(dialog, "Invite"));
+      expect(people(dialog)).toHaveLength(2);
+      expect(status(dialog)).toContain(SENT);
+      expect(status(dialog)).toContain(NOT_REFRESHED);
+      expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+      expect(dialog.querySelectorAll("p[role=status]")).toHaveLength(1);
+
+      await click(button(dialog, "Try again"));
+      expect(status(dialog)).toBe(SENT);
+      expect(invited(dialog)).toEqual(["kim@example.com"]);
+      expect(button(dialog, "Try again")).toBeNull();
+    },
+  );
+});
+
+describe("a step that the list no longer supports", () => {
+  it("closes when a refresh no longer holds the member, with focus on the invite field", async () => {
+    const household = fakeHousehold();
+    const { dialog } = await open({ household });
+    await askToRemove(dialog);
+    household.state.view.members = household.state.view.members.filter(
+      (m) => m.email !== "sam@example.com",
+    );
+    await type(field(dialog, "Invite someone"), "kim@example.com");
+    await click(button(dialog, "Invite"));
+    expect(dialog.querySelector("[role=alert]")).toBeNull();
+    expect(people(dialog)).toEqual([["alex@example.com", ["Owner", "You"]]]);
+    expect(document.activeElement).toBe(field(dialog, "Invite someone"));
+  });
+
+  it("closes a rename when the person is no longer the owner", async () => {
+    const household = fakeHousehold();
+    const { dialog } = await open({ household });
+    await click(button(dialog, "Rename Alder Family"));
+    household.state.view.role = "member";
+    await type(field(dialog, "Invite someone"), "kim@example.com");
+    await click(button(dialog, "Invite"));
+    expect(field(dialog, "New name for Alder Family")).toBeNull();
+  });
+});
+
+describe("addresses in controls", () => {
+  it("an address with a double quote or a bracket gets its focus back without a broken selector", async () => {
+    // The invitation rule cannot make such an address, but a member from an older list may be one.
+    const odd = 'we"ird]@example.com';
+    const household = fakeHousehold({
+      members: [
+        { email: "alex@example.com", role: "owner", you: true },
+        { email: odd, role: "member", you: false },
+      ],
+    });
+    const { dialog } = await open({ household });
+    const ask = await askToRemove(dialog, odd);
+    await click(button(ask, "Cancel"));
+    expect(document.activeElement).toBe(button(dialog, `Remove ${odd}`));
+    await askToRemove(dialog, odd);
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(document.activeElement).toBe(button(dialog, `Remove ${odd}`));
+  });
+});
+
+describe("a removal still in flight when the question is closed", () => {
+  it("Escape, then a `confirm` answer: no code form, no code sent", async () => {
+    const household = fakeHousehold();
+    const calls: string[] = [];
+    const auth = fakeAuth(calls);
+    const { dialog } = await open({ household, auth });
+    let release: (answer: "confirm") => void = () => {};
+    household.removeMember.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const ask = await askToRemove(dialog);
+    await click(button(ask, "Remove"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("[role=alert]")).toBeNull();
+    await act(async () => release("confirm"));
+    await settle();
+    expect(field(dialog, "Code")).toBeNull();
+    expect(dialog.querySelector("form[novalidate] input[name=code]")).toBeNull();
+    expect(auth.sendCode).not.toHaveBeenCalled();
+    expect(people(dialog)).toHaveLength(2);
+  });
+
+  it("Cancel, then a `confirm` answer: the same", async () => {
+    const household = fakeHousehold();
+    const { dialog, auth } = await open({ household });
+    let release: (answer: "confirm") => void = () => {};
+    household.removeMember.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const ask = await askToRemove(dialog);
+    await click(button(ask, "Remove"));
+    await click(button(ask, "Cancel"));
+    await act(async () => release("confirm"));
+    await settle();
+    expect(field(dialog, "Code")).toBeNull();
+    expect(auth.sendCode).not.toHaveBeenCalled();
   });
 });
 
@@ -472,6 +757,48 @@ describe("confirm with a code", () => {
     await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Remove"));
     await click(button(dialog.querySelector("form") as HTMLElement, "Cancel"));
     expect(field(dialog, "Code")).toBeNull();
+    expect(people(dialog)).toHaveLength(2);
+  });
+});
+
+describe("confirm with a code, when it does not go through", () => {
+  async function toTheCodeForm(household = fakeHousehold()) {
+    const calls: string[] = [];
+    const auth = fakeAuth(calls);
+    const opened = await open({ household, auth });
+    return { ...opened, household, auth };
+  }
+
+  it("the code verifies and the retried removal STILL asks for confirmation: the generic message, no loop, no new code", async () => {
+    const household = fakeHousehold();
+    household.state.next.removeMember = ["confirm", "confirm"];
+    const { dialog, auth } = await toTheCodeForm(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    await type(field(dialog, "Code"), "123456");
+    await click(button(dialog, "Confirm and remove"));
+    await settle();
+    expect(text(dialog)).toContain(MESSAGES.problem);
+    expect(auth.verifyCode).toHaveBeenCalledTimes(1);
+    expect(auth.sendCode).toHaveBeenCalledTimes(1);
+    expect(household.state.calls).toEqual([
+      "read",
+      "remove sam@example.com",
+      "remove sam@example.com",
+    ]);
+    expect(field(dialog, "Code")).not.toBeNull();
+    expect(people(dialog)).toHaveLength(2);
+  });
+
+  it("a rate-limited verification says so, removes nobody and tries the removal only once", async () => {
+    const household = fakeHousehold();
+    household.state.next.removeMember = ["confirm"];
+    const { dialog, auth } = await toTheCodeForm(household);
+    auth.verifyCode.mockResolvedValueOnce("rate-limited");
+    await click(button(await askToRemove(dialog), "Remove"));
+    await type(field(dialog, "Code"), "123456");
+    await click(button(dialog, "Confirm and remove"));
+    expect(text(dialog)).toContain(MESSAGES.tooMany);
+    expect(household.state.calls).toEqual(["read", "remove sam@example.com"]);
     expect(people(dialog)).toHaveLength(2);
   });
 });

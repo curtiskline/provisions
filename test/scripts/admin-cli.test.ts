@@ -2781,8 +2781,8 @@ describe("the invite command", () => {
     expect(result.code).toBe(0);
     expect(result.out).toMatch(/No email was sent/);
     expect(result.out).toMatch(/void/);
-    expect(result.out).toMatch(/already a member/);
-    expect(result.out).toMatch(/already invited elsewhere/);
+    expect(result.out).toMatch(/member of, or invited to, another household/);
+    expect(result.out).toMatch(/already holds your invitation/);
     expect(result.all).not.toContain("new@example.com");
   });
 

@@ -283,6 +283,16 @@ export class SessionController {
     this.setPhase({ kind: "sign-in", needsConnection: false, canCancel: true });
   }
 
+  /**
+   * A request outside sync (Settings, Household) got our own JSON 401. The engine is put in the same
+   * "signed-out" state a sync round's 401 leaves it in, and the sign-in form is shown exactly as
+   * "Sign in to sync" shows it: local data and the queue are kept, and signing in again resumes them.
+   */
+  sessionExpired(): void {
+    this.deps.engine.noteSignedOut();
+    if (this.snapshot.phase.kind === "ready") this.showSignIn();
+  }
+
   /** Leave the sign-in form and go back to the list (local data present). */
   cancelSignIn(): void {
     if (this.snapshot.phase.kind === "sign-in" && this.snapshot.phase.canCancel) {

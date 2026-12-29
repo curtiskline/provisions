@@ -20,13 +20,21 @@ import {
   checkHouseholdName,
   INVITE_LIMIT,
   INVITE_SENT,
+  LIST_NOT_REFRESHED,
   NAME_REFUSED,
   NEEDS_CONNECTION,
+  ONLY_THE_OWNER,
   OWNER_STAYS,
+  SOMETHING_WENT_WRONG,
 } from "./householdForms.ts";
 import { type BackRef, useInnerBack } from "./StorePicker.tsx";
 
-type Load = { kind: "loading" } | { kind: "offline" } | { kind: "ready"; view: HouseholdView };
+/** `offline`: the first read returned nothing. `problem`: it was answered, but not with a list. */
+type Load =
+  | { kind: "loading" }
+  | { kind: "offline" }
+  | { kind: "problem" }
+  | { kind: "ready"; view: HouseholdView };
 
 /** The open question or form, if any. */
 type Step =
@@ -51,9 +59,11 @@ function codeMessage(result: Exclude<SendCodeResult | VerifyCodeResult, "sent" |
 }
 
 export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; backRef: BackRef }) {
-  const { household: api, auth } = useServices();
+  const { household: api, auth, session } = useServices();
   const [load, setLoad] = useState<Load>({ kind: "loading" });
-  const [step, setStep] = useState<Step>({ kind: "none" });
+  const [step, setStepState] = useState<Step>({ kind: "none" });
+  // The list could not be read again after a change: the last view stays, with a quiet line.
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [said, setSaid] = useState<ReactNode>("");
   const [busy, setBusy] = useState(false);
   const [typedInvite, setTypedInvite] = useState("");
@@ -69,6 +79,14 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   const heading = useRef<HTMLHeadingElement>(null);
   const alive = useRef(true);
   const inFlight = useRef(false);
+  // The step as it is now, for calls that finish later (the state a closure holds may be old).
+  const stepNow = useRef<Step>({ kind: "none" });
+  const haveView = useRef(false);
+
+  const setStep = (next: Step) => {
+    stepNow.current = next;
+    setStepState(next);
+  };
 
   useEffect(() => {
     alive.current = true;
@@ -81,15 +99,44 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   }, []);
   useEffect(() => {
     if (focus === null) return;
-    root.current?.querySelector<HTMLElement>(`[data-focus="${focus}"]`)?.focus();
+    // Compared as text, never built into a selector: an address may hold any character.
+    const target = [...(root.current?.querySelectorAll<HTMLElement>("[data-focus]") ?? [])].find(
+      (element) => element.dataset.focus === focus,
+    );
+    target?.focus();
     setFocus(null);
   }, [focus]);
 
-  /** Reads the household afresh. A failure is the "needs a connection" view, never stale data. */
+  /** The session is gone: the app's own signed-out handling takes over (as from a sync 401). */
+  const signedOut = () => {
+    if (alive.current) session.sessionExpired();
+  };
+
+  /**
+   * Reads the household afresh. The first read failing is the full-view message. A read that fails
+   * after the view was showing keeps that view (and what was announced) with one quiet line.
+   */
   async function refresh(): Promise<void> {
     const result = await api.read();
     if (!alive.current) return;
-    setLoad(result.kind === "ok" ? { kind: "ready", view: result.household } : { kind: "offline" });
+    if (result.kind === "signed-out") return signedOut();
+    if (result.kind !== "ok") {
+      if (haveView.current) return setRefreshFailed(true);
+      return setLoad({ kind: result.kind === "failed" ? "offline" : "problem" });
+    }
+    haveView.current = true;
+    setRefreshFailed(false);
+    setLoad({ kind: "ready", view: result.household });
+    // A step that refers to someone who is gone, or needs a role the person no longer has, closes.
+    const open = stepNow.current;
+    const owner = result.household.role === "owner";
+    if (
+      (open.kind === "rename" && !owner) ||
+      ((open.kind === "remove" || open.kind === "code") &&
+        (!owner || !result.household.members.some((m) => m.email === open.email)))
+    ) {
+      closeStep("invite");
+    }
   }
 
   // The list is read when the view opens (and again after each change or a retry), never kept.
@@ -115,7 +162,29 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   const failed = () => {
     if (!alive.current) return;
     setStep({ kind: "none" });
+    haveView.current = false;
+    setRefreshFailed(false);
     setLoad({ kind: "offline" });
+  };
+
+  /**
+   * An answer that is none of the expected ones. `signed-out` hands over to the app; `failed` (no
+   * answer at all) is the connection message; anything else is `message` where the person is looking.
+   */
+  const trouble = (
+    result: "failed" | "signed-out" | "problem",
+    problem: (text: string) => void,
+  ) => {
+    if (result === "signed-out") return signedOut();
+    if (result === "failed") return failed();
+    problem(SOMETHING_WENT_WRONG);
+  };
+
+  /** The person's role changed since the view loaded: read it again and say who can do that. */
+  const notOwner = async () => {
+    closeStep("invite");
+    setSaid(ONLY_THE_OWNER);
+    await refresh();
   };
 
   const closeStep = (focusOn: string | null) => {
@@ -161,12 +230,13 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
           </p>
         ) : (
           <div className="flex flex-col gap-3">
-            <p role="status">{NEEDS_CONNECTION}</p>
+            <p role="status">{load.kind === "problem" ? SOMETHING_WENT_WRONG : NEEDS_CONNECTION}</p>
             <Button
               variant="secondary"
               loading={busy}
               onClick={() =>
                 void exclusive(async () => {
+                  haveView.current = false;
                   setLoad({ kind: "loading" });
                   await refresh();
                 })
@@ -193,8 +263,9 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
     void exclusive(async () => {
       const result = await api.rename(checked.name);
       if (!alive.current) return;
-      if (result === "failed") return failed();
       if (result === "invalid") return setNameError(NAME_REFUSED);
+      if (result === "forbidden") return notOwner();
+      if (result !== "ok") return trouble(result, setNameError);
       closeStep("rename");
       setSaid(<>Renamed to {bdi(checked.name)}.</>);
       await refresh();
@@ -209,9 +280,9 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
     void exclusive(async () => {
       const result = await api.invite(address);
       if (!alive.current) return;
-      if (result === "failed") return failed();
       if (result === "limit") return setInviteError(INVITE_LIMIT);
       if (result === "invalid") return setInviteError(MESSAGES.badAddress);
+      if (result !== "ok") return trouble(result, setInviteError);
       // The same words for every address: the server says nothing about who it knows.
       setTypedInvite("");
       setInviteError(null);
@@ -224,7 +295,7 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
     void exclusive(async () => {
       const result = await api.cancelInvite(id);
       if (!alive.current) return;
-      if (result === "failed") return failed();
+      if (result !== "ok") return trouble(result, setSaid);
       setSaid(<>Cancelled the invitation for {bdi(address)}.</>);
       setFocus("invite");
       await refresh();
@@ -240,11 +311,18 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   const remove = (address: string) =>
     void exclusive(async () => {
       setRemoveError(null);
+      // The step this call was started from: if it is closed or changed by the time the server
+      // answers, a request for a code is not wanted any more.
+      const startedFrom = stepNow.current;
       const result = await api.removeMember(address);
       if (!alive.current) return;
       switch (result) {
         case "failed":
-          return failed();
+        case "signed-out":
+        case "problem":
+          return trouble(result, setRemoveError);
+        case "forbidden":
+          return notOwner();
         case "ok":
           return removed(address);
         case "is-owner":
@@ -254,6 +332,13 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
           closeStep("invite");
           return refresh();
         case "confirm":
+          if (
+            startedFrom.kind !== "remove" ||
+            stepNow.current.kind !== "remove" ||
+            stepNow.current.email !== startedFrom.email
+          ) {
+            return;
+          }
           // Not a recent sign-in: ask for a code to the person's own address.
           setCode("");
           setCodeError(null);
@@ -282,7 +367,10 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
       const result = await api.removeMember(address);
       if (!alive.current) return;
       if (result === "ok") return removed(address);
-      if (result === "failed") return failed();
+      if (result === "failed" || result === "signed-out" || result === "problem") {
+        return trouble(result, setCodeError);
+      }
+      if (result === "forbidden") return notOwner();
       if (result === "is-owner") {
         closeStep(`remove:${address}`);
         return setRemoveError(OWNER_STAYS);
@@ -492,7 +580,15 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
 
       <p role="status" aria-live="polite" className="min-h-[1.5em] text-sm text-muted">
         {said}
+        {refreshFailed ? <span className="block">{LIST_NOT_REFRESHED}</span> : null}
       </p>
+      {refreshFailed ? (
+        <div>
+          <Button variant="secondary" loading={busy} onClick={() => void exclusive(refresh)}>
+            Try again
+          </Button>
+        </div>
+      ) : null}
 
       <form onSubmit={invite} noValidate className="flex flex-col gap-2">
         <TextField

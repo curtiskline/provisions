@@ -386,18 +386,21 @@ const PENDING = (alias: string, now: string) =>
  * (so concurrent invitations cannot overrun a limit) and BEFORE anything about the address.
  * Parameters: ?3 household, ?4 inviter or NULL (the operator), ?5 now, ?7 start of the 24 hours,
  * ?8 pending cap, ?9 household daily cap, ?10 deployment daily cap, ?11 member cap.
- * A member's invitation needs the household's limits and that the inviter still belongs to it; the
- * operator's needs only the deployment's daily limit. Both need the household to exist. Daily counts
- * include every row, void and cancelled ones too, so invite-then-cancel cannot be used to dodge them;
- * the household's count is of member-made rows only. Seats: members plus every pending invitation,
- * void ones included, so a known address holds a place exactly like an unknown one and the inviter
- * cannot tell them apart by when the household fills up.
+ * A member's invitation needs the household's limits, the deployment's daily limit and that the
+ * inviter still belongs to it; the operator's needs only that the household exists: it is neither
+ * limited by the deployment's daily cap nor counted by it (the cap counts member-made rows only, so
+ * households inviting heavily cannot stop the operator onboarding anyone). Daily counts include every
+ * member-made row, void and cancelled ones too, so invite-then-cancel cannot be used to dodge them.
+ * A row is member-made when "invited_by" is not NULL (a removed inviter leaves a tombstone, not NULL)
+ * and operator-made when it is NULL. Seats: members plus every pending invitation, void ones
+ * included, so a known address holds a place exactly like an unknown one and the inviter cannot tell
+ * them apart by when the household fills up.
  */
 const INVITE_GATE = `
   EXISTS (SELECT 1 FROM "household" WHERE "id" = ?3)
-  AND (SELECT COUNT(*) FROM "invite" WHERE "created_at" > ?7) < ?10
   AND (?4 IS NULL OR (
-    (SELECT COUNT(*) FROM "invite" p WHERE p."household_id" = ?3 AND ${PENDING("p", "?5")}) < ?8
+    (SELECT COUNT(*) FROM "invite" WHERE "invited_by" IS NOT NULL AND "created_at" > ?7) < ?10
+    AND (SELECT COUNT(*) FROM "invite" p WHERE p."household_id" = ?3 AND ${PENDING("p", "?5")}) < ?8
     AND (SELECT COUNT(*) FROM "invite" d WHERE d."household_id" = ?3 AND d."invited_by" IS NOT NULL
                                            AND d."created_at" > ?7) < ?9
     AND (SELECT COUNT(*) FROM "member" WHERE "household_id" = ?3)
@@ -485,9 +488,9 @@ export async function inviteAsMember(
 }
 
 /**
- * The operator invites an address into any household. Only the deployment's daily limit applies. If
- * a member's usable invitation for the address exists, it is cancelled and this one is usable
- * instead; an address that is already a member, or has a usable operator-made invitation, gets a
+ * The operator invites an address into any household. No daily limit applies (the deployment's cap
+ * counts only members' invitations). If a member's usable invitation for the address exists, it is
+ * cancelled and this one is usable instead; an address that is already a member, or has a usable operator-made invitation, gets a
  * void row. "no-household" when the household does not exist.
  */
 export async function inviteAsOperator(
@@ -767,9 +770,9 @@ const isConstraintError = (error: unknown) =>
 /**
  * Operator: makes a household and invitations for `rawAddresses` in ONE batch. The first address is
  * invited as owner, the rest as members; invitations are operator-made (`invited_by` NULL), expire in
- * INVITE_TTL_MS and are exempt from the household limits (and from the deployment's daily one: the
- * operator is trusted). A usable invitation a member made for a listed address is cancelled, so the
- * operator's is the usable one. An address that is already a member, or has a usable operator-made
+ * INVITE_TTL_MS and are exempt from the household limits and from the deployment's daily one (the
+ * operator is trusted, and these rows are not counted by it either). A usable invitation a member
+ * made for a listed address is cancelled, so the operator's is the usable one. An address that is already a member, or has a usable operator-made
  * invitation, gets a void one and is not in `toEmail` but is in `voided` (so the operator can see
  * that, for instance, the owner's address was void). At least one address is required, or the
  * household would have no way to get an owner.

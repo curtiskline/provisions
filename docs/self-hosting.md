@@ -282,6 +282,13 @@ and its owner can also remove people and rename the household there. The operato
 getting the first person into a household that has no members yet (for example after the owner's
 invitation expired); for a household with members it refuses and sends nothing.
 
+Members' invitations are limited: each household 10 a day, 10 waiting at once and 10 people in all,
+and the whole deployment 100 a day. The deployment's daily limit counts only invitations members
+made, so households inviting heavily can never stop the operator: `invite` and `household create`
+are not limited by it and do not count toward it. A member's invitation is also not emailed when
+more than 2 invitations members made for the same address (any household) were created in the last
+24 hours; the invitation itself is still made, and the app says the same words either way.
+
 ```sh
 node scripts/admin.ts invite <address> [--household <id>]
 ```

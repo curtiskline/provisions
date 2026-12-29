@@ -6,6 +6,12 @@ export type HouseholdNameCheck = { ok: true; name: string } | { ok: false; error
 
 /** The one line under the section when a call could not be made. */
 export const NEEDS_CONNECTION = "Household settings need a connection.";
+/** A call was answered, but not in a way that means anything to the person (a 5xx, an unknown answer). */
+export const SOMETHING_WENT_WRONG = "Something went wrong. Try again.";
+/** The person's role changed since the view loaded (a 403 `forbidden`); the view is read again. */
+export const ONLY_THE_OWNER = "Only the owner can do that.";
+/** A change was made but the list could not be read again afterwards. */
+export const LIST_NOT_REFRESHED = "The list could not be refreshed.";
 /** After an invitation was accepted by the server: the same words whoever the address is. */
 export const INVITE_SENT =
   "If that address can be invited, an email is on its way. They sign in with that address.";

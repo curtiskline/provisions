@@ -1,10 +1,14 @@
 // The household's own screen talks to /api/household (worker/household-routes.ts). Plain fetch like
 // the auth client, and nothing here keeps a copy: the member list is read each time the section
-// opens and lives only in the component that shows it. Every failure that is not one of the
-// answers named below (no connection, a timeout, a captive portal, a 5xx, a 401) is "failed", and the
-// screen says household settings need a connection.
+// opens and lives only in the component that shows it. Answers that are not one of those named
+// below are told apart by what they are:
+//   "failed"     the call returned nothing (no connection, a timeout, a captive portal): the screen
+//                says household settings need a connection.
+//   "signed-out" our own JSON 401: the session is gone, so the app takes the signed-out path.
+//   "problem"    any other answer (a 5xx, an unknown 4xx, a body of the wrong shape).
+//   "forbidden"  our 403 `forbidden`: the person's role changed since the view loaded.
 
-import { call, type FetchFn } from "./client.ts";
+import { type Answer, call, type FetchFn, isOurUnauthorized } from "./client.ts";
 
 export interface HouseholdMember {
   email: string;
@@ -28,13 +32,15 @@ export interface HouseholdView {
   invitations: HouseholdInvitation[];
 }
 
-export type ReadResult = { kind: "ok"; household: HouseholdView } | { kind: "failed" };
+/** Why a call came to nothing (see the top of this file). */
+export type Trouble = "failed" | "signed-out" | "problem";
+export type ReadResult = { kind: "ok"; household: HouseholdView } | { kind: Trouble };
 /** `limit`: the household or the deployment is at its limit for now. `invalid`: not an address that can be invited. */
-export type InviteResult = "ok" | "limit" | "invalid" | "failed";
-export type CancelResult = "ok" | "failed";
+export type InviteResult = "ok" | "limit" | "invalid" | Trouble;
+export type CancelResult = "ok" | Trouble;
 /** `confirm`: the session is not recent enough; sign in again with a code first. */
-export type RemoveResult = "ok" | "confirm" | "is-owner" | "not-found" | "failed";
-export type RenameResult = "ok" | "invalid" | "failed";
+export type RemoveResult = "ok" | "confirm" | "is-owner" | "not-found" | "forbidden" | Trouble;
+export type RenameResult = "ok" | "invalid" | "forbidden" | Trouble;
 
 export interface HouseholdClient {
   read(): Promise<ReadResult>;
@@ -93,6 +99,12 @@ export function parseHousehold(body: unknown): HouseholdView | null {
 const errorOf = (body: unknown): unknown => (isRecord(body) ? body.error : undefined);
 const isOk = (body: unknown): boolean => isRecord(body) && body.ok === true;
 
+/** What an answer that was not one of the expected ones means. */
+function trouble(answer: Answer | null): Trouble {
+  if (answer === null) return "failed";
+  return isOurUnauthorized(answer) ? "signed-out" : "problem";
+}
+
 export function createHouseholdClient(
   fetchFn: FetchFn = (...args) => fetch(...args),
 ): HouseholdClient {
@@ -100,40 +112,39 @@ export function createHouseholdClient(
     async read() {
       const answer = await call(fetchFn, "GET", "/api/household");
       const household = answer?.status === 200 ? parseHousehold(answer.body) : null;
-      return household === null ? { kind: "failed" } : { kind: "ok", household };
+      return household === null ? { kind: trouble(answer) } : { kind: "ok", household };
     },
 
     async invite(email) {
       const answer = await call(fetchFn, "POST", "/api/household/invite", { email });
-      if (answer === null) return "failed";
-      if (answer.status === 200 && isOk(answer.body)) return "ok";
-      if (answer.status === 409 && errorOf(answer.body) === "limit") return "limit";
-      if (answer.status === 400 && errorOf(answer.body) === "bad_request") return "invalid";
-      return "failed";
+      if (answer?.status === 200 && isOk(answer.body)) return "ok";
+      if (answer?.status === 409 && errorOf(answer.body) === "limit") return "limit";
+      if (answer?.status === 400 && errorOf(answer.body) === "bad_request") return "invalid";
+      return trouble(answer);
     },
 
     async cancelInvite(id) {
       const answer = await call(fetchFn, "POST", "/api/household/invite/cancel", { id });
-      return answer?.status === 200 && isOk(answer.body) ? "ok" : "failed";
+      return answer?.status === 200 && isOk(answer.body) ? "ok" : trouble(answer);
     },
 
     async removeMember(email) {
       const answer = await call(fetchFn, "POST", "/api/household/member/remove", { email });
-      if (answer === null) return "failed";
-      if (answer.status === 200 && isOk(answer.body)) return "ok";
-      const error = errorOf(answer.body);
-      if (answer.status === 403 && error === "confirm") return "confirm";
-      if (answer.status === 409 && error === "is-owner") return "is-owner";
-      if (answer.status === 404 && error === "not_found") return "not-found";
-      return "failed";
+      if (answer?.status === 200 && isOk(answer.body)) return "ok";
+      const error = errorOf(answer?.body);
+      if (answer?.status === 403 && error === "confirm") return "confirm";
+      if (answer?.status === 403 && error === "forbidden") return "forbidden";
+      if (answer?.status === 409 && error === "is-owner") return "is-owner";
+      if (answer?.status === 404 && error === "not_found") return "not-found";
+      return trouble(answer);
     },
 
     async rename(name) {
       const answer = await call(fetchFn, "POST", "/api/household/rename", { name });
-      if (answer === null) return "failed";
-      if (answer.status === 200 && isOk(answer.body)) return "ok";
-      if (answer.status === 400 && errorOf(answer.body) === "invalid_name") return "invalid";
-      return "failed";
+      if (answer?.status === 200 && isOk(answer.body)) return "ok";
+      if (answer?.status === 400 && errorOf(answer.body) === "invalid_name") return "invalid";
+      if (answer?.status === 403 && errorOf(answer.body) === "forbidden") return "forbidden";
+      return trouble(answer);
     },
   };
 }

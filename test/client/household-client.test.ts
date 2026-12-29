@@ -1,5 +1,6 @@
-// The household client's mapping from what the server answered to what the screen does. Every
-// answer it does not know is a failure (the screen says household settings need a connection).
+// The household client's mapping from what the server answered to what the screen does. An answer
+// it does not know is told apart: nothing came back ("failed": the screen says household settings
+// need a connection), our own JSON 401 ("signed-out"), anything else ("problem").
 import { describe, expect, it } from "vitest";
 import { createHouseholdClient, parseHousehold } from "../../src/auth/household.ts";
 
@@ -38,14 +39,15 @@ describe("read()", () => {
   });
 
   it.each([
-    ["an answer of the wrong shape", () => json({ ...VIEW, members: [{ email: 4 }] })],
-    ["a missing list", () => json({ ...VIEW, invitations: undefined })],
-    ["HTML (a captive portal)", () => html()],
-    ["a 401", () => json({ error: "unauthorized" }, 401)],
-    ["a 500", () => json({ error: "internal" }, 500)],
-    ["a rejected fetch", () => Promise.reject(new TypeError("Failed to fetch"))],
-  ])("%s is a failure", async (_name, reply) => {
-    expect(await recording(reply).client.read()).toEqual({ kind: "failed" });
+    ["HTML (a captive portal)", () => html(), "failed"],
+    ["a rejected fetch", () => Promise.reject(new TypeError("Failed to fetch")), "failed"],
+    ["a 401 of ours", () => json({ error: "unauthorized" }, 401), "signed-out"],
+    ["a 401 that is not ours", () => json({ error: "unauthorized", extra: 1 }, 401), "problem"],
+    ["an answer of the wrong shape", () => json({ ...VIEW, members: [{ email: 4 }] }), "problem"],
+    ["a missing list", () => json({ ...VIEW, invitations: undefined }), "problem"],
+    ["a 500", () => json({ error: "internal" }, 500), "problem"],
+  ] as const)("%s is a failure of kind %s", async (_name, reply, kind) => {
+    expect(await recording(reply).client.read()).toEqual({ kind });
   });
 
   it("parseHousehold refuses anything that is not exactly the shape", () => {
@@ -69,13 +71,14 @@ describe("invite()", () => {
     expect(
       await recording(() => json({ error: "bad_request" }, 400)).client.invite("a@example.com"),
     ).toBe("invalid");
-    for (const reply of [
-      () => json({ error: "limit" }, 500),
-      () => json({ ok: false }),
-      () => html(),
-      () => json({ error: "unauthorized" }, 401),
-    ]) {
-      expect(await recording(reply).client.invite("a@example.com")).toBe("failed");
+    for (const [reply, expected] of [
+      [() => json({ error: "limit" }, 500), "problem"],
+      [() => json({ ok: false }), "problem"],
+      [() => html(), "failed"],
+      [() => Promise.reject(new TypeError("down")), "failed"],
+      [() => json({ error: "unauthorized" }, 401), "signed-out"],
+    ] as const) {
+      expect(await recording(reply).client.invite("a@example.com")).toBe(expected);
     }
   });
 });
@@ -89,7 +92,11 @@ describe("cancelInvite(), rename()", () => {
       method: "POST",
       body: { id: "i1" },
     });
-    expect(await recording(() => json({}, 500)).client.cancelInvite("i1")).toBe("failed");
+    expect(await recording(() => json({}, 500)).client.cancelInvite("i1")).toBe("problem");
+    expect(await recording(() => html()).client.cancelInvite("i1")).toBe("failed");
+    expect(
+      await recording(() => json({ error: "unauthorized" }, 401)).client.cancelInvite("i1"),
+    ).toBe("signed-out");
     const rename = recording(() => json({ ok: true }));
     expect(await rename.client.rename("Birch")).toBe("ok");
     expect(rename.seen[0]).toEqual({
@@ -101,7 +108,15 @@ describe("cancelInvite(), rename()", () => {
       "invalid",
     );
     expect(await recording(() => json({ error: "forbidden" }, 403)).client.rename("x")).toBe(
-      "failed",
+      "forbidden",
+    );
+    expect(await recording(() => json({ error: "bad_origin" }, 403)).client.rename("x")).toBe(
+      "problem",
+    );
+    expect(await recording(() => json({}, 502)).client.rename("x")).toBe("problem");
+    expect(await recording(() => html()).client.rename("x")).toBe("failed");
+    expect(await recording(() => json({ error: "unauthorized" }, 401)).client.rename("x")).toBe(
+      "signed-out",
     );
   });
 });
@@ -112,8 +127,10 @@ describe("removeMember()", () => {
     ["confirm", () => json({ error: "confirm" }, 403), "confirm"],
     ["is-owner", () => json({ error: "is-owner" }, 409), "is-owner"],
     ["not found", () => json({ error: "not_found" }, 404), "not-found"],
-    ["forbidden (not the owner)", () => json({ error: "forbidden" }, 403), "failed"],
-    ["a 403 without the word confirm", () => json({ error: "bad_origin" }, 403), "failed"],
+    ["forbidden (not the owner)", () => json({ error: "forbidden" }, 403), "forbidden"],
+    ["a 403 without the word confirm", () => json({ error: "bad_origin" }, 403), "problem"],
+    ["our 401", () => json({ error: "unauthorized" }, 401), "signed-out"],
+    ["a 500", () => json({ error: "internal" }, 500), "problem"],
     ["HTML", () => html(), "failed"],
     ["a rejected fetch", () => Promise.reject(new TypeError("down")), "failed"],
   ] as const)("%s", async (_name, reply, expected) => {

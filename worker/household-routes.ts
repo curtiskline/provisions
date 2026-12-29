@@ -141,7 +141,9 @@ export async function handleHouseholdInvite(c: Context<AppEnv>): Promise<Respons
 
   // The email decision for EVERY invitation, void ones too (it is a no-op for those), in the
   // background: the answer and its time are the same whatever it decides, and nothing it decides
-  // reaches the client. The inviter's address goes in the message. (No resetCodeAllowance here: a
+  // reaches the client. A member-made invitation is not EMAILED when more than 2 member-made rows
+  // for the address were made in the last 24 hours (the new one counted): the row is made and the
+  // answer is the same. The inviter's address goes in the message. (No resetCodeAllowance here: a
   // member must not be able to reset anyone's sign-in code allowance.)
   const invite = result.serverOnlyEmailToSend;
   const send = emailInvitation(
@@ -150,6 +152,8 @@ export async function handleHouseholdInvite(c: Context<AppEnv>): Promise<Respons
     invite === null
       ? null
       : { ...invite, inviterAddress: invite.inviterAddress ?? normalizeAddress(c.var.email) },
+    undefined,
+    { db: c.env.DB },
   ).then(
     () => undefined,
     () => undefined,

@@ -150,17 +150,19 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
 Common: --url <deployment URL> (or PROVISIONS_URL).
 
 Household: init, import, export, restore, check, rekey, members, invite, member remove,
-household delete, household restore-to and household new-epoch work on one household. Pass --household <id> (ids are listed by the households command) to choose it; left
-out, the deployment's only household is used, and the command stops and lists the ids when there are
+household delete, household restore-to and household new-epoch work on one household. Pass
+--household <id> (ids are listed by the households command) to choose it; left out, the
+deployment's only household is used, and the command stops and lists the ids when there are
 several. end-sessions, sign-in-code, connector-key, households and household create are
 deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
 
 invite records an invitation and emails it (when the server has APP_URL set and email is not
 switched off); the person opens the site and signs in with that address. It works only for a
 household with no members (to get its first person in, for example after the owner's invitation
-expired): the members of a household invite from Settings in the app, and invite says so. It says when the email did
-not go out, and then you tell the person yourself. household create makes a household, readies its
-list and invites the addresses you give (the first becomes its owner); at most 10 addresses.
+expired): the members of a household invite from Settings in the app, and invite says so. It says
+when the email did not go out, and then you tell the person yourself. household create makes a
+household, readies its list and invites the addresses you give (the first becomes its owner); at
+most 10 addresses.
 member remove deletes the member's account, sessions and connector key, so it refuses to run without
 --yes. invite cancel withdraws the address's pending invitations in that household (also with --yes).
 An invited address (not yet a member) can be sent only 3 sign-in codes a day, which a stranger or
@@ -1442,7 +1444,7 @@ async function cmdInvite(base: Context, args: string[], opts: Options): Promise<
   if (!usable) {
     // Not an error: the address already had a way in.
     ctx.say(
-      "This invitation is void and cannot be used, which is expected when the address is already a member or is already invited elsewhere by you. No email was sent. Nothing else was changed.",
+      "This invitation is void and cannot be used, which happens when the address is a member of, or invited to, another household, or already holds your invitation. No email was sent. Nothing else was changed.",
     );
   } else if (emailed === undefined) {
     // A server from before invitation emails.

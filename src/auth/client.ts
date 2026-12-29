@@ -70,7 +70,7 @@ export async function call(
 }
 
 /** Exactly what the server's own guard answers with a 401: `{ "error": "unauthorized" }`. */
-function isOurUnauthorized(answer: Answer): boolean {
+export function isOurUnauthorized(answer: Answer): boolean {
   if (answer.status !== 401) return false;
   const body = answer.body;
   if (typeof body !== "object" || body === null || Array.isArray(body)) return false;

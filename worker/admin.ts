@@ -489,8 +489,8 @@ scoped("/invite", "invite", async (c, body, hid) => {
     if (result.outcome === "limit") return c.json({ error: "limit" }, 409);
     return c.json({ error: "no_household" }, 404);
   }
-  // The operator may be told: usable (a person can sign in with it) or void (the address is already
-  // a member, or already has a usable invitation the operator made), whether the allow-list would
+  // The operator may be told: usable (a person can sign in with it) or void (the address is a member
+  // of, or invited to, ANOTHER household, or already holds the operator's invitation), whether the allow-list would
   // stop them (a non-empty list that does not name the address), and whether the email went out.
   const usable = result.serverOnlyEmailToSend !== null;
   const listed = listPermits(c.env.ALLOWED_EMAILS, email);

@@ -6,7 +6,14 @@ import { vi } from "vitest";
 import { App } from "../../src/app.tsx";
 import type { AppServices } from "../../src/app-context.tsx";
 import type { AuthClient } from "../../src/auth/client.ts";
-import type { HouseholdClient, HouseholdView } from "../../src/auth/household.ts";
+import type {
+  CancelResult,
+  HouseholdClient,
+  HouseholdView,
+  InviteResult,
+  RemoveResult,
+  RenameResult,
+} from "../../src/auth/household.ts";
 import type { KeyValue } from "../../src/auth/pending.ts";
 import { LocalStore } from "../../src/data/store.ts";
 import type { ChannelLike, SyncEngine, SyncSnapshot } from "../../src/data/sync.ts";
@@ -152,6 +159,10 @@ export class FakeEngine {
   start = () => void this.calls.push("engine.start");
   stop = async () => void this.calls.push("engine.stop");
   resume = async () => void this.calls.push("engine.resume");
+  noteSignedOut = () => {
+    this.calls.push("engine.noteSignedOut");
+    this.set({ state: "signed-out" });
+  };
   learnHousehold = async (id: string) => {
     this.calls.push(`engine.learnHousehold ${id}`);
     return "same" as const;
@@ -212,11 +223,11 @@ export function fakeHousehold(initial?: Partial<HouseholdView>) {
     calls: [] as string[],
     /** Answers to give next, per method (consumed in order); otherwise the default behaviour. */
     next: {
-      read: [] as ("failed" | "ok")[],
-      invite: [] as ("ok" | "limit" | "invalid" | "failed")[],
-      cancelInvite: [] as ("ok" | "failed")[],
-      removeMember: [] as ("ok" | "confirm" | "is-owner" | "not-found" | "failed")[],
-      rename: [] as ("ok" | "invalid" | "failed")[],
+      read: [] as ("failed" | "problem" | "signed-out" | "ok")[],
+      invite: [] as InviteResult[],
+      cancelInvite: [] as CancelResult[],
+      removeMember: [] as RemoveResult[],
+      rename: [] as RenameResult[],
     },
     /** What `removeMember` does for an `ok`: the real server would remove the person. */
     removeOnOk: true,
@@ -224,7 +235,8 @@ export function fakeHousehold(initial?: Partial<HouseholdView>) {
   const client: HouseholdClient = {
     read: vi.fn(async () => {
       state.calls.push("read");
-      if (state.next.read.shift() === "failed") return { kind: "failed" } as const;
+      const answer = state.next.read.shift() ?? "ok";
+      if (answer !== "ok") return { kind: answer } as const;
       return { kind: "ok", household: structuredClone(state.view) } as const;
     }),
     invite: vi.fn(async (email: string) => {

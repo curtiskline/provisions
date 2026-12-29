@@ -10,6 +10,7 @@ import {
   MAX_MEMBERS_PER_HOUSEHOLD,
 } from "../../shared/household-rules.ts";
 import { authenticateKey } from "../../worker/connector-keys.ts";
+import { emailInvitation } from "../../worker/email/invitation.ts";
 import { FRESH_SESSION_MS } from "../../worker/household-routes.ts";
 import { createHousehold, inviteAsOperator } from "../../worker/households.ts";
 import app from "../../worker/index.ts";
@@ -363,6 +364,141 @@ describe("invite answers the same whoever the address is", () => {
   });
 });
 
+// ---- the per-address limit on the EMAIL ----------------------------------------------------------
+
+describe("the email to one outside address is limited, the invitation is not", () => {
+  const TARGET = "popular@example.com";
+  /** Invites the address and cancels the invitation at once, so the next one is not void. */
+  async function inviteAndCancel(home: Home, address: string, extra: Record<string, unknown> = {}) {
+    const res = await post("/invite", home.ownerCookie, { email: address }, extra);
+    const { invitations } = await listing(home.ownerCookie);
+    const mine = invitations.find((i) => i.email === address.toLowerCase());
+    if (mine !== undefined) {
+      await post("/invite/cancel", home.ownerCookie, { id: mine.id });
+    }
+    return res;
+  }
+  /** A member-made row for the address made `ago` ms ago, cancelled (so it holds no place). */
+  async function seedRow(
+    address: string,
+    household: string,
+    ago: number,
+    invitedBy: string | null,
+  ) {
+    await env.DB.prepare(
+      `INSERT INTO "invite" ("id","email","household_id","role","invited_by","created_at","expires_at",
+                             "used_at","cancelled_at","void") VALUES (?1,?2,?3,'member',?4,?5,?6,NULL,?5,0)`,
+    )
+      .bind(crypto.randomUUID(), address, household, invitedBy, Date.now() - ago, Date.now() + HOUR)
+      .run();
+  }
+
+  test("the first two in 24 hours are emailed, the third and later are not; every answer is identical and every row is made", async () => {
+    const alder = await makeHousehold(ALDER);
+    const birch = await makeHousehold(BIRCH);
+    plunk.calls.length = 0;
+    const answers: string[] = [];
+    // Two households count together: the address is the deployment's, not the household's.
+    answers.push(await wire(await inviteAndCancel(alder, TARGET)));
+    answers.push(await wire(await inviteAndCancel(birch, TARGET)));
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual([TARGET, TARGET]);
+    answers.push(await wire(await inviteAndCancel(alder, TARGET)));
+    answers.push(await wire(await inviteAndCancel(birch, TARGET.toUpperCase())));
+    expect(plunk.calls).toHaveLength(2);
+    expect(new Set(answers).size, answers.join("\n")).toBe(1);
+    expect(JSON.parse(answers[0] as string)).toMatchObject({ status: 200, body: '{"ok":true}' });
+    // The rows were all made (cancelled by the helper), the limit is only on the email.
+    expect(
+      await count(
+        'SELECT COUNT(*) AS n FROM "invite" WHERE "email" = ?1 AND "invited_by" IS NOT NULL',
+        TARGET,
+      ),
+    ).toBe(4);
+    // Logged like the other outcomes, with the household and no address.
+    const limited = logged.filter((l) => l.includes('"outcome":"address-limit"'));
+    expect(limited).toHaveLength(2);
+    for (const line of limited) {
+      expect(JSON.parse(line)).toMatchObject({ event: "invitation.email" });
+      expect(line).not.toContain("example.com");
+    }
+  });
+
+  test("a later invitation that stays pending is answered the same as an emailed one", async () => {
+    const alder = await makeHousehold(ALDER);
+    await seedRow(TARGET, alder.id, HOUR, "someone");
+    await seedRow(TARGET, alder.id, 2 * HOUR, "someone");
+    plunk.calls.length = 0;
+    const limited = await wire(await post("/invite", alder.ownerCookie, { email: TARGET }));
+    const fresh = await wire(
+      await post("/invite", alder.ownerCookie, { email: "fresh@example.com" }),
+    );
+    expect(limited).toBe(fresh);
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual(["fresh@example.com"]);
+    expect((await listing(alder.ownerCookie)).invitations.map((i) => i.email).sort()).toEqual([
+      "fresh@example.com",
+      TARGET,
+    ]);
+  });
+
+  test("rows older than 24 hours, the operator's rows and other addresses do not count", async () => {
+    const alder = await makeHousehold(ALDER);
+    await seedRow(TARGET, alder.id, 25 * HOUR, "someone");
+    await seedRow(TARGET, alder.id, 26 * HOUR, "someone");
+    await seedRow(TARGET, alder.id, HOUR, null);
+    await seedRow(TARGET, alder.id, 2 * HOUR, null);
+    await seedRow("other@example.com", alder.id, HOUR, "someone");
+    await seedRow("other@example.com", alder.id, 2 * HOUR, "someone");
+    plunk.calls.length = 0;
+    await post("/invite", alder.ownerCookie, { email: TARGET });
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual([TARGET]);
+  });
+
+  test("the operator's invitation is neither limited by it nor counted by it", async () => {
+    const empty = await createHousehold(env.DB, "Empty Family", ["first@example.com"], "");
+    if (empty.outcome !== "created") throw new Error(empty.outcome);
+    const alder = await makeHousehold(ALDER);
+    await seedRow("busy@example.com", alder.id, HOUR, "someone");
+    await seedRow("busy@example.com", alder.id, 2 * HOUR, "someone");
+    await seedRow("busy@example.com", alder.id, 3 * HOUR, "someone");
+    plunk.calls.length = 0;
+    const res = await admin(
+      `/invite?household=${empty.id}`,
+      { email: "busy@example.com" },
+      { env: SETTINGS },
+    );
+    expect(await res.json()).toMatchObject({ usable: true, emailed: true });
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual(["busy@example.com"]);
+    // Operator-made rows for an address do not count toward a member's invitation to it.
+    plunk.calls.length = 0;
+    await seedRow("counted@example.com", alder.id, HOUR, null);
+    await seedRow("counted@example.com", alder.id, 2 * HOUR, null);
+    await seedRow("counted@example.com", alder.id, 3 * HOUR, null);
+    await post("/invite", alder.ownerCookie, { email: "counted@example.com" });
+    expect(plunk.calls.map((c) => c.payload.to)).toEqual(["counted@example.com"]);
+  });
+
+  test("emailInvitation counts case-insensitively, and returns address-limit only for a member-made call", async () => {
+    const alder = await makeHousehold(ALDER);
+    await seedRow("Mixed.Case@Example.com", alder.id, HOUR, "someone");
+    await seedRow("MIXED.CASE@EXAMPLE.COM", alder.id, 2 * HOUR, "someone");
+    await seedRow("mixed.case@example.com", alder.id, 3 * HOUR, "someone");
+    const invite = {
+      address: "mixed.case@example.com",
+      householdName: ALDER.name,
+      inviterAddress: ALDER.owner,
+    };
+    plunk.calls.length = 0;
+    const env2 = { ...env, ...SETTINGS };
+    expect(await emailInvitation(env2, alder.id, invite, undefined, { db: env.DB })).toBe(
+      "address-limit",
+    );
+    expect(plunk.calls).toHaveLength(0);
+    // Without the member-made marker (the operator's calls) the limit is never looked at.
+    expect(await emailInvitation(env2, alder.id, { ...invite, inviterAddress: null })).toBe("sent");
+    expect(plunk.calls).toHaveLength(1);
+  });
+});
+
 // ---- limits --------------------------------------------------------------------------------------
 
 describe("limits", () => {
@@ -686,6 +822,31 @@ describe("the operator's invite", () => {
     expect(
       await count('SELECT COUNT(*) AS n FROM "invite" WHERE "email" = ?1', "guest@example.com"),
     ).toBe(0);
+  });
+
+  test("into a household with none, an address that is a member of ANOTHER household is void: nothing is emailed", async () => {
+    const birch = await makeHousehold(BIRCH);
+    await addMember(birch, OUTSIDER);
+    const empty = await createHousehold(env.DB, "Empty Family", ["first@example.com"], "");
+    if (empty.outcome !== "created") throw new Error(empty.outcome);
+    plunk.calls.length = 0;
+    const res = await admin(
+      `/invite?household=${empty.id}`,
+      { email: OUTSIDER },
+      { env: SETTINGS },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ usable: false, emailed: false, reason: "void" });
+    expect(plunk.calls).toHaveLength(0);
+    // The row exists but is void: it can never be used, and the member stays where they were.
+    expect(
+      await count(
+        'SELECT "void" AS n FROM "invite" WHERE "household_id" = ?1 AND "email" = ?2',
+        empty.id,
+        OUTSIDER,
+      ),
+    ).toBe(1);
   });
 
   test("into a household with none: it works, emails, and gives a fresh code allowance", async () => {
