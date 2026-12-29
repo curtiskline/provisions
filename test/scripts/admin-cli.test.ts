@@ -2456,6 +2456,13 @@ describe("the households command", () => {
   });
 });
 
+/** A named household is still checked against the server first: one unscoped `households` probe. */
+function afterProbe(calls: Call[]): Call[] {
+  expect(calls[0]?.path).toBe("/api/admin/households");
+  expect(calls[0]?.query).toBe("");
+  return calls.slice(1);
+}
+
 describe("choosing the household", () => {
   test("a command resolves the only household once, and every request carries it", async () => {
     const result = await run(["export"]);
@@ -2470,14 +2477,14 @@ describe("choosing the household", () => {
     expect(rest.every((c) => c.query === HOME_QUERY)).toBe(true);
   });
 
-  test("--household is used as given, with no households call, on every request of a multi-page export", async () => {
+  test("--household is used as given (after one probe that it exists on this server) on every request of a multi-page export", async () => {
     const result = await run(["export", "--household", "second"], {
       handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
     });
     expect(result.code).toBe(0);
-    expect(households(result.calls)).toEqual([]);
-    expect(result.calls).toHaveLength(5);
-    expect(result.calls.every((c) => c.query === "?household=second")).toBe(true);
+    const rest = afterProbe(result.calls);
+    expect(rest).toHaveLength(5);
+    expect(rest.every((c) => c.query === "?household=second")).toBe(true);
   });
 
   test("a multi-page check resolves once and sends the household on every page", async () => {
@@ -2496,7 +2503,8 @@ describe("choosing the household", () => {
       handler: serverFor({ hasData: true, wipePages: 3, households: [HOUSEHOLD, OTHER] }),
     });
     expect(result.code).toBe(0);
-    const paths = new Set(result.calls.map((c) => c.path));
+    const sent = afterProbe(result.calls);
+    const paths = new Set(sent.map((c) => c.path));
     for (const path of [
       "/api/admin/status",
       "/api/admin/export",
@@ -2506,8 +2514,8 @@ describe("choosing the household", () => {
     ]) {
       expect(paths.has(path), path).toBe(true);
     }
-    expect(result.calls.filter((c) => c.path === "/api/admin/import/begin")).toHaveLength(3);
-    expect(result.calls.every((c) => c.query === "?household=second")).toBe(true);
+    expect(sent.filter((c) => c.path === "/api/admin/import/begin")).toHaveLength(3);
+    expect(sent.every((c) => c.query === "?household=second")).toBe(true);
   });
 
   test("import --wipe without --household resolves exactly once", async () => {
@@ -2534,8 +2542,9 @@ describe("choosing the household", () => {
       handler: serverFor({ hasData: true, households: [HOUSEHOLD, OTHER] }),
     });
     expect(named.code).toBe(0);
-    expect(named.calls.length).toBeGreaterThan(4);
-    expect(named.calls.every((c) => c.query === "?household=second")).toBe(true);
+    const namedSent = afterProbe(named.calls);
+    expect(namedSent.length).toBeGreaterThan(4);
+    expect(namedSent.every((c) => c.query === "?household=second")).toBe(true);
   });
 
   test("init, rekey and check take the household too", async () => {
@@ -2543,8 +2552,9 @@ describe("choosing the household", () => {
       const result = await run([command, "--household", "second"], {
         handler: serverFor({ households: [HOUSEHOLD, OTHER] }),
       });
-      expect(result.calls, command).toHaveLength(1);
-      expect(result.calls[0]?.query, command).toBe("?household=second");
+      const sent = afterProbe(result.calls);
+      expect(sent, command).toHaveLength(1);
+      expect(sent[0]?.query, command).toBe("?household=second");
     }
   });
 
@@ -2690,9 +2700,10 @@ describe("the members command", () => {
           : {},
     });
     expect(result.code).toBe(0);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]?.query).toBe("?household=second");
-    expect(result.calls[0]?.body).toEqual({});
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.query).toBe("?household=second");
+    expect(sent[0]?.body).toEqual({});
     expect(result.out).toContain("owner@example.com  owner  joined 2023-11-14");
     expect(result.out).toContain("kid@example.com  member  joined 2023-11-16");
     expect(result.out).toContain("new@example.com  invited 2023-11-17  expires never");
@@ -2746,9 +2757,10 @@ describe("the invite command", () => {
     expect(result.out).toContain("usable");
     expect(result.out).toContain("2023-11-21");
     expect(result.all).not.toContain("new@example.com");
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]?.body).toEqual({ email: "new@example.com" });
-    expect(result.calls[0]?.query).toBe("?household=second");
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ email: "new@example.com" });
+    expect(sent[0]?.query).toBe("?household=second");
   });
 
   test("a usable invitation that never expires says never", async () => {
@@ -2834,9 +2846,10 @@ describe("the member remove command", () => {
     expect(result.code).toBe(0);
     expect(result.out).toMatch(/account, sessions and connector key/);
     expect(result.all).not.toContain("kid@example.com");
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]?.body).toEqual({ email: "kid@example.com" });
-    expect(result.calls[0]?.query).toBe("?household=second");
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body).toEqual({ email: "kid@example.com" });
+    expect(sent[0]?.query).toBe("?household=second");
   });
 
   test("resolves the only household first when none is given", async () => {
@@ -3011,10 +3024,11 @@ describe("the allow-list as a gate: members, invite and invite cancel", () => {
     ]);
     expect(result.code).toBe(0);
     expect(result.out).toMatch(/Cancelled 1 pending invitation/);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]?.path).toBe("/api/admin/invite/cancel");
-    expect(result.calls[0]?.query).toBe("?household=second");
-    expect(result.calls[0]?.body).toEqual({ email: "new@example.com" });
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.path).toBe("/api/admin/invite/cancel");
+    expect(sent[0]?.query).toBe("?household=second");
+    expect(sent[0]?.body).toEqual({ email: "new@example.com" });
     expect(result.all).not.toContain("new@example.com");
   });
 
@@ -3075,6 +3089,25 @@ describe("a server from before households", () => {
       expect(result.code, argv.join(" ")).toBe(1);
       expect(result.err, argv.join(" ")).toMatch(/older than this tool/);
       expect(result.err).not.toMatch(/no admin routes/);
+    }
+  });
+
+  test("--household against an old server stops after the one probe: nothing is wiped or sent", async () => {
+    const file = exportFileIn(root);
+    for (const argv of [
+      ["restore", file, "--household", "second"],
+      ["import", copyFixtureOutside(), "--wipe", "--household", "second"],
+      ["init", "--household", "second"],
+      ["export", "--household", "second"],
+    ]) {
+      const result = await run(argv, { handler: old(), handlesHouseholds: true });
+      expect(result.code, argv[0]).not.toBe(0);
+      expect(
+        result.calls.map((c) => c.path),
+        argv[0],
+      ).toEqual(["/api/admin/households"]);
+      expect(result.err, argv[0]).toMatch(/older than this tool/);
+      expect(result.err, argv[0]).toMatch(/without --household/);
     }
   });
 

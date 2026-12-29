@@ -797,6 +797,78 @@ describe("the one intended cross-household effect", () => {
   });
 });
 
+// ---- positive cases: the operator's removal and cancel, where the other household holds the same address
+
+describe("a removal or cancel in one household, with the same address held in the other", () => {
+  const inviteRows = async (householdId: string) =>
+    (
+      await env.DB.prepare('SELECT * FROM "invite" WHERE "household_id" = ?1 ORDER BY "id"')
+        .bind(householdId)
+        .all()
+    ).results;
+
+  test("member remove: the member, account, key and codes go in the household named; every row of the other is unchanged", async () => {
+    const w = await buildWorld("first");
+    // The actor's second member, with a key and a waiting code.
+    const target = "shared-person@example.com";
+    const added = await inviteAsOperator(env.DB, w.actor.householdId, target);
+    expect(added.outcome).toBe("invited");
+    await becomeMemberWith(target, NO_LIST);
+    // The other household invites the same address afterwards: it is a void row (a member already).
+    await inviteAsOperator(env.DB, w.victim.householdId, target);
+    const before = await snapshot(w.victim);
+    const rowsBefore = await inviteRows(w.victim.householdId);
+    expect(rowsBefore.some((r) => (r as { email: string }).email === target)).toBe(true);
+
+    const key = await admin("/connector-key/create", { email: target }, { env: NO_LIST });
+    expect(key.status).toBe(200);
+    await requestCode(target, { env: NO_LIST });
+
+    const res = await admin(
+      `/member/remove?household=${w.actor.householdId}`,
+      { email: target },
+      { env: w.env },
+    );
+    expect(res.status).toBe(200);
+    const count = async (sql: string) =>
+      (await env.DB.prepare(sql).bind(target).first<{ n: number }>())?.n;
+    expect(await count('SELECT COUNT(*) AS n FROM "user" WHERE lower("email") = ?1')).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM "connector_key" WHERE "email" = ?1')).toBe(0);
+    expect(
+      await count(
+        `SELECT COUNT(*) AS n FROM "verification" WHERE "identifier" LIKE 'sign-in-otp-' || ?1`,
+      ),
+    ).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM "code_request" WHERE "email" = ?1')).toBe(0);
+    // The other household: object, members, sessions, keys and every invitation row, as they were.
+    expect(await snapshot(w.victim)).toBe(before);
+    expect(await inviteRows(w.victim.householdId)).toEqual(rowsBefore);
+  });
+
+  test("invite cancel: with the same address invited in both, only the named household's invitation changes", async () => {
+    const w = await buildWorld("first");
+    const address = "both-houses@example.com";
+    await inviteAsOperator(env.DB, w.actor.householdId, address);
+    await inviteAsOperator(env.DB, w.victim.householdId, address);
+    const before = await snapshot(w.victim);
+    const victimRows = await inviteRows(w.victim.householdId);
+    const actorRows = await inviteRows(w.actor.householdId);
+
+    const res = await admin(
+      `/invite/cancel?household=${w.actor.householdId}`,
+      { email: address },
+      { env: w.env },
+    );
+    expect(res.status).toBe(200);
+    expect(await snapshot(w.victim)).toBe(before);
+    expect(await inviteRows(w.victim.householdId)).toEqual(victimRows);
+    const after = await inviteRows(w.actor.householdId);
+    const changed = after.filter((row, i) => JSON.stringify(row) !== JSON.stringify(actorRows[i]));
+    expect(changed.map((r) => (r as { email: string }).email)).toEqual([address]);
+    expect((changed[0] as { cancelled_at: number | null }).cancelled_at).not.toBeNull();
+  });
+});
+
 // ---- admin without a usable household parameter -------------------------------------------------
 
 describe("the admin household parameter", () => {

@@ -547,6 +547,10 @@ class Client {
 
 const NO_SUCH_HOUSEHOLD =
   "There is no household with that id. Run the households command to see the ids.";
+const SERVER_TOO_OLD_FOR_ID = (id: string | undefined): string =>
+  id === undefined
+    ? SERVER_TOO_OLD
+    : "This server is older than this tool and has no households, so --household cannot apply; run the command again without --household. Nothing was changed.";
 const SERVER_TOO_OLD =
   "This server is older than this tool and has no households yet; deploy the current version first. Nothing was changed.";
 const NO_HOUSEHOLD =
@@ -619,17 +623,18 @@ function householdsOf(answer: Json): HouseholdRow[] {
  */
 async function scoped(ctx: Context, opts: Options, needsHouseholds = false): Promise<Context> {
   let id = opts.household;
+  const reply = await ctx.client().post("/api/admin/households", {});
+  // A server from before households has no such route and answers a plain 404 (not the JSON
+  // `no_household`, and not a 401). With no --household the commands that exist on it go on without
+  // one, so the operator can export and check just before deploying. With --household the operator
+  // asked for a household that server cannot have, and it would ignore the id and act on its only
+  // data (a wipe included), so nothing else is sent.
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    if (needsHouseholds || id !== undefined) throw new ToolError(SERVER_TOO_OLD_FOR_ID(id));
+    return ctx;
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
   if (id === undefined) {
-    const reply = await ctx.client().post("/api/admin/households", {});
-    // A server from before households has no such route and answers a plain 404 (not the JSON
-    // `no_household`, and not a 401): the commands that exist on it go on without a household, so the
-    // operator can export and check just before deploying. A server that has no admin routes at all
-    // answers the same, and the next call then says so.
-    if (reply.status === 404 && reply.body.error === "not_found") {
-      if (needsHouseholds) throw new ToolError(SERVER_TOO_OLD);
-      return ctx;
-    }
-    if (reply.status !== 200) throw new ToolError(failure(reply));
     const list = householdsOf(reply.body);
     if (list.length === 0) throw new ToolError(NO_HOUSEHOLD);
     if (list.length > 1) {

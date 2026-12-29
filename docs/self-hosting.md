@@ -253,6 +253,12 @@ When the app first runs after an upgrade from a version without households, the 
 turned into the first household: the people on it who already have accounts become its members (the
 first one that has an account is the owner) and the others get invitations that do not expire.
 
+At that one moment (the first request after upgrading, and never again) everything that belongs to an
+address that is NOT on the list is deleted: its account, its sessions, its Claude connector key and
+any sign-in codes waiting for it. The list's data (the items, the history) is not touched. So make
+sure `ALLOWED_EMAILS` is right before you upgrade, and do not edit it in the same step. After that
+moment, taking an address off the list only refuses that person; nothing is deleted.
+
 To add a person, invite them, and while `ALLOWED_EMAILS` is set also add their address to it
 (`npx wrangler secret put ALLOWED_EMAILS` asks for the full new list and takes effect at once):
 
