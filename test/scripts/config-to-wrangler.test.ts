@@ -102,6 +102,82 @@ describe("config-to-wrangler", () => {
     expect(() => generate(tree({ contactEmail: bad }))).toThrow(/contactEmail/);
   });
 
+  describe("adminDomain", () => {
+    const base = { customDomain: "list.example.com" };
+
+    test("adds a second custom-domain route and the plain variable ADMIN_HOST", () => {
+      const dir = tree({ ...base, adminDomain: "admin.example.com" });
+      generate(dir);
+      const out = read(dir);
+      expect(out.routes).toEqual([
+        { pattern: "list.example.com", custom_domain: true },
+        { pattern: "admin.example.com", custom_domain: true },
+      ]);
+      expect(out.vars.ADMIN_HOST).toBe("admin.example.com");
+      expect(out.secrets?.required).not.toContain("ADMIN_HOST");
+      const local = tree({ ...base, adminDomain: "admin.example.com" });
+      generate(local, "local");
+      expect(read(local).vars.ADMIN_HOST).toBe("admin.example.com");
+      expect(read(local).secrets?.required).not.toContain("ADMIN_HOST");
+    });
+
+    test("without it there is one route and no ADMIN_HOST", () => {
+      const dir = tree(base);
+      generate(dir);
+      expect(read(dir).routes).toHaveLength(1);
+      expect(read(dir).vars.ADMIN_HOST).toBeUndefined();
+    });
+
+    test("is lower-cased, not refused", () => {
+      const dir = tree({ ...base, adminDomain: " Admin.Example.COM " });
+      generate(dir);
+      expect(read(dir).vars.ADMIN_HOST).toBe("admin.example.com");
+    });
+
+    test("needs customDomain and must differ from it", () => {
+      expect(() => generate(tree({ adminDomain: "admin.example.com" }))).toThrow(
+        /"adminDomain" needs "customDomain"/,
+      );
+      expect(() => generate(tree({ ...base, adminDomain: "list.example.com" }))).toThrow(
+        /must differ/,
+      );
+      expect(() => generate(tree({ ...base, adminDomain: "LIST.example.com" }))).toThrow(
+        /must differ/,
+      );
+    });
+
+    test.each([
+      "https://admin.example.com",
+      "admin.example.com/path",
+      "admin.example.com:8443",
+      "admin example.com",
+      "localhost",
+      "admin_x.example.com",
+      "",
+      "  ",
+    ])("%j is refused", (bad) => {
+      expect(() => generate(tree({ ...base, adminDomain: bad }))).toThrow(/adminDomain/);
+    });
+
+    test("is refused when it is not a string", () => {
+      expect(() => generate(tree({ ...base, adminDomain: 5 }))).toThrow(/adminDomain/);
+    });
+
+    test("the three Access secrets are local-only names, never in the deployed form", () => {
+      for (const name of ["ACCESS_TEAM_DOMAIN", "ACCESS_AUD", "ADMIN_EMAILS"]) {
+        expect(LOCAL_ONLY_NAMES).toContain(name);
+      }
+      const dir = tree({ ...base, adminDomain: "admin.example.com" });
+      generate(dir);
+      expect(read(dir).secrets?.required).toEqual([
+        "BETTER_AUTH_SECRET",
+        "PLUNK_API_KEY",
+        "EMAIL_FROM",
+        "ADMIN_TOKEN",
+      ]);
+    });
+  });
+
   test("declares the required secrets", () => {
     const dir = tree();
     generate(dir);

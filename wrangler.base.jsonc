@@ -14,8 +14,9 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     // The Worker answers /api/* and the pages it writes itself (shared/worker-pages.ts) first;
-    // everything else is a static asset or the app shell.
-    "run_worker_first": ["/api/*", "/privacy", "/privacy/"]
+    // everything else is a static asset or the app shell. /admin and /admin/* are the operator's
+    // admin pages, which answer 404 unless the deployment sets them up (worker/admin-pages.ts).
+    "run_worker_first": ["/api/*", "/privacy", "/privacy/", "/admin", "/admin/*"]
   },
   // The D1 database. With no real id this is a local-only database (tests and `npm run dev`).
   // .provisions.local.json supplies the real id for a deploy (scripts/config-to-wrangler.ts).

@@ -657,6 +657,12 @@ const ROUTES: Record<string, Exercise> = {
     });
     return { text: await bodyOf(res, 200) };
   },
+  // The admin pages' gate (worker/admin-pages.ts), first for every path. With no admin settings (as
+  // here) an /admin path is 404 and everything else passes through; it reads no household.
+  "ALL /*": async (w) => {
+    const res = await call(`/admin/${steering(w).query}`, { cookie: w.actor.cookie, env: w.env });
+    return { text: await bodyOf(res, 404) };
+  },
   // The https guard, nosniff, the CSRF guard, the session and household check and the unknown-/api/
   // path 404: every other entry passes through them.
   "ALL /api/*": async (w) => {
@@ -1071,6 +1077,7 @@ const TOOLS: Record<string, Exercise> = {
 
 /** Every handler Hono holds, in order: a new middleware or handler on an existing pattern changes this. */
 const EXPECTED_HANDLERS = [
+  "ALL /*", // the admin pages' gate: 404 for /admin unless set up, else the pages for the operator only
   "GET /privacy", // the privacy page: public, the same for everyone, reads no household
   "GET /privacy/",
   "ALL /api/*", // the https guard

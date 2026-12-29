@@ -17,6 +17,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isContactAddress } from "../shared/contact.ts";
+import { isPlausibleHostname } from "../shared/hostname.ts";
 
 export type LocalConfig = {
   workerName?: string;
@@ -30,6 +31,12 @@ export type LocalConfig = {
    * two. A JSON boolean, not a string: the string "false" would be a trap. Needs `customDomain`.
    */
   keepWorkersDev?: boolean;
+  /**
+   * The admin web pages' own host name (a second custom domain on this Worker). Becomes the plain
+   * variable ADMIN_HOST. Needs `customDomain` and must differ from it. The pages also need the
+   * secrets ACCESS_TEAM_DOMAIN, ACCESS_AUD and ADMIN_EMAILS; without them they answer 404.
+   */
+  adminDomain?: string;
 };
 
 const LOCAL_KEYS = [
@@ -39,6 +46,7 @@ const LOCAL_KEYS = [
   "customDomain",
   "contactEmail",
   "keepWorkersDev",
+  "adminDomain",
 ] as const;
 
 export type ConfigForm = "deploy" | "local";
@@ -49,6 +57,9 @@ export const LOCAL_ONLY_NAMES = [
   "APP_URL",
   "EMAIL_SENDING",
   "ADMIN_SIGN_IN_CODES",
+  "ACCESS_TEAM_DOMAIN",
+  "ACCESS_AUD",
+  "ADMIN_EMAILS",
 ] as const;
 
 const HEADER =
@@ -106,7 +117,28 @@ export function validateLocal(raw: unknown, source = ".provisions.local.json"): 
     if (key === "contactEmail" && !isContactAddress(text)) {
       throw new Error(`${source}: "contactEmail" must be one email address`);
     }
+    if (key === "adminDomain") {
+      // Lower-cased (host names are case-insensitive), then it must be a bare host name.
+      const host = text.toLowerCase();
+      if (!isPlausibleHostname(host)) {
+        throw new Error(
+          `${source}: "adminDomain" must be a host name such as admin.example.com (no https://, no path, no port)`,
+        );
+      }
+      result.adminDomain = host;
+      continue;
+    }
     (result as Record<string, string>)[key] = text;
+  }
+  if (result.adminDomain !== undefined) {
+    if (result.customDomain === undefined) {
+      throw new Error(
+        `${source}: "adminDomain" needs "customDomain" (the admin pages sit next to it)`,
+      );
+    }
+    if (result.adminDomain === result.customDomain.toLowerCase()) {
+      throw new Error(`${source}: "adminDomain" must differ from "customDomain"`);
+    }
   }
   // Without a custom domain the workers.dev address is the only address and is always on, so the
   // setting would do nothing. Refusing it catches a mistyped or deleted customDomain line, which
@@ -152,7 +184,13 @@ export function buildConfig(
   // A deployment has one address: its custom domain, or else its workers.dev URL. During a move
   // from one to the other, `keepWorkersDev` leaves both on.
   if (local.customDomain) {
-    config.routes = [{ pattern: local.customDomain, custom_domain: true }];
+    const routes = [{ pattern: local.customDomain, custom_domain: true }];
+    config.routes = routes;
+    if (local.adminDomain) {
+      routes.push({ pattern: local.adminDomain, custom_domain: true });
+      // A plain variable like CONTACT_EMAIL: never in `secrets.required`.
+      config.vars = { ...config.vars, ADMIN_HOST: local.adminDomain };
+    }
     config.workers_dev = local.keepWorkersDev === true;
   } else {
     config.workers_dev = true;

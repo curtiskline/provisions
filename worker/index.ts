@@ -1,6 +1,7 @@
 import { type Handler, Hono } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
+import { adminGate } from "./admin-pages.ts";
 import { handleConnector } from "./connector.ts";
 import {
   handleConnectorKeyCreate,
@@ -27,6 +28,10 @@ import { handleSync } from "./sync.ts";
 export { Household } from "./household.ts";
 
 const app = new Hono<AppEnv>();
+
+// The admin web pages' gate comes first, for every path: on the admin host only /admin/ exists, and
+// everywhere else /admin is 404 (see worker/admin-pages.ts). It touches nothing else.
+app.use("*", adminGate());
 
 // The privacy page: written here (not part of the app) so it opens as a plain link with no session and
 // shows this deployment's own name and contact address. Not under /api/, so none of the session

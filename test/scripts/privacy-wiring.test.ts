@@ -17,9 +17,25 @@ describe("the privacy page's wiring", () => {
     };
     for (const page of WORKER_PAGES) {
       expect(base.assets.run_worker_first).toContain(page);
-      expect(base.assets.run_worker_first).toContain(`${page}/`);
+      // /admin is a prefix: its pages are everything under it, so it needs the wildcard, not just a slash.
+      expect(base.assets.run_worker_first).toContain(page === "/admin" ? `${page}/*` : `${page}/`);
     }
     expect(base.assets.run_worker_first).toContain("/api/*");
+  });
+
+  test("the admin pages are in both lists: dropping /admin from either would fail here", () => {
+    const base = parseJsonc(read("wrangler.base.jsonc")) as {
+      assets: { run_worker_first: string[] };
+    };
+    expect(WORKER_PAGES).toContain("/admin");
+    expect(base.assets.run_worker_first).toEqual(expect.arrayContaining(["/admin", "/admin/*"]));
+  });
+
+  test("the service worker never answers /admin with the app shell", () => {
+    const denied = (path: string) => WORKER_PAGE_PATTERNS.some((p) => p.test(path));
+    for (const path of ["/admin", "/admin/", "/admin/households/x"])
+      expect(denied(path), path).toBe(true);
+    expect(denied("/administer")).toBe(false);
   });
 
   test("the service worker's fallback denylist skips each Worker page and still serves the app", () => {

@@ -647,6 +647,27 @@ describe("setup: which database it uses", () => {
     });
   });
 
+  test("a re-run keeps adminDomain (dropping it would take the admin pages' host off at the next deploy)", async () => {
+    const w = world({ workerExists: true, databases: [{ name: "my-list", uuid: OLD_ID }] });
+    w.files.set(
+      LOCAL_FILE,
+      JSON.stringify({
+        workerName: "my-list",
+        appName: "Our List",
+        customDomain: "list.example.com",
+        adminDomain: "admin.example.com",
+        d1DatabaseId: OLD_ID,
+      }),
+    );
+    const code = await runSetup(w, ["--non-interactive"]);
+    expect(w.err).toBe("");
+    expect(code).toBe(0);
+    expect(JSON.parse(w.files.get(LOCAL_FILE) as string)).toMatchObject({
+      customDomain: "list.example.com",
+      adminDomain: "admin.example.com",
+    });
+  });
+
   test("a saved ID that is not in the account stops the run before anything changes", async () => {
     const w = world({ workerExists: true, databases: [{ name: "my-list-db", uuid: DB_ID }] });
     w.files.set(LOCAL_FILE, saved(OLD_ID));
