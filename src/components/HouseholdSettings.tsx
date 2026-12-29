@@ -29,6 +29,7 @@ import {
   SOMETHING_WENT_WRONG,
 } from "./householdForms.ts";
 import { type BackRef, useInnerBack } from "./StorePicker.tsx";
+import { useStepTokens } from "./useStepTokens.ts";
 
 /** `offline`: the first read returned nothing. `problem`: it was answered, but not with a list. */
 type Load =
@@ -71,7 +72,11 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   const stepNow = useRef<Step>({ kind: "none" });
   const haveView = useRef(false);
 
+  const steps = useStepTokens();
+
   const setStep = (next: Step) => {
+    // Opening, closing or changing a step is a new step instance (see useStepTokens).
+    if (!(next.kind === "none" && stepNow.current.kind === "none")) steps.advance();
     stepNow.current = next;
     setStepState(next);
   };
@@ -156,21 +161,24 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
   };
 
   /**
-   * An answer that is none of the expected ones. `signed-out` hands over to the app; `failed` (no
-   * answer at all) is the connection message; anything else is `message` where the person is looking.
+   * An answer that is none of the expected ones. `signed-out` hands over to the app whatever the
+   * step; `failed` (no answer at all) is the connection message; anything else is `message` where
+   * the person is looking. A `stale` answer (its step is gone) only does the first.
    */
   const trouble = (
     result: "failed" | "signed-out" | "problem",
     problem: (text: string) => void,
+    stale = false,
   ) => {
     if (result === "signed-out") return signedOut();
+    if (stale) return;
     if (result === "failed") return failed();
     problem(SOMETHING_WENT_WRONG);
   };
 
   /** The person's role changed since the view loaded: read it again and say who can do that. */
-  const notOwner = async () => {
-    closeStep("invite");
+  const notOwner = async (stale = false) => {
+    if (!stale) closeStep("invite");
     setSaid(ONLY_THE_OWNER);
     await refresh();
   };
@@ -249,12 +257,14 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
     if (!checked.ok) return setNameError(checked.error);
     if (checked.name === view.name) return closeStep("rename");
     void exclusive(async () => {
+      const token = steps.take();
       const result = await api.rename(checked.name);
       if (!alive.current) return;
-      if (result === "invalid") return setNameError(NAME_REFUSED);
-      if (result === "forbidden") return notOwner();
-      if (result !== "ok") return trouble(result, setNameError);
-      closeStep("rename");
+      const stale = !steps.fresh(token);
+      if (result === "invalid") return stale ? undefined : setNameError(NAME_REFUSED);
+      if (result === "forbidden") return notOwner(stale);
+      if (result !== "ok") return trouble(result, setNameError, stale);
+      if (!stale) closeStep("rename");
       setSaid(<>Renamed to {bdi(checked.name)}.</>);
       await refresh();
     });
@@ -289,56 +299,54 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
       await refresh();
     });
 
-  const removed = async (address: string) => {
-    closeStep(null);
+  const removed = async (address: string, stale = false) => {
+    if (!stale) {
+      closeStep(null);
+      setFocus("invite");
+    }
     setSaid(<>Removed {bdi(address)}.</>);
-    setFocus("invite");
     await refresh();
   };
 
   const remove = (address: string) =>
     void exclusive(async () => {
       setRemoveError(null);
-      // The step this call was started from: if it is closed or changed by the time the server
-      // answers, a request for a code is not wanted any more.
-      const startedFrom = stepNow.current;
+      // The step INSTANCE this call was started from: if it was closed or replaced by the time the
+      // server answers (even by the same question about the same person), what the answer says is
+      // not for the step now open.
+      const token = steps.take();
       const result = await api.removeMember(address);
       if (!alive.current) return;
+      const stale = !steps.fresh(token);
       switch (result) {
         case "failed":
         case "signed-out":
         case "problem":
-          return trouble(result, setRemoveError);
+          return trouble(result, setRemoveError, stale);
         case "forbidden":
-          return notOwner();
+          return notOwner(stale);
         case "ok":
-          return removed(address);
+          return removed(address, stale);
         case "is-owner":
-          return setRemoveError(OWNER_STAYS);
+          return stale ? undefined : setRemoveError(OWNER_STAYS);
         case "not-found":
           // Gone already (removed elsewhere): nothing left to do but show the list as it is.
-          closeStep("invite");
+          if (!stale) closeStep("invite");
           return refresh();
         case "confirm":
-          if (
-            startedFrom.kind !== "remove" ||
-            stepNow.current.kind !== "remove" ||
-            stepNow.current.email !== startedFrom.email
-          ) {
-            return;
-          }
+          if (stale) return;
           // Not a recent sign-in: ask for a code to the person's own address.
           setCode("");
           setCodeError(null);
           setStep({ kind: "code", email: address });
-          return sendCode();
+          return sendCode(steps.take());
       }
     });
 
   /** Emails a sign-in code to the signed-in person's OWN address. */
-  async function sendCode(): Promise<void> {
+  async function sendCode(token: number): Promise<void> {
     const result = await auth.sendCode(view.you);
-    if (!alive.current) return;
+    if (!alive.current || !steps.fresh(token)) return;
     setCodeError(result === "sent" ? null : codeMessage(result));
   }
 
@@ -347,25 +355,30 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
     if (code.length !== CODE_LENGTH) return setCodeError(MESSAGES.shortCode);
     setCodeError(null);
     void exclusive(async () => {
+      const token = steps.take();
       // Signs in again in place: a new session cookie. Nothing on this phone changes.
       const signedIn = await auth.verifyCode(view.you, code);
       if (!alive.current) return;
-      if (signedIn !== "ok") return setCodeError(codeMessage(signedIn));
-      // The removal is tried once more, now that the session is recent.
+      if (signedIn !== "ok")
+        return steps.fresh(token) ? setCodeError(codeMessage(signedIn)) : undefined;
+      // The removal is tried once more, now that the session is recent. (Cancel is disabled while
+      // this runs, so a step that changed meanwhile was closed by Escape or Back.)
       const result = await api.removeMember(address);
       if (!alive.current) return;
-      if (result === "ok") return removed(address);
+      const stale = !steps.fresh(token);
+      if (result === "ok") return removed(address, stale);
       if (result === "failed" || result === "signed-out" || result === "problem") {
-        return trouble(result, setCodeError);
+        return trouble(result, setCodeError, stale);
       }
-      if (result === "forbidden") return notOwner();
+      if (result === "forbidden") return notOwner(stale);
+      if (result === "not-found") {
+        if (!stale) closeStep("invite");
+        return refresh();
+      }
+      if (stale) return;
       if (result === "is-owner") {
         closeStep(`remove:${address}`);
         return setRemoveError(OWNER_STAYS);
-      }
-      if (result === "not-found") {
-        closeStep("invite");
-        return refresh();
       }
       setCodeError(MESSAGES.problem);
     });
@@ -476,7 +489,7 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
                   onCode={setCode}
                   onSubmit={(event) => confirmWithCode(event, member.email)}
                   onCancel={() => closeStep(`remove:${member.email}`)}
-                  onResend={() => void exclusive(sendCode)}
+                  onResend={() => void exclusive(() => sendCode(steps.take()))}
                 />
               ) : (
                 <div className="flex flex-col gap-3 rounded-xl border border-border p-3">

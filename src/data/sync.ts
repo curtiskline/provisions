@@ -843,7 +843,8 @@ export class SyncEngine {
   private fail(kind: "offline" | "server-problem"): Verdict {
     this.failures += 1;
     this.retryDelay = this.backoff();
-    this.outcome = kind;
+    // A round that was already out when `noteSignedOut()` ran must not undo it.
+    if (this.outcome !== "signed-out") this.outcome = kind;
     return "stop";
   }
 
@@ -851,7 +852,10 @@ export class SyncEngine {
     // An answer proves the network is there, whatever the browser's flag said.
     if (!this.online) this.online = true;
     this.failures = 0;
-    this.outcome = "ok";
+    // A round that was already out when `noteSignedOut()` ran may finish (what it fetched is still
+    // merged: it is this session's own household data and nothing queued is touched), but it must
+    // not undo the signed-out state: only `resume()` leaves it.
+    if (this.outcome !== "signed-out") this.outcome = "ok";
     this.lastRefusedCount = Number.POSITIVE_INFINITY;
   }
 
@@ -1021,7 +1025,7 @@ export class SyncEngine {
         return "continue";
       case "update-required":
         this.failures = 0;
-        this.outcome = "update-required";
+        if (this.outcome !== "signed-out") this.outcome = "update-required";
         return "stop";
       case "server-problem":
         return this.fail("server-problem");

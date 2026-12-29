@@ -882,6 +882,85 @@ describe("what comes back", () => {
     expect(snap(p).state).toBe("idle");
   });
 
+  it("noteSignedOut on a running engine is signed-out: no timer, no round, and local changes wait", async () => {
+    setUp();
+    const server = new MemoryServerStore();
+    const p = await phone(world, { handler: serverHandler(server, world.clock) });
+    expect(snap(p).state).toBe("idle");
+    expect(world.clock.pending()).toBeGreaterThan(0);
+    const before = p.net.requests.length;
+
+    p.engine.noteSignedOut();
+    expect(snap(p).state).toBe("signed-out");
+    expect(world.clock.pending()).toBe(0);
+    p.store.addText("hummus");
+    await world.advance(60_000);
+    expect(p.net.requests).toHaveLength(before);
+    expect(snap(p).state).toBe("signed-out");
+    expect(world.clock.pending()).toBe(0);
+    expect(p.store.getQueue()).toHaveLength(1);
+  });
+
+  it("resume after noteSignedOut runs again: a round starts, the queue is delivered, polling returns", async () => {
+    setUp();
+    const server = new MemoryServerStore();
+    const p = await phone(world, { handler: serverHandler(server, world.clock) });
+    p.engine.noteSignedOut();
+    p.store.addText("hummus");
+    const before = p.net.requests.length;
+    await p.engine.resume();
+    await world.settle();
+    expect(p.net.requests.length).toBeGreaterThan(before);
+    expect(snap(p).state).toBe("idle");
+    expect(p.store.getQueue()).toHaveLength(0);
+    expect(server.snapshot().adds).toHaveLength(1);
+    expect(world.clock.pending()).toBeGreaterThan(0);
+  });
+
+  it("a round already out when noteSignedOut runs may finish, but the engine stays signed-out and nothing queued is lost", async () => {
+    setUp();
+    const server = new MemoryServerStore();
+    const inner = serverHandler(server, world.clock);
+    let gate: Promise<void> | null = null;
+    let open: () => void = () => {};
+    const p = await phone(world, {
+      handler: async (req, signal, n) => {
+        if (gate !== null) await gate;
+        return inner(req, signal, n);
+      },
+    });
+    gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    p.store.addText("hummus");
+    const chain = p.engine.syncNow();
+    for (let i = 0; i < 6 && p.net.active === 0; i++) await tick();
+    expect(p.net.active).toBe(1);
+
+    // The session ends while the request is on its way, and another change is made.
+    p.engine.noteSignedOut();
+    p.store.addText("flour");
+    open();
+    await chain;
+    await world.settle();
+
+    expect(snap(p).state).toBe("signed-out");
+    expect(world.clock.pending()).toBe(0);
+    // What the round carried was answered and applied; the later change is still queued, unsent.
+    expect(server.snapshot().adds).toHaveLength(1);
+    expect(p.store.getList().map((l) => l.name)).toEqual(["hummus", "flour"]);
+    expect(p.store.getQueue()).toHaveLength(1);
+    const sent = p.net.requests.length;
+    await world.advance(60_000);
+    expect(p.net.requests).toHaveLength(sent);
+    expect(snap(p).state).toBe("signed-out");
+    // Signing in again delivers it.
+    await p.engine.resume();
+    await world.settle();
+    expect(p.store.getQueue()).toHaveLength(0);
+    expect(server.snapshot().adds).toHaveLength(2);
+  });
+
   it("after signing in as the other household address the queue is delivered too", async () => {
     setUp();
     const server = new MemoryServerStore();

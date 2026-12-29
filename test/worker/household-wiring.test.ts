@@ -6,7 +6,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, test } from "vitest";
 import { createAuth } from "../../worker/auth.ts";
-import { createKey } from "../../worker/connector-keys.ts";
+import { createKey, hashKey } from "../../worker/connector-keys.ts";
 import { createHousehold, inviteAsOperator } from "../../worker/households.ts";
 import { op } from "../shared/op-helpers.ts";
 import { admin, adminJson, becomeMemberWith, inHousehold, memberKey } from "./admin-helpers.ts";
@@ -211,6 +211,14 @@ describe("the first request on a live single-household deployment", () => {
 
   test("a connector key keeps working (and makes the household)", async () => {
     const old = await legacyDeployment();
+    // A really old deployment holds its key in the OLD table (by address) only: the first-household
+    // step is what copies it, and only a request carrying such a key starts that step.
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM "connector_user_key"'),
+      env.DB.prepare(
+        'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 1)',
+      ).bind(ALPHA, await hashKey(old.key)),
+    ]);
     const res = await call("/api/mcp", {
       env: WITH_LIST,
       origin: null,

@@ -1074,6 +1074,20 @@ describe("deleteOrphanAccount", () => {
     expect(await count("code_request", "email = ?1", email("orphan"))).toBe(2);
   });
 
+  test("it also deletes the user's key creation counts, and no one else's", async () => {
+    await addFullUser("orphan", email("orphan"));
+    await addFullUser("bystander", email("bystander"));
+    for (const id of ["orphan", "bystander"]) {
+      await db
+        .prepare('INSERT INTO "connector_key_request" ("user_id","requested_at") VALUES (?1, 1)')
+        .bind(id)
+        .run();
+    }
+    expect(await deleteOrphanAccount(db, "orphan")).toBe(true);
+    expect(await count("connector_key_request", "\"user_id\" = 'orphan'")).toBe(0);
+    expect(await count("connector_key_request", "\"user_id\" = 'bystander'")).toBe(1);
+  });
+
   test("given a member's user id it deletes nothing", async () => {
     await addHousehold("h1");
     await addMemberUser("m", email("m"), "h1");

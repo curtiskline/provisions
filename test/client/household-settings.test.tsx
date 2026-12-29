@@ -488,6 +488,116 @@ describe("a removal still in flight when the question is closed", () => {
   });
 });
 
+describe("a late answer belongs to the step it was started from", () => {
+  const THREE = fakeHousehold({
+    members: [
+      { email: "alex@example.com", role: "owner", you: true },
+      { email: "sam@example.com", role: "member", you: false },
+      { email: "kim@example.com", role: "member", you: false },
+    ],
+  });
+  const three = () => {
+    const household = fakeHousehold({
+      members: structuredClone(THREE.state.view.members),
+    });
+    return household;
+  };
+  const hold = (household: ReturnType<typeof fakeHousehold>) => {
+    let release: (answer: "confirm" | "is-owner" | "ok" | "signed-out") => void = () => {};
+    household.removeMember.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    return (answer: Parameters<typeof release>[0]) => act(async () => release(answer));
+  };
+  const idle = (dialog: HTMLElement) => dialog.querySelector("button[disabled]") === null;
+
+  it("remove A, Escape, remove A again, then the first answer is `confirm`: no code form, no code sent", async () => {
+    const household = fakeHousehold();
+    const { dialog, auth } = await open({ household });
+    const answer = hold(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    expect(await pressEscape(dialog)).toBe(true);
+    // The same question about the same person, opened again before the first answer came back.
+    const again = await askToRemove(dialog);
+    expect(again.textContent).toContain("Remove sam@example.com?");
+    await answer("confirm");
+    await settleUntil(() => idle(dialog));
+    expect(field(dialog, "Code")).toBeNull();
+    expect(auth.sendCode).not.toHaveBeenCalled();
+    expect((dialog.querySelector("[role=alert]") as HTMLElement).textContent).toContain(
+      "Remove sam@example.com?",
+    );
+  });
+
+  it("cancel, then another person's question opens: a late `is-owner` is not written into it", async () => {
+    const household = three();
+    const { dialog } = await open({ household });
+    const answer = hold(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Cancel"));
+    const other = await askToRemove(dialog, "kim@example.com");
+    expect(other.textContent).toContain("Remove kim@example.com?");
+    await answer("is-owner");
+    await settleUntil(() => idle(dialog));
+    expect((dialog.querySelector("[role=alert]") as HTMLElement).textContent).not.toContain(
+      "The owner can't be removed.",
+    );
+  });
+
+  it("a late signed-out still takes the signed-out path", async () => {
+    const household = fakeHousehold();
+    const { app, dialog } = await open({ household });
+    const answer = hold(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    expect(await pressEscape(dialog)).toBe(true);
+    await answer("signed-out");
+    await settleUntil(() => app.engine.calls.includes("engine.noteSignedOut"));
+  });
+
+  it("a late success still announces and refreshes the list, and leaves the question now open alone", async () => {
+    const household = three();
+    const { dialog } = await open({ household });
+    const answer = hold(household);
+    await click(button(await askToRemove(dialog), "Remove"));
+    await click(button(dialog.querySelector("[role=alert]") as HTMLElement, "Cancel"));
+    await askToRemove(dialog, "kim@example.com");
+    // The held call stands in for the server, which removes sam.
+    household.state.view.members = household.state.view.members.filter(
+      (m) => m.email !== "sam@example.com",
+    );
+    await answer("ok");
+    await settleUntil(() => text(dialog).includes("Removed sam@example.com."));
+    expect(people(dialog)).toHaveLength(2);
+    expect(text(dialog)).not.toContain("Remove sam@example.com");
+    expect((dialog.querySelector("[role=alert]") as HTMLElement).textContent).toContain(
+      "Remove kim@example.com?",
+    );
+  });
+
+  it("Cancel is disabled while a code is being checked, and the removal still goes through", async () => {
+    const household = fakeHousehold();
+    household.state.next.removeMember = ["confirm"];
+    const { dialog, auth } = await open({ household });
+    await click(button(await askToRemove(dialog), "Remove"));
+    let verified: (answer: "ok") => void = () => {};
+    auth.verifyCode.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          verified = resolve;
+        }),
+    );
+    await type(field(dialog, "Code"), "123456");
+    await click(button(dialog, "Confirm and remove"));
+    const form = dialog.querySelector("form[novalidate]") as HTMLElement;
+    expect(button(form, "Cancel")?.disabled).toBe(true);
+    await act(async () => verified("ok"));
+    await settleUntil(() => text(dialog).includes("Removed sam@example.com."));
+  });
+});
+
 describe("inviting", () => {
   it("says the same words for any accepted address, then reads the list again", async () => {
     const household = fakeHousehold();

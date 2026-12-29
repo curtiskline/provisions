@@ -13,6 +13,7 @@ export function Sheet({
   onClose,
   title,
   onBack,
+  onCloseAttempt,
   children,
 }: {
   open: boolean;
@@ -25,6 +26,12 @@ export function Sheet({
    * and Escape and Back close the sheet as they always did.
    */
   onBack?: () => boolean;
+  /**
+   * Asked when the Close button or a tap on the backdrop would close the sheet. Return true to keep
+   * it open (something on screen cannot be recovered once it is gone, and the person has just been
+   * told so). Leave it out and they close the sheet as they always did.
+   */
+  onCloseAttempt?: () => boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -32,6 +39,8 @@ export function Sheet({
   onCloseRef.current = onClose;
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
+  const onCloseAttemptRef = useRef(onCloseAttempt);
+  onCloseAttemptRef.current = onCloseAttempt;
 
   useEffect(() => {
     const dialog = ref.current;
@@ -76,7 +85,9 @@ export function Sheet({
       aria-label={title}
       onClick={(event) => {
         // A tap on the backdrop lands on the dialog element itself.
-        if (event.target === event.currentTarget) event.currentTarget.close();
+        if (event.target === event.currentTarget && !onCloseAttemptRef.current?.()) {
+          event.currentTarget.close();
+        }
       }}
       className="m-0 mx-auto mt-auto max-h-[85dvh] w-full max-w-[30rem] animate-sheet-in overflow-y-auto rounded-t-2xl bg-surface p-0 text-text shadow-sheet backdrop:bg-black/40"
     >
@@ -87,7 +98,9 @@ export function Sheet({
             <button
               type="button"
               aria-label="Close"
-              onClick={() => ref.current?.close()}
+              onClick={() => {
+                if (!onCloseAttemptRef.current?.()) ref.current?.close();
+              }}
               className="inline-flex min-h-12 min-w-12 items-center justify-center rounded-xl text-muted"
             >
               <CloseIcon />

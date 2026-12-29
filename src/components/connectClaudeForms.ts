@@ -3,11 +3,21 @@
 // the two read the same.
 import { MCP_PATH } from "../../shared/connector-key.ts";
 
-export {
-  INVITE_LIMIT as KEY_LIMIT,
-  LIST_NOT_REFRESHED as STATE_NOT_REFRESHED,
-  SOMETHING_WENT_WRONG,
-} from "./householdForms.ts";
+export { SOMETHING_WENT_WRONG } from "./householdForms.ts";
+
+/** The daily limit is a rolling 24 hours, so the message says so. */
+export const KEY_LIMIT = "That's the limit for now. Try again in 24 hours.";
+/** The key's dates could not be read again after a change. */
+export const STATE_NOT_REFRESHED = "The key's details could not be refreshed.";
+/** A make or replace got no answer: a key may exist that this phone never saw. */
+export const KEY_UNCONFIRMED =
+  "No answer came back, so we can't tell whether a new key was made. An earlier key may have stopped working. If this page now shows a key you haven't seen, replace it.";
+/** The details were read again after KEY_UNCONFIRMED. */
+export const KEY_REREAD =
+  "The key's details are up to date. If you have a key you haven't seen, replace it to get one you can copy.";
+/** Back, Escape or closing Settings was tried while the new key was still on screen. */
+export const KEY_LEAVE_WARNING =
+  "This key can't be shown again. Copy it first, then choose Done. Going back again leaves without it.";
 
 /** A call could not be made. The Household section says the same about itself. */
 export const NEEDS_CONNECTION = "Connecting Claude needs a connection.";

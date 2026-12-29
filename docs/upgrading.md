@@ -137,11 +137,19 @@ place and is dropped in a later release. Until then every removal and revocation
 **Make no key commands during this deploy.** Run no `connector-key` command (and have nobody make
 or revoke a key) from the moment you run `npm run deploy` until it has finished. The migration
 runs before the new code is live, and a key created or revoked by the old code in those minutes
-would not be copied.
+would not be copied. In particular, a key you REVOKE with the old tool in the minutes between the
+migration being applied and the new code being deployed comes back to life when the new code
+starts, because the copy the migration made still holds it. So run no key commands in that window;
+if one was run, revoke the key again afterwards with the new tool (`connector-key revoke
+<address>`).
 
 A deployment upgraded from one household, which has no household or member yet when the migration
 runs, gets its keys carried over when its first household is made from `ALLOWED_EMAILS` (the first
-request that needs it); the keys of addresses not on the list are deleted then.
+request that needs it); the keys of addresses not on the list are deleted then. An unknown
+key never starts that step; only a sign-in request or a request made with one of the old keys does. A key for an address that has never signed in (it has no account yet) is not carried
+over, and that person makes a new key in Settings once they have signed in. A deployment with an
+empty `ALLOWED_EMAILS` gets no first household, so its old keys stop working until a household
+exists (made with the admin tool).
 
 ## Rolling back
 

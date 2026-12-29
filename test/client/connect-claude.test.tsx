@@ -14,6 +14,7 @@ import {
   makeApp,
   renderApp,
   settle,
+  settleUntil,
   text,
   type,
 } from "./app-helpers.tsx";
@@ -31,8 +32,14 @@ afterEach(async () => {
 
 const NEEDS_CONNECTION = "Connecting Claude needs a connection.";
 const WENT_WRONG = "Something went wrong. Try again.";
-const NOT_REFRESHED = "The list could not be refreshed.";
-const LIMIT = "That's the limit for now. Try again tomorrow.";
+const NOT_REFRESHED = "The key's details could not be refreshed.";
+const LIMIT = "That's the limit for now. Try again in 24 hours.";
+const UNCONFIRMED =
+  "No answer came back, so we can't tell whether a new key was made. An earlier key may have stopped working. If this page now shows a key you haven't seen, replace it.";
+const REREAD =
+  "The key's details are up to date. If you have a key you haven't seen, replace it to get one you can copy.";
+const LEAVE_WARNING =
+  "This key can't be shown again. Copy it first, then choose Done. Going back again leaves without it.";
 const ONCE = "This key can't be shown again. Copy it now and paste it into Claude.";
 const KEY = `pvc_${"abcdefghij".repeat(4)}_-A`;
 const HAS_KEY = { exists: true, createdAt: Date.UTC(2026, 11, 20), lastUsedAt: null };
@@ -49,7 +56,11 @@ const pressEscape = async (dialog: HTMLElement): Promise<boolean> => {
   await act(async () => void dialog.dispatchEvent(event));
   return event.defaultPrevented;
 };
-const keyField = (dialog: HTMLElement) => field(dialog, "Key");
+const keyField = (dialog: HTMLElement) =>
+  field(dialog, "Key") as unknown as HTMLTextAreaElement | null;
+/** Nothing is waiting on an answer: no button is disabled or busy. */
+const answered = (dialog: HTMLElement) =>
+  dialog.querySelector("button[disabled], button[aria-busy=true]") === null;
 const question = (dialog: HTMLElement) => dialog.querySelector("[role=alert]") as HTMLElement;
 
 async function open(
@@ -173,7 +184,10 @@ describe("making a key", () => {
     const names = (await indexedDB.databases()).map((d) => d.name);
     expect(names.every((n) => n?.startsWith("test-db-"))).toBe(true);
 
-    // Escape leaves the view; the key is gone from the page.
+    // Escape asks first (see "leaving with the key still on screen"); the second one leaves, and the
+    // key is gone from the page.
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(keyField(dialog)).not.toBeNull();
     expect(await pressEscape(dialog)).toBe(true);
     expect(text(document.body)).not.toContain(KEY);
     expect(keyField(dialog)).toBeNull();
@@ -200,7 +214,7 @@ describe("making a key", () => {
     await click(button(dialog, "Create key"));
     expect(household.createConnectorKey).toHaveBeenCalledTimes(1);
     await act(async () => release());
-    await settle();
+    await settleUntil(() => text(dialog).includes(LIMIT));
   });
 
   it("the daily limit is said in place and nothing is shown", async () => {
@@ -426,7 +440,7 @@ describe("a call still in flight when the question is closed", () => {
     await click(button(question(dialog), "Replace key"));
     await click(button(question(dialog), "Cancel"));
     await act(async () => release({ kind: "confirm" }));
-    await settle();
+    await settleUntil(() => answered(dialog));
     expect(field(dialog, "Code")).toBeNull();
     expect(auth.sendCode).not.toHaveBeenCalled();
   });
@@ -445,7 +459,7 @@ describe("a call still in flight when the question is closed", () => {
     await click(button(question(dialog), "Replace key"));
     expect(await pressEscape(dialog)).toBe(true);
     await act(async () => release({ kind: "confirm" }));
-    await settle();
+    await settleUntil(() => answered(dialog));
     expect(field(dialog, "Code")).toBeNull();
     expect(auth.sendCode).not.toHaveBeenCalled();
   });
@@ -464,6 +478,7 @@ describe("a call still in flight when the question is closed", () => {
     await click(button(dialog, "Back"));
     await act(async () => release({ kind: "confirm" }));
     await settle();
+    expect(household.state.calls).toEqual(["readKey"]);
     expect(auth.sendCode).not.toHaveBeenCalled();
   });
 });
@@ -490,7 +505,7 @@ describe("copying", () => {
     await click(button(dialog, "Create key"));
     await click(button(dialog, "Copy key"));
     expect(status(dialog)).toContain("copy it by hand");
-    const input = keyField(dialog) as HTMLInputElement;
+    const input = keyField(dialog) as HTMLTextAreaElement;
     expect(document.activeElement).toBe(input);
     expect(input.selectionStart).toBe(0);
     expect(input.selectionEnd).toBe(KEY.length);
@@ -528,14 +543,13 @@ describe("offline and failed calls", () => {
     expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
   });
 
-  it("making a key that fails for want of a connection says the same, and shows no key", async () => {
+  it("making a key that gets no answer keeps the section and says a key may exist (see the next group)", async () => {
     const household = fakeHousehold();
     const { dialog } = await open({ household });
     household.state.next.createKey = ["failed"];
     await click(button(dialog, "Create key"));
-    expect(text(dialog)).toContain(NEEDS_CONNECTION);
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
     expect(keyField(dialog)).toBeNull();
-    await click(button(dialog, "Try again"));
     expect(button(dialog, "Create key")).not.toBeNull();
   });
 
@@ -624,5 +638,262 @@ describe("announcements and focus", () => {
     await click(button(dialog, "Revoke"));
     expect(question(dialog).getAttribute("role")).toBe("alert");
     expect(document.activeElement).toBe(button(question(dialog), "Cancel"));
+  });
+});
+
+/** Makes the next createConnectorKey wait; the returned function answers it. */
+function holdCreate(household: ReturnType<typeof fakeHousehold>) {
+  let release: (answer: {
+    kind: "confirm" | "limit" | "problem" | "signed-out" | "failed";
+  }) => void = () => {};
+  household.createConnectorKey.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  return (answer: Parameters<typeof release>[0]) => act(async () => release(answer));
+}
+
+describe("a make or replace that got no answer", () => {
+  it("keeps the section, says a key may exist unseen, and offers Try again, which reads the state again", async () => {
+    const household = fakeHousehold();
+    const { dialog } = await open({ household });
+    household.state.next.createKey = ["failed"];
+    await click(button(dialog, "Create key"));
+    expect(dialog.querySelector("h4")?.textContent).toBe("Your key");
+    expect(status(dialog)).toContain(UNCONFIRMED);
+    expect(text(dialog)).toContain("You don't have a key.");
+    expect(keyField(dialog)).toBeNull();
+    expect(button(dialog, "Create key")).not.toBeNull();
+    // The server did make a key the phone never saw: reading again shows it, and the words say what to do.
+    household.state.key = { ...HAS_KEY };
+    await click(button(dialog, "Try again"));
+    expect(household.state.calls).toEqual(["readKey", "createKey", "readKey"]);
+    expect(text(dialog)).toContain("You have a key.");
+    expect(status(dialog)).toBe(REREAD);
+    expect(button(dialog, "Try again")).toBeNull();
+    expect(button(dialog, "Replace key")).not.toBeNull();
+  });
+
+  it("is read again when the connection returns, and stays said while that read fails too", async () => {
+    const household = fakeHousehold();
+    const { dialog } = await open({ household });
+    household.state.next.createKey = ["failed"];
+    await click(button(dialog, "Create key"));
+    household.state.next.readKey = ["failed"];
+    await act(async () => void window.dispatchEvent(new Event("online")));
+    await settleUntil(() => household.state.calls.filter((c) => c === "readKey").length === 2);
+    await settleUntil(() => answered(dialog));
+    expect(status(dialog)).toContain(UNCONFIRMED);
+    expect(status(dialog)).not.toContain(NOT_REFRESHED);
+    await act(async () => void window.dispatchEvent(new Event("online")));
+    await settleUntil(() => status(dialog) === REREAD);
+  });
+
+  it("a replacement that gets no answer keeps the earlier key's details and the same words", async () => {
+    const household = withKey();
+    const { dialog } = await open({ household });
+    household.state.next.createKey = ["failed"];
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    expect(question(dialog)).toBeNull();
+    expect(text(dialog)).toContain("You have a key.");
+    expect(status(dialog)).toContain(UNCONFIRMED);
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+  });
+
+  it("the same when the code was verified and the retried call then got no answer", async () => {
+    const household = fakeHousehold();
+    household.state.next.createKey = ["confirm", "failed"];
+    const { dialog, auth } = await open({ household });
+    await click(button(dialog, "Create key"));
+    await type(field(dialog, "Code"), "123456");
+    await click(button(dialog, "Confirm and make key"));
+    expect(auth.verifyCode).toHaveBeenCalledTimes(1);
+    expect(field(dialog, "Code")).toBeNull();
+    expect(dialog.querySelector("h4")?.textContent).toBe("Your key");
+    expect(status(dialog)).toContain(UNCONFIRMED);
+    expect(text(dialog)).not.toContain(NEEDS_CONNECTION);
+  });
+});
+
+describe("leaving with the key still on screen", () => {
+  it("the first Escape stays, moves focus to the key and says it cannot be shown again; the second leaves", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("h3")?.textContent).toBe("Connect Claude");
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(status(dialog)).toBe(LEAVE_WARNING);
+    expect(document.activeElement?.textContent).toBe("Your new key");
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("h3")?.textContent).not.toBe("Connect Claude");
+    expect(text(document.body)).not.toContain(KEY);
+  });
+
+  it("the Back button asks the same way", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    await click(button(dialog, "Back"));
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(status(dialog)).toBe(LEAVE_WARNING);
+    await click(button(dialog, "Back"));
+    expect(dialog.querySelector("h3")?.textContent).not.toBe("Connect Claude");
+  });
+
+  it("the sheet's own Close button asks the same way, and the second one closes Settings", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    await click(button(dialog, "Close"));
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(status(dialog)).toBe(LEAVE_WARNING);
+    expect(document.activeElement?.textContent).toBe("Your new key");
+    await click(button(dialog, "Close"));
+    expect(dialog.querySelector("h3")).toBeNull();
+    expect(text(document.body)).not.toContain(KEY);
+  });
+
+  it("closing Settings is not asked about when no key is showing, and Done is a deliberate way out", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    await click(button(dialog, "Done"));
+    // After Done one Escape leaves the view at once.
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("h3")?.textContent).not.toBe("Connect Claude");
+    // Other sections' Close button still closes at once.
+    await click(button(dialog, "Close"));
+    expect(dialog.querySelector("h3")).toBeNull();
+  });
+
+  it("a second key made afterwards asks again", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    await pressEscape(dialog);
+    await click(button(dialog, "Done"));
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    expect(await pressEscape(dialog)).toBe(true);
+    expect(dialog.querySelector("h3")?.textContent).toBe("Connect Claude");
+    expect(status(dialog)).toBe(LEAVE_WARNING);
+  });
+});
+
+describe("a late answer belongs to the step it was started from", () => {
+  it("Cancel, then a different step opens: a late limit or problem is not written into it", async () => {
+    for (const late of ["limit", "problem"] as const) {
+      const household = withKey();
+      const { dialog } = await open({ household });
+      const answer = holdCreate(household);
+      await click(button(dialog, "Replace key"));
+      await click(button(question(dialog), "Replace key"));
+      await click(button(question(dialog), "Cancel"));
+      await click(button(dialog, "Revoke"));
+      expect(question(dialog).textContent).toContain("Revoke your key?");
+      await answer({ kind: late });
+      await settleUntil(() => answered(dialog));
+      expect(question(dialog).textContent).toContain("Revoke your key?");
+      expect(text(dialog)).not.toContain(LIMIT);
+      expect(text(dialog)).not.toContain(WENT_WRONG);
+      await cleanupMounted();
+    }
+  });
+
+  it("a late confirm does not open the code form into a step opened since", async () => {
+    const household = withKey();
+    const { dialog, auth } = await open({ household });
+    const answer = holdCreate(household);
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    await click(button(question(dialog), "Cancel"));
+    await click(button(dialog, "Revoke"));
+    await answer({ kind: "confirm" });
+    await settleUntil(() => answered(dialog));
+    expect(field(dialog, "Code")).toBeNull();
+    expect(question(dialog).textContent).toContain("Revoke your key?");
+    expect(auth.sendCode).not.toHaveBeenCalled();
+  });
+
+  it("a late signed-out still takes the signed-out path", async () => {
+    const household = withKey();
+    const { app, dialog } = await open({ household });
+    const answer = holdCreate(household);
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    await click(button(question(dialog), "Cancel"));
+    await answer({ kind: "signed-out" });
+    await settleUntil(() => app.engine.calls.includes("engine.noteSignedOut"));
+    expect(app.session.getSnapshot().phase).toMatchObject({ kind: "sign-in" });
+  });
+
+  it("a late success still shows the key and announces it, and leaves the step now open alone", async () => {
+    const household = withKey();
+    const { dialog } = await open({ household });
+    let release: (answer: unknown) => void = () => {};
+    household.createConnectorKey.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    await click(button(dialog, "Replace key"));
+    await click(button(question(dialog), "Replace key"));
+    await click(button(question(dialog), "Cancel"));
+    await click(button(dialog, "Revoke"));
+    await act(async () =>
+      release({ kind: "ok", key: KEY, replaced: true, createdAt: Date.UTC(2026, 11, 26) }),
+    );
+    await settleUntil(() => keyField(dialog) !== null);
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(status(dialog)).toContain("The old key no longer works.");
+    expect(question(dialog).textContent).toContain("Revoke your key?");
+  });
+});
+
+describe("Cancel while a code is being checked", () => {
+  it("is disabled while the call is out; the key is still made and shown", async () => {
+    const household = fakeHousehold();
+    household.state.next.createKey = ["confirm"];
+    const { dialog, auth } = await open({ household });
+    await click(button(dialog, "Create key"));
+    let verified: (answer: "ok") => void = () => {};
+    auth.verifyCode.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          verified = resolve;
+        }),
+    );
+    await type(field(dialog, "Code"), "123456");
+    await click(button(dialog, "Confirm and make key"));
+    const form = dialog.querySelector("form") as HTMLElement;
+    expect(button(form, "Cancel")?.disabled).toBe(true);
+    // Escape still closes the form, but the key is made all the same.
+    expect(await pressEscape(dialog)).toBe(true);
+    await act(async () => verified("ok"));
+    await settleUntil(() => keyField(dialog) !== null);
+    expect(keyField(dialog)?.value).toBe(KEY);
+    expect(status(dialog)).toContain("New key made.");
+  });
+});
+
+describe("the key as shown", () => {
+  it("is a labelled, read-only, wrapping field (never a one-line input that scrolls sideways)", async () => {
+    const { dialog } = await open();
+    await click(button(dialog, "Create key"));
+    const area = keyField(dialog);
+    expect(area?.tagName).toBe("TEXTAREA");
+    expect(area?.readOnly).toBe(true);
+    expect(area?.value).toBe(KEY);
+    expect(area?.labels?.[0]?.textContent).toBe("Key");
+    expect(area?.getAttribute("wrap")).toBe("soft");
+    expect(area?.className).toContain("break-all");
+    expect(area?.className).not.toMatch(/overflow-x|whitespace-nowrap|truncate/);
+    // It is described by the sentence that says the key cannot be shown again.
+    const describedBy = area?.getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(describedBy)?.textContent).toBe(ONCE);
+    // Focusing it selects the whole key, for a copy by hand.
+    await act(async () => area?.focus());
+    expect(area?.selectionStart).toBe(0);
+    expect(area?.selectionEnd).toBe(KEY.length);
   });
 });

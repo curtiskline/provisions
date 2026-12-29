@@ -82,12 +82,24 @@ export async function endSessions(email: string): Promise<void> {
  * Makes the signed-in person's own connector key, through the member route their phone uses (the
  * operator has no way to make one). The phone signed in a moment ago, so its session is fresh. The
  * request rides the page's cookies and carries the app's own origin, as the app's fetch does.
+ *
+ * It uses one of the person's five key slots in any 24 hours, and the limit is the product's own,
+ * never loosened for tests. A run starts from a fresh local database (`serve.ts` wipes
+ * `.wrangler/e2e-state` first), so every run has all five slots. Only `E2E_KEEP_STATE=1` (an
+ * upgrade rehearsal by hand, not a test run) keeps the database, and then repeated runs as the same
+ * address can use the slots up: the error below says so instead of hiding it.
  */
 export async function createConnectorKey(page: Page): Promise<string> {
   const res = await page.context().request.post(`${BASE}/api/household/connector-key`, {
     headers: { origin: BASE },
     data: {},
   });
+  if (res.status() === 409) {
+    throw new Error(
+      "making a connector key answered the daily limit: the e2e database was kept from earlier " +
+        "runs (E2E_KEEP_STATE=1). Run without it, or delete .wrangler/e2e-state, for a fresh one.",
+    );
+  }
   if (!res.ok()) throw new Error(`making a connector key answered ${res.status()}`);
   return ((await res.json()) as { key: string }).key;
 }

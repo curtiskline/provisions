@@ -108,6 +108,13 @@ async function buildWorld(actorWhich: Which): Promise<World> {
     const { email, name, item } = PEOPLE[which];
     const cookie = await becomeMemberWith(email, NO_LIST);
     const key = await memberKey(email);
+    // A row for this person in the OLD key table too (making a key clears it, so it is added after),
+    // so the snapshot's old-table half has something that could change.
+    await env.DB.prepare(
+      'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 1)',
+    )
+      .bind(email, `old-table-hash-${which}`)
+      .run();
     const epoch = await makeReady(env.HOUSEHOLD.getByName(made[which]));
     const pushed = await call("/api/sync", {
       cookie,
@@ -134,6 +141,10 @@ async function buildWorld(actorWhich: Which): Promise<World> {
   for (const which of ["first", "second"] as const) {
     await inviteAsOperator(env.DB, made[which], `pending-${which}@example.com`);
   }
+  // Both people have an old-table row, so "the other household's key rows are unchanged" can fail.
+  expect(
+    (await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_key"').first<{ n: number }>())?.n,
+  ).toBe(2);
   const asked: string[] = [];
   const victimWhich: Which = actorWhich === "first" ? "second" : "first";
   return {

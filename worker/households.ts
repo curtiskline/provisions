@@ -193,6 +193,9 @@ export async function deleteOrphanAccount(db: D1Database, userId: string): Promi
     // row goes, since the old table is found through the address).
     db.prepare(`DELETE FROM "connector_user_key" WHERE "user_id" = ?1 AND ${guard}`).bind(userId),
     db
+      .prepare(`DELETE FROM "connector_key_request" WHERE "user_id" = ?1 AND ${guard}`)
+      .bind(userId),
+    db
       .prepare(
         `DELETE FROM "connector_key" WHERE ${guard}
            AND "email" IN (SELECT lower(u."email") FROM "user" u WHERE u."id" = ?1)`,
@@ -202,7 +205,7 @@ export async function deleteOrphanAccount(db: D1Database, userId: string): Promi
     db.prepare(`DELETE FROM "account" WHERE "userId" = ?1 AND ${guard}`).bind(userId),
     db.prepare(`DELETE FROM "user" WHERE "id" = ?1 AND ${guard}`).bind(userId),
   ]);
-  return (results[4]?.meta.changes ?? 0) === 1;
+  return (results[results.length - 1]?.meta.changes ?? 0) === 1;
 }
 
 // ---- Removing people ---------------------------------------------------------------------------

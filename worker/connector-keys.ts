@@ -21,7 +21,7 @@ import { CONNECTOR_KEY_PATTERN } from "../shared/connector-key.ts";
 import { LAST_USED_INTERVAL_MS } from "../shared/limits.ts";
 import { listPermits } from "./allowlist.ts";
 import { type HouseholdId, householdIdOfMember } from "./household-ref.ts";
-import { lookEnsureLook } from "./membership.ts";
+import { ensureFirstHousehold } from "./households.ts";
 
 /** How many keys one member may make in any rolling 24 hours (replacing counts as making). */
 export const MAX_KEYS_PER_DAY = 5;
@@ -228,9 +228,10 @@ interface Resolved {
 /**
  * Who the request's key stands for, or null. Null for every kind of failure alike (no key, a
  * malformed one, an unknown or revoked one, a user the list no longer permits, a user with no
- * member row), so the caller can answer all of them the same way, and every failure that reaches the
- * database does the same work (look, the first-household step, look again). A key not shaped like a
- * key never reaches the database. Only the new table is read.
+ * member row), so the caller can answer all of them the same way. A failure costs two reads (the new
+ * table, then the old one) and writes nothing; only a key found in the OLD table starts the
+ * first-household step (which copies it) and looks again. A key not shaped like a key never reaches
+ * the database.
  */
 export async function authenticateKey(
   db: D1Database,
@@ -247,7 +248,7 @@ export async function authenticateKey(
     user: null,
     why: "not-a-member",
   };
-  const row = await lookEnsureLook(db, allowedEmails, async () => {
+  const look = async (): Promise<Resolved | null> => {
     const found = await db
       .prepare(
         `SELECT k."user_id", u."email", m."household_id", k."last_used_at"
@@ -271,7 +272,21 @@ export async function authenticateKey(
     }
     seen.user = null;
     return found;
-  });
+  };
+  let row = await look();
+  if (row === null) {
+    // The first-household step copies an OLD-table key into the new table, so it is needed only
+    // when this very key is in the old table. For any other miss it must not run: a stranger's
+    // request must not be able to start it (it creates the household and deletes accounts).
+    const old = await db
+      .prepare('SELECT 1 AS found FROM "connector_key" WHERE "key_hash" = ?1')
+      .bind(hash)
+      .first<{ found: number }>();
+    if (old !== null) {
+      await ensureFirstHousehold(db, allowedEmails);
+      row = await look();
+    }
+  }
   if (row === null || row.household_id === null) {
     if (seen.user !== null) {
       console.log(

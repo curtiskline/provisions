@@ -285,6 +285,19 @@ describe("a member's own key", () => {
     expect((await revokeKey(alder.cookie)).status).toBe(200);
   });
 
+  test("six creations at once for one member make exactly five keys and answer one limit", async () => {
+    const alder = await makeHome(ALDER);
+    const answers = await Promise.all(Array.from({ length: 6 }, () => makeKey(alder.cookie)));
+    const statuses = answers.map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 409]);
+    const limited = answers.find((r) => r.status === 409);
+    expect(await limited?.json()).toEqual({ error: "limit" });
+    expect(await count("connector_key_request", '"user_id" = ?1', await userId(ALDER.owner))).toBe(
+      MAX_KEYS_PER_DAY,
+    );
+    expect(await count("connector_user_key")).toBe(1);
+  });
+
   test("the daily count is a rolling 24 hours and old rows are pruned", async () => {
     const alder = await makeHome(ALDER);
     const id = await userId(ALDER.owner);
@@ -402,6 +415,86 @@ describe("what a lookup reads", () => {
       .run();
     expect(await holderOf(key)).toBeNull();
     expect((await mcp(key)).status).toBe(401);
+  });
+
+  describe("the first-household step is reachable only through an old-table key", () => {
+    const stamp = new Date().toISOString();
+    const addUser = (id: string, email: string) =>
+      env.DB.prepare(
+        `INSERT INTO "user" ("id","name","email","emailVerified","createdAt","updatedAt")
+         VALUES (?1, 'Person', ?2, 1, ?3, ?3)`,
+      )
+        .bind(id, email, stamp)
+        .run();
+    const addOldKey = async (email: string, key: string) =>
+      env.DB.prepare(
+        'INSERT INTO "connector_key" ("email","key_hash","created_at") VALUES (?1, ?2, 5)',
+      )
+        .bind(email, await hashKey(key))
+        .run();
+    const TABLES = [
+      "user",
+      "member",
+      "household",
+      "deployment_state",
+      "invite",
+      "session",
+      "connector_key",
+      "connector_user_key",
+      "connector_key_request",
+      "code_request",
+    ];
+    const snapshot = async () =>
+      JSON.stringify(
+        await Promise.all(
+          TABLES.map(async (t) => (await env.DB.prepare(`SELECT * FROM "${t}"`).all()).results),
+        ),
+      );
+
+    test("an unknown well-formed key on a never-upgraded deployment answers 401 and changes nothing", async () => {
+      await addUser("u-listed", "listed@example.com");
+      await addUser("u-gone", "gone@example.com");
+      const settings = { ALLOWED_EMAILS: "listed@example.com" };
+      const before = await snapshot();
+      const res = await mcp(generateKey(), settings);
+      expect(res.status).toBe(401);
+      expect(await count("household")).toBe(0);
+      expect(await count("member")).toBe(0);
+      expect(await count("deployment_state")).toBe(0);
+      expect(await count("user")).toBe(2);
+      expect(await snapshot()).toBe(before);
+      // The same answer as any other refusal.
+      expect(await wire(await mcp(generateKey(), settings))).toBe(await wire(res.clone()));
+    });
+
+    test("an old-table key on a never-upgraded deployment authenticates on its very first request", async () => {
+      await addUser("u-listed", "listed@example.com");
+      const key = generateKey();
+      await addOldKey("listed@example.com", key);
+      expect((await mcp(key, { ALLOWED_EMAILS: "listed@example.com" })).status).toBe(200);
+      expect(await count("household")).toBe(1);
+    });
+
+    test("an old-table key whose address is not on the allow-list is refused and its rows are deleted", async () => {
+      await addUser("u-listed", "listed@example.com");
+      await addUser("u-gone", "gone@example.com");
+      const key = generateKey();
+      await addOldKey("gone@example.com", key);
+      expect((await mcp(key, { ALLOWED_EMAILS: "listed@example.com" })).status).toBe(401);
+      expect(await count("connector_key")).toBe(0);
+      expect(await count("connector_user_key")).toBe(0);
+      expect(await count("user", '"id" = ?1', "u-gone")).toBe(0);
+    });
+
+    test("an unknown key on an upgraded deployment writes nothing", async () => {
+      await makeHome(ALDER);
+      await memberKey(ALDER.owner);
+      await addOldKey("someone@example.com", generateKey());
+      const before = await snapshot();
+      expect((await mcp(generateKey())).status).toBe(401);
+      expect((await mcp(generateKey(), { ALLOWED_EMAILS: ALDER.owner })).status).toBe(401);
+      expect(await snapshot()).toBe(before);
+    });
   });
 
   test("a key whose user has no member row is refused exactly like an unknown key, and logs ids only", async () => {

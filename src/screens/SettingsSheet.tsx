@@ -125,6 +125,8 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   const householdBack: BackRef = useRef(null);
   const claudeRow = useReturnFocus<HTMLButtonElement>(viewing === "claude");
   const claudeBack: BackRef = useRef(null);
+  // Asked by the sheet's Close button and backdrop: true while Connect Claude shows a key.
+  const claudeClose: BackRef = useRef(null);
 
   // Back and Escape leave an inner view (after an open rename or confirmation inside it) before
   // they close settings.
@@ -157,7 +159,13 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   };
 
   return (
-    <Sheet open={open} onClose={close} title="Settings" onBack={back}>
+    <Sheet
+      open={open}
+      onClose={close}
+      title="Settings"
+      onBack={back}
+      onCloseAttempt={() => viewing === "claude" && (claudeClose.current?.() ?? false)}
+    >
       {viewing === "stores" ? (
         <StoresSettings onBack={() => setViewing("settings")} backRef={storesBack} />
       ) : null}
@@ -165,7 +173,11 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
         <HouseholdSettings onBack={() => setViewing("settings")} backRef={householdBack} />
       ) : null}
       {viewing === "claude" ? (
-        <ConnectClaude onBack={() => setViewing("settings")} backRef={claudeBack} />
+        <ConnectClaude
+          onBack={() => setViewing("settings")}
+          backRef={claudeBack}
+          closeRef={claudeClose}
+        />
       ) : null}
       <div hidden={viewing !== "settings"} className="contents">
         <dl className="flex flex-col gap-3">

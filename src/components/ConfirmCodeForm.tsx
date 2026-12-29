@@ -66,7 +66,7 @@ export function ConfirmCodeForm({
         onChange={(event) => onCode(event.target.value.replace(/\D/g, ""))}
       />
       <div className="flex gap-2">
-        <Button variant="secondary" className="flex-1" onClick={onCancel}>
+        <Button variant="secondary" className="flex-1" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
         <Button type="submit" className="flex-[2]" loading={busy}>
