@@ -40,6 +40,10 @@ A good run ends with Wrangler printing the address and a version ID for the new 
 fails part-way, run `npm run deploy` again: migrations only add, and applying them twice does
 nothing.
 
+A deploy, or a change to a secret, can take up to about 30 seconds to reach every Cloudflare
+location. For a moment the old and the new code can both be answering. Wait a minute before you run
+admin commands against a fresh deploy, and expect a request in that moment to meet either version.
+
 If it refuses, it says why. `npm run setup` fixes a missing or incomplete local configuration.
 
 ## 4. Look at it
@@ -105,27 +109,121 @@ Use the admin tool from the same version as the server:
   If the file has stores, it stops before it changes anything and says the server is older than the
   tool. Deploy the current version first, then run it again.
 
-## An existing deployment and invitations
+## Upgrading to the households release
 
-Nothing is required: a deployment from before invitation emails keeps working as it is, including
-its `ALLOWED_EMAILS`. Invitation emails need the Worker to know its own address. Until `APP_URL` is
-set, `invite` records the invitation and says the email was NOT sent, and you tell the person
-yourself. Set it once, to the address people use (`https://host`, no path):
+Before this release a deployment held one household, and the secret `ALLOWED_EMAILS` said who could
+sign in. Now a deployment can hold several households, and people get in by being invited. This
+section is for a deployment that was running the single-household release. A deployment made with
+the current `npm run setup` has none of this to do.
+
+### Before you deploy
+
+1. **Check that `ALLOWED_EMAILS` names everyone who uses the app.** The first request after the
+   deploy turns it into the first household, and everything that belongs to an address NOT on it is
+   deleted: the account, its sessions, its waiting sign-in codes and its Claude connector key. It
+   cannot be undone. Wrangler cannot show you a secret's value, so if you are not sure, set it again
+   with the whole list, separated by commas (`npx wrangler secret put ALLOWED_EMAILS`). Addresses
+   match after trimming and lowercasing, nothing more. The order matters a little: the first listed
+   address that already has an account becomes the household's owner.
+2. **Make sure the secret is set.** With no `ALLOWED_EMAILS`, or an empty one, no household is made
+   from it, and the list the deployment already holds has no household to belong to.
+3. **Export first, as in step 1 above**, with the version that is running. Also note the D1
+   bookmark, so you can go back to how the sign-in database is now: `npx wrangler d1 time-travel
+   info <database-name>` prints it (the name is `<worker-name>-db` unless you chose another). A D1
+   restore brings back everything as it was at that moment, including people the first request
+   removed, and it forgets everything after it, so use it only as a last resort (see
+   [backups](self-hosting.md#backups)).
+
+### Deploy
+
+Do steps 2 and 3 above (`git pull`, `npm install`, `npm run deploy`). The new migrations only add
+tables (households, members, invitations, and keys that belong to a member), and the old code
+works with them, so a deploy that stops half way is safe to run again.
+
+### What the first request does
+
+The migrations only add empty tables. The first request that needs to know who belongs to a
+household does the rest, once: a sign-in or a signed-in phone, a Claude request with a key from before the
+upgrade, or the first household command of the admin tool (`households`, `members`, `export`,
+`check` and the rest all ask first). In one step it:
+
+- makes the first household, with the id `household` (the same name the one list had before, so the
+  list itself is untouched) and the name "Household". Its owner can rename it in Settings, then
+  Household;
+- makes each listed address that already has an account a member. The first of them, in the order of
+  the list, is the owner;
+- gives each listed address with no account an invitation that never expires. If nobody listed has
+  an account, the first listed address is invited as the owner. These people sign in with an emailed
+  code as usual, and join on their first sign-in. No email is sent for these invitations, so tell
+  these people to sign in;
+- deletes the accounts, sessions, sign-in codes and connector keys of every address that is not on
+  the list;
+- copies the connector keys of the members across (see below).
+
+It happens once in a deployment's life, even if the household is deleted later.
+
+What people notice: everyone who is on the list stays signed in, and a phone keeps its list and
+anything it had not sent yet (the household keeps its id, and the phone's own database upgrades
+itself the first time the new version loads). A phone that has the app open shows "A new version is
+ready." (see [how the phones update](#how-the-phones-update)). The app then works as before, with
+"Household" and "Connect Claude" in Settings.
+
+Then look at the result:
+
+```sh
+node scripts/admin.ts members --url https://<your-address>
+```
+
+### `ALLOWED_EMAILS` afterwards
+
+The list is read once to make the household. After that, adding someone is by invitation: a member
+uses Settings, then Household, then "Invite someone" (or you use `invite` for a household with no
+members).
+
+The secret does still do one thing while it is set: it is an extra gate on top of membership. An
+address that is not on it is refused at sign-in, and a signed-in person who is not on it is signed
+out, even a member, and an invited address gets no code. Nothing is deleted. So while it is set, a
+person invited after the upgrade cannot sign in until their address is also on the list (or the
+list is gone). Putting an address back on the list lets that person in again.
+
+You can delete it once `members` shows the people you expect (never before the first request has
+run, or no household is made from it). Run `members` first. If it ends with
+
+```text
+WARNING: 1 of these are not on ALLOWED_EMAILS. They are blocked only while that list is set: remove
+them (member remove) or cancel them (invite cancel) before you delete the list, or they will be able
+to sign in.
+```
+
+then the lines marked `NOT ON ALLOWED_EMAILS` are people the list is blocking now. Usually they are
+the people you invited after the upgrade, and deleting the list is what lets them in. If you do not
+want one of them in, remove them (`member remove <address> --yes`) or cancel their invitation
+(`invite cancel <address> --yes`) first. Then:
+
+```sh
+npx wrangler secret delete ALLOWED_EMAILS
+```
+
+The change can take up to about 30 seconds to reach everywhere. Nobody is signed out by it.
+
+### Set `APP_URL` before inviting anyone
+
+Invitation emails need the Worker to know its own address. Until `APP_URL` is set, an invitation is
+recorded but no email goes out, and the admin tool says so (members' invitations from Settings
+simply send nothing). Set it once, to the address people use (`https://host`, no path):
 
 ```sh
 echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-name>
 ```
 
 `npm run setup` on an existing deployment sets it too when it is missing (it never overwrites one).
-The optional settings `EMAIL_SENDING` and `ADMIN_SIGN_IN_CODES` are described in
-[self-hosting](self-hosting.md#the-secrets).
+The optional settings `EMAIL_SENDING`, `ADMIN_SIGN_IN_CODES` and `CONTACT_EMAIL` are described in
+[self-hosting](self-hosting.md#the-secrets). Also read [Hosting for other
+households](hosting-for-others.md) before you invite people outside your family.
 
-## Upgrading to the households release
+### Connector keys
 
-The rest of this section is filled in by the households release notes; what follows is about
-Claude connector keys, which now belong to a member instead of an address.
-
-**Connector keys.** Each key now belongs to the member who made it, and members make their own in
+Each key now belongs to the member who made it, and members make their own in
 the app (Settings, Connect Claude). `node scripts/admin.ts connector-key create` is gone: the
 operator can list the keys of a household (`connector-key list`) and revoke one
 (`connector-key revoke <address>`), never make one. Existing keys keep working after the upgrade,
@@ -150,7 +248,7 @@ someone who is signed in or signing in, or by a request with a key from before t
 request with an unknown key never starts it. A key for an address that has never signed in (it has
 no account yet) is not carried over, and that person makes a new key in Settings once they have
 signed in. A deployment with an empty `ALLOWED_EMAILS` gets no first household, so its old keys
-stop working until a household exists (made with the admin tool).
+stop working until one exists (see point 2 of "Before you deploy").
 
 ## Rolling back
 
@@ -171,8 +269,13 @@ changed nothing about the stored data:
 
 D1 migrations only add. They are not undone by a rollback, and the old code works with them.
 
+Rolling back past the households release does not bring back what the first request deleted (the
+accounts, sessions and keys of addresses that were not on `ALLOWED_EMAILS`). A phone whose app has
+already upgraded its own database to the households release shows the "Update the app" screen when
+an older build opens it (see [how the phones update](#how-the-phones-update)); nothing is deleted.
+
 ## Connector keys
 
-The Claude connector (see [Connecting Claude](claude-connector.md)) adds one D1 migration, a table
-for its keys. `npm run deploy` applies it with the others, so there is nothing else to do. A
-deployment that never makes a key never uses the table.
+The Claude connector (see [Connecting Claude](claude-connector.md)) keeps its keys in D1 tables that
+the migrations add. `npm run deploy` applies them with the others, so there is nothing else to do.
+A deployment where nobody makes a key never uses them.

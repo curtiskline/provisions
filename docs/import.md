@@ -5,6 +5,8 @@ regular items starts out knowing what you buy. It is optional, and it is one-tim
 only: there is no import screen in the app, and nothing stays connected to the file or to the app it
 came from. A deployment with no import starts with an empty grid that simply fills as you shop.
 
+An import goes into ONE household's list. See [Which household](#which-household).
+
 Two layouts are read, and the first row of the file says which one it is:
 
 - the [simple layout](#the-simple-layout): three columns that you can make in any spreadsheet, for a
@@ -222,7 +224,9 @@ machine's own zone and prints which one. An unknown name is refused.
 
 ## The real import
 
-Point the tool at your deployment and run it (add `--timezone <zone>` for a Todoist file). The token is read from the token file (see
+Point the tool at your deployment and run it (add `--timezone <zone>` for a Todoist file, and
+`--household <id>` if the deployment has more than one household, see
+[which household](#which-household)). The token is read from the token file (see
 [self-hosting](self-hosting.md#the-admin-token)).
 
 ```sh
@@ -237,15 +241,37 @@ Compare the starting list with the source of the file on screen.
 
 ## Importing later onto an empty list
 
-A deployment that has been set up (`init`, which `npm run setup` runs) and holds no rows takes an
-import without `--wipe`. That is the usual way: set up first, sign in, see that it works, then
-import. The import adds to the empty list.
+A household that has been made ready (`npm run setup` and `household create` do this) and holds no
+rows takes an import without `--wipe`. That is the usual way: set up first, sign in, see that it
+works, then import. The import adds to the empty list.
 
 If the list already holds rows, the import is refused, and says so.
 
+## Which household
+
+Every household has its own list, and an import fills one of them.
+
+- A deployment with one household: the import goes to it. You say nothing.
+- A deployment with several: the tool stops before it sends anything, and lists the households'
+  ids. Run it again with `--household <id>`. The ids are in `node scripts/admin.ts households`.
+- A deployment with no household yet: the tool says to make one first
+  (`node scripts/admin.ts household create "<name>" <address>`). The household's people are the
+  ones you invite; the import does not make anyone a member.
+
+```sh
+node scripts/admin.ts import <path-to-csv> --household <id>
+node scripts/admin.ts check --household <id>
+```
+
+The dry run sends nothing and ignores `--household`. The tool picks the household once, at the
+start, and every request of that run goes to it, so one run cannot fill two lists. The imported
+items start in the household's default store (the file has no stores); move them in the app if you
+want them elsewhere. `--wipe` replaces that household's list only.
+
 ## `--wipe`
 
-`--wipe` replaces everything on the server with the file. Use it to start over, or to import onto a
+`--wipe` replaces everything in the household's list with the file (the other households are not
+touched). Use it to start over, or to import onto a
 list you have been trying out.
 
 ```sh
@@ -263,5 +289,5 @@ you removed would otherwise stay on the list.
 
 ## Afterwards
 
-Take an export (`node scripts/admin.ts export`) so you have a copy of the imported list. See
-[backups](self-hosting.md#backups).
+Take an export (`node scripts/admin.ts export`, with `--household <id>` when there are several
+households) so you have a copy of the imported list. See [backups](self-hosting.md#backups).
