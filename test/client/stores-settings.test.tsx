@@ -619,6 +619,7 @@ describe("Escape key handling in the Sheet", () => {
       { altKey: true },
       { metaKey: true },
       { isComposing: true },
+      { keyCode: 229 },
       { key: "a" },
     ]) {
       expect(await pressKey(dialog, init)).toBe(false);

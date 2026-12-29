@@ -58,7 +58,10 @@ export function Sheet({
     // no `cancel` event fires and nothing counts against the browser's limit on how often a page
     // may prevent `cancel` (after that, `cancel` arrives non-cancelable and the dialog closes).
     const keyed = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      // Escape that only ends text composition is not ours. Safari reports the keydown that ends a
+      // composition with isComposing already false, and marks it with keyCode 229.
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
       if (onBackRef.current?.()) event.preventDefault();
     };
