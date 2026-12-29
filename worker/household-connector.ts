@@ -410,6 +410,9 @@ export function addItems(
       protocol: PROTOCOL_VERSION,
       epoch: store.getEpoch(),
       deviceId,
+      // Applied inside the household's own object, never over the wire: the Worker's household
+      // check (worker/sync.ts) is what the id is for, and it does not apply here.
+      householdId: "",
       operations: planned.map((entry) => entry.op),
       // Nothing is pulled: the cursor is past every row.
       cursor: Number.MAX_SAFE_INTEGER,

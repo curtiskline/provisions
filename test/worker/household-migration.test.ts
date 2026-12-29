@@ -5,6 +5,7 @@
 
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, test } from "vitest";
+import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
 import {
   META_DDL,
   META_INSERT,
@@ -260,7 +261,15 @@ describe("schema version 2: stores", () => {
     expect((status as { sequence: number }).sequence).toBe(sequence);
 
     const pulled = await stub.sync(
-      { protocol: 3, epoch: "epoch-before", deviceId: A, operations: [], cursor: 0, pageSize: 500 },
+      {
+        protocol: PROTOCOL_VERSION,
+        epoch: "epoch-before",
+        deviceId: A,
+        householdId: "",
+        operations: [],
+        cursor: 0,
+        pageSize: 500,
+      },
       1_800_000_100_000,
       10,
     );
@@ -270,7 +279,14 @@ describe("schema version 2: stores", () => {
     // A phone already at the head of the old sequence is sent nothing again.
     const head = Math.max(...(before.changes as { sequence: number }[]).map((r) => r.sequence));
     const quiet = await stub.sync(
-      { protocol: 3, epoch: "epoch-before", deviceId: A, operations: [], cursor: head },
+      {
+        protocol: PROTOCOL_VERSION,
+        epoch: "epoch-before",
+        deviceId: A,
+        householdId: "",
+        operations: [],
+        cursor: head,
+      },
       1_800_000_100_000,
       10,
     );

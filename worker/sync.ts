@@ -2,7 +2,7 @@
 // (c.var.household) and the Origin and content type were already checked. This reads the body under a hard byte cap,
 // checks its envelope and hands it to the household object, which applies it.
 //
-// Every protocol-level answer (ok, epoch-changed, update-required, server-problem, too-large,
+// Every protocol-level answer (ok, epoch-changed, wrong-household, update-required, server-problem, too-large,
 // too-many-operations) is HTTP 200 JSON, so a phone can tell them from infrastructure failures
 // (401, 5xx, no answer). A malformed body is 400. An error from the object is the app's 500.
 
@@ -13,6 +13,7 @@ import {
   parseSyncRequest,
   type TooLarge,
   type UpdateRequired,
+  type WrongHousehold,
 } from "../shared/protocol.ts";
 import { householdStub } from "./household-ref.ts";
 import type { AppEnv } from "./session.ts";
@@ -87,6 +88,14 @@ export async function handleSync(c: Context<AppEnv>): Promise<Response> {
   }
   const request = parseSyncRequest(parsed);
   if (request === null) return badRequest(c);
+
+  // The phone says which household its data belongs to; the caller's own is decided by the session
+  // alone. A mismatch (an empty id included) is answered here, before any object is reached, so
+  // nothing a phone queued for one household can be applied to another.
+  if (request.householdId !== c.var.household) {
+    const answer: WrongHousehold = { kind: "wrong-household", householdId: c.var.household };
+    return c.json(answer);
+  }
 
   const household = householdStub(c.env, c.var.household);
   const response = await household.sync(request, Date.now(), body.bytes.byteLength);

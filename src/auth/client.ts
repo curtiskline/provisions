@@ -2,11 +2,17 @@
 // bundle). The server answers every failed code the same way, so nothing here can tell a wrong
 // code from an expired one or a listed address from an unlisted one.
 
+import { isHouseholdId } from "../../shared/household-rules.ts";
+
 /** Digits in a sign-in code. Must match CODE_LENGTH in worker/auth.ts. */
 export const CODE_LENGTH = 6;
 
 export type SessionResult =
-  | { kind: "signed-in"; email: string }
+  /**
+   * `householdId` is the household the session belongs to, or null when the answer carried none
+   * that looks like an id (the phone then learns it from the first sync answer instead).
+   */
+  | { kind: "signed-in"; email: string; householdId: string | null }
   /** A JSON 401: no valid session (revoked or expired). Local data is kept. */
   | { kind: "signed-out" }
   /** Offline, a timeout, or an answer that is not JSON (a captive portal). */
@@ -78,8 +84,17 @@ export function createAuthClient(fetchFn: FetchFn = (...args) => fetch(...args))
       if (answer === null) return { kind: "offline" };
       // Only our own JSON 401 means "signed out": any other 401 (a proxy, a portal) is "offline".
       if (isOurUnauthorized(answer)) return { kind: "signed-out" };
-      const email = (answer.body as { email?: unknown } | null)?.email;
-      if (answer.status === 200 && typeof email === "string") return { kind: "signed-in", email };
+      const { email, householdId } = (answer.body ?? {}) as {
+        email?: unknown;
+        householdId?: unknown;
+      };
+      if (answer.status === 200 && typeof email === "string") {
+        return {
+          kind: "signed-in",
+          email,
+          householdId: isHouseholdId(householdId) ? householdId : null,
+        };
+      }
       return { kind: "offline" };
     },
 

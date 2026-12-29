@@ -116,6 +116,7 @@ async function buildWorld(actorWhich: Which): Promise<World> {
       env: NO_LIST,
       body: syncRequest(epoch, {
         deviceId: `device-${which}`,
+        householdId: made[which],
         operations: [op.addTyped(`device-${which}`, NOW, `add-${which}`, `item-${which}`, item)],
       }),
     });
@@ -334,11 +335,39 @@ const ROUTES: Record<string, Exercise> = {
       env: w.env,
       headers: s.headers,
       body: {
-        ...syncRequest(w.actor.epoch, { deviceId: "fresh-phone", cursor: 0, pageSize: 500 }),
+        ...syncRequest(w.actor.epoch, {
+          householdId: w.actor.householdId,
+          deviceId: "fresh-phone",
+          cursor: 0,
+          pageSize: 500,
+        }),
         household: w.victim.householdId,
       },
     });
-    return { text: await bodyOf(res, 200), mustContain: [w.actor.item], reachesObject: true };
+    const served = await bodyOf(res, 200);
+    // A request that names the OTHER household (with its epoch and an operation of the actor's own
+    // phone) is refused before any object is reached, whichever household is the actor.
+    const asked = w.asked.length;
+    const refused = await call("/api/sync", {
+      cookie: w.actor.cookie,
+      env: w.env,
+      body: syncRequest(w.victim.epoch, {
+        householdId: w.victim.householdId,
+        deviceId: "fresh-phone",
+        operations: [op.addTyped("fresh-phone", NOW, "add-cross", "item-cross", "Cross-over cake")],
+      }),
+    });
+    const refusedText = await bodyOf(refused, 200);
+    expect(JSON.parse(refusedText)).toEqual({
+      kind: "wrong-household",
+      householdId: w.actor.householdId,
+    });
+    expect(w.asked.length, "the refused request reached no object").toBe(asked);
+    return {
+      text: served + refusedText,
+      mustContain: [w.actor.item],
+      reachesObject: true,
+    };
   },
   // Every auth route is exercised in AUTH above (and enumerated from the Worker's AUTH_ROUTES).
   "ALL /api/auth/*": async (w) => {

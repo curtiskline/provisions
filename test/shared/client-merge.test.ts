@@ -38,7 +38,14 @@ function rig() {
   const serve = (ops: Op[]) => {
     const response = applySync(
       server,
-      { protocol: PROTOCOL_VERSION, epoch: "epoch-1", deviceId: B, operations: ops, cursor: 0 },
+      {
+        protocol: PROTOCOL_VERSION,
+        epoch: "epoch-1",
+        deviceId: B,
+        householdId: "",
+        operations: ops,
+        cursor: 0,
+      },
       { now: NOW },
     );
     if (response.kind !== "ok") throw new Error(response.kind);
@@ -1091,4 +1098,72 @@ describe("an item row that arrives by sync under a different key", () => {
       }
     });
   }
+});
+
+describe("a request carries the household the phone is bound to", () => {
+  it("is empty before the phone has learned its household, and the household afterwards", () => {
+    const state = new MemoryClientState();
+    expect(buildRequest(state, { deviceId: A }).householdId).toBe("");
+    state.bindHousehold("household-a");
+    expect(buildRequest(state, { deviceId: A }).householdId).toBe("household-a");
+  });
+});
+
+describe("mergeResponse: wrong-household", () => {
+  const wrong = (householdId: string): SyncResponse => ({ kind: "wrong-household", householdId });
+  const queuedOp = () => op.addTyped(A, NOW, "add-1", "item-1", "Oat milk");
+
+  it("binds a phone that has no household: keeps rows and queue, stamps the queue", () => {
+    const state = new MemoryClientState();
+    state.enqueue(queuedOp());
+    state.setEpoch("epoch-1");
+    state.setCursor(3);
+    expect(mergeResponse(state, wrong("household-a"))).toEqual({
+      kind: "wrong-household",
+      householdId: "household-a",
+      change: "bound",
+    });
+    expect(state.getHouseholdId()).toBe("household-a");
+    expect(state.getQueue()).toHaveLength(1);
+    expect(state.getEpoch()).toBe("epoch-1");
+    expect(state.getCursor()).toBe(3);
+  });
+
+  it("starts a phone bound elsewhere over: unlike epoch-changed, the queue does NOT survive", () => {
+    const state = new MemoryClientState();
+    state.bindHousehold("household-a");
+    state.enqueue(queuedOp());
+    state.setEpoch("epoch-1");
+    state.setCursor(3);
+    state.setInitialised(true);
+    expect(mergeResponse(state, wrong("household-b"))).toMatchObject({ change: "rebound" });
+    expect(state.getHouseholdId()).toBe("household-b");
+    expect(state.getQueue()).toEqual([]);
+    expect(state.getEpoch()).toBe("");
+    expect(state.getCursor()).toBe(0);
+    expect(state.isInitialised()).toBe(false);
+    // Contrast: an epoch change of the same household keeps the queue for the new data.
+    const same = new MemoryClientState();
+    same.bindHousehold("household-a");
+    same.enqueue(queuedOp());
+    same.setEpoch("epoch-1");
+    expect(mergeResponse(same, { kind: "epoch-changed", epoch: "epoch-2" }).kind).toBe(
+      "epoch-changed",
+    );
+    expect(same.getQueue()).toHaveLength(1);
+  });
+
+  it("names the household the phone already has: nothing changes", () => {
+    const state = new MemoryClientState();
+    state.bindHousehold("household-a");
+    state.enqueue(queuedOp());
+    expect(mergeResponse(state, wrong("household-a"))).toMatchObject({ change: "same" });
+    expect(state.getQueue()).toHaveLength(1);
+  });
+
+  it("never binds to an empty id", () => {
+    const state = new MemoryClientState();
+    expect(mergeResponse(state, wrong(""))).toMatchObject({ change: "same" });
+    expect(state.getHouseholdId()).toBe("");
+  });
 });

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildRequest } from "../../shared/client-merge.ts";
 import { formatStamp } from "../../shared/clock.ts";
+import { FIRST_HOUSEHOLD_ID } from "../../shared/household-rules.ts";
 import type { Op } from "../../shared/ops.ts";
 import { PROTOCOL_VERSION } from "../../shared/protocol.ts";
 import { openDisk, SCHEMA_VERSION, StoreError } from "../../src/data/db.ts";
@@ -359,7 +360,7 @@ describe("upgrading from version 1 (before stores)", () => {
     await store.close();
 
     const db = await rawOpen(name);
-    expect(db.version).toBe(2);
+    expect(db.version).toBe(SCHEMA_VERSION);
     expect([...db.objectStoreNames].sort()).toEqual(
       ["adds", "items", "marks", "meta", "pointers", "purchases", "queue", "stores"].sort(),
     );
@@ -367,7 +368,7 @@ describe("upgrading from version 1 (before stores)", () => {
       const req = db.transaction("meta").objectStore("meta").get("schemaVersion");
       req.onsuccess = () => resolve(req.result);
     });
-    expect(version).toBe(2);
+    expect(version).toBe(SCHEMA_VERSION);
     db.close();
   });
 
@@ -401,6 +402,181 @@ describe("upgrading from version 1 (before stores)", () => {
     ]);
     await disk.commit([{ kind: "clear", store: "stores" }]);
     expect((await disk.readAll()).stores).toEqual([]);
+    disk.close();
+  });
+});
+
+describe("upgrading from version 2 (before households)", () => {
+  /**
+   * A database exactly as version 2 left it (frozen: do not follow the current schema): the seven
+   * stores and meta, queue records of `{ key, op }` with no household, and optionally data.
+   */
+  async function makeVersionTwo(
+    name: string,
+    held: { epoch?: boolean; queue?: boolean; rows?: boolean },
+  ): Promise<{ queued: Op }> {
+    const queued: Op = {
+      id: "dev-1-op-1",
+      deviceId: "dev-1",
+      stamp: formatStamp(START, 0, "dev-1"),
+      deviceTime: START,
+      protocol: 3,
+      type: "add",
+      addId: "add-2",
+      itemId: "item-eggs",
+      name: "Eggs",
+      note: "",
+      urgent: false,
+    };
+    const db = await rawOpen(name, 2, (d) => {
+      for (const [store, keyPath] of [
+        ["adds", "id"],
+        ["items", "id"],
+        ["pointers", "id"],
+        ["purchases", "id"],
+        ["stores", "id"],
+        ["queue", "key"],
+        ["marks", "opId"],
+      ] as const) {
+        d.createObjectStore(store, { keyPath });
+      }
+      d.createObjectStore("meta");
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(["adds", "items", "queue", "meta"], "readwrite");
+      if (held.rows === true) {
+        tx.objectStore("items").put(itemRow("item-milk", "Milk"));
+        tx.objectStore("adds").put(addRow("add-1", "item-milk"));
+      }
+      if (held.queue === true) {
+        tx.objectStore("queue").put({ key: `${queued.stamp}|000000001|${queued.id}`, op: queued });
+      }
+      const meta = tx.objectStore("meta");
+      meta.put(2, "schemaVersion");
+      meta.put("dev-1", "deviceId");
+      if (held.epoch === true) {
+        meta.put("epoch-1", "epoch");
+        meta.put(7, "cursor");
+        meta.put(true, "initialised");
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return { queued };
+  }
+
+  it("a database that holds an epoch and a queue is stamped with the first household, and the queue is sent on the next sync", async () => {
+    const name = dbName();
+    const { queued } = await makeVersionTwo(name, { epoch: true, queue: true, rows: true });
+    const store = await openStore(name);
+    expect(store.getSnapshot().error).toBeNull();
+    expect(store.getHouseholdId()).toBe(FIRST_HOUSEHOLD_ID);
+    expect(store.listItems().map((row) => row.name)).toEqual(["Milk"]);
+    expect(store.getEpoch()).toBe("epoch-1");
+    expect(store.getQueue().map((op) => op.id)).toEqual([queued.id]);
+    const request = buildRequest(store, { deviceId: store.getDeviceId() });
+    expect(request.householdId).toBe(FIRST_HOUSEHOLD_ID);
+    expect(request.operations.map((sent) => sent.id)).toEqual([queued.id]);
+    expect(request.protocol).toBe(PROTOCOL_VERSION);
+    expect(request.cursor).toBe(7);
+    await store.close();
+
+    const disk = await openDisk(name, handlers);
+    const onDisk = await disk.readAll();
+    disk.close();
+    expect(onDisk.meta.householdId).toBe(FIRST_HOUSEHOLD_ID);
+    expect(onDisk.meta.schemaVersion).toBe(3);
+    expect(onDisk.queue.map((record) => record.householdId)).toEqual([FIRST_HOUSEHOLD_ID]);
+    // The record is otherwise as it was: same key, same operation.
+    expect(onDisk.queue[0]?.op).toEqual(queued);
+  });
+
+  it("a database with only a queue, or only an epoch, is stamped too", async () => {
+    for (const held of [{ queue: true }, { epoch: true }]) {
+      const name = dbName();
+      await makeVersionTwo(name, held);
+      const store = await openStore(name);
+      expect(store.getHouseholdId()).toBe(FIRST_HOUSEHOLD_ID);
+      await store.close();
+    }
+  });
+
+  it("an empty database stays unbound, and binds (keeping what it holds) when the household is learned", async () => {
+    const name = dbName();
+    await makeVersionTwo(name, {});
+    const store = await openStore(name);
+    expect(store.getHouseholdId()).toBe("");
+    expect(buildRequest(store, { deviceId: "d" }).householdId).toBe("");
+    store.addText("rice");
+    await store.whenPersisted();
+    expect(await store.learnHousehold("household-b")).toBe("bound");
+    expect(store.getHouseholdId()).toBe("household-b");
+    expect(store.getQueue()).toHaveLength(1);
+    await store.close();
+    const again = await openStore(name);
+    expect(again.getHouseholdId()).toBe("household-b");
+    expect(again.getQueue()).toHaveLength(1);
+  });
+
+  it("a new database is unbound and says so on disk", async () => {
+    const name = dbName();
+    const disk = await openDisk(name, handlers);
+    const snapshot = await disk.readAll();
+    disk.close();
+    expect(snapshot.meta.householdId).toBeUndefined();
+    expect((await openStore(name)).getHouseholdId()).toBe("");
+  });
+
+  it("operations made after the upgrade carry the household", async () => {
+    const name = dbName();
+    await makeVersionTwo(name, { epoch: true, queue: true });
+    const store = await openStore(name);
+    store.addText("rice");
+    await store.whenPersisted();
+    await store.close();
+    const disk = await openDisk(name, handlers);
+    const onDisk = await disk.readAll();
+    disk.close();
+    expect(onDisk.queue.map((record) => record.householdId)).toEqual([
+      FIRST_HOUSEHOLD_ID,
+      FIRST_HOUSEHOLD_ID,
+    ]);
+  });
+});
+
+describe("a commit that names a household", () => {
+  it("lands when the database still belongs to it, and writes nothing when it does not", async () => {
+    const name = dbName();
+    const disk = await openDisk(name, handlers);
+    await disk.commit([{ kind: "meta", key: "householdId", value: "household-a" }]);
+    await disk.commit(
+      [{ kind: "put", store: "items", value: itemRow("i1", "Milk") }],
+      "household-a",
+    );
+    await expect(
+      disk.commit(
+        [
+          { kind: "put", store: "items", value: itemRow("i2", "Eggs") },
+          { kind: "meta", key: "householdId", value: "household-b" },
+        ],
+        "household-c",
+      ),
+    ).rejects.toBeDefined();
+    const snapshot = await disk.readAll();
+    disk.close();
+    expect(snapshot.items.map((row) => row.id)).toEqual(["i1"]);
+    expect(snapshot.meta.householdId).toBe("household-a");
+  });
+
+  it('an unbound database is "" to the check', async () => {
+    const name = dbName();
+    const disk = await openDisk(name, handlers);
+    await disk.commit([{ kind: "put", store: "items", value: itemRow("i1", "Milk") }], "");
+    await expect(
+      disk.commit([{ kind: "put", store: "items", value: itemRow("i2", "Eggs") }], "household-a"),
+    ).rejects.toBeDefined();
+    expect((await disk.readAll()).items.map((row) => row.id)).toEqual(["i1"]);
     disk.close();
   });
 });

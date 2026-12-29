@@ -13,6 +13,8 @@
 import {
   buildView,
   type ClientState,
+  type HouseholdChange,
+  learnHousehold,
   type Mark,
   type SyncStatus,
   type View,
@@ -364,6 +366,26 @@ export class LocalStore extends JournaledState implements ClientState {
     }
   }
 
+  /**
+   * Make the phone's household `householdId` (the session or the server named it). A phone that was
+   * unbound binds and keeps everything; one bound to another household starts from nothing, in one
+   * transaction. Before that, memory is read from disk again, so a tab that finds another tab already
+   * rebound the database just takes that over and wipes nothing. Resolves when it is on disk.
+   */
+  async learnHousehold(householdId: string): Promise<HouseholdChange> {
+    this.assertOpen();
+    await this.readHouseholdFromDisk(householdId);
+    const change = learnHousehold(this, householdId);
+    if (change !== "same") await this.whenPersisted();
+    return change;
+  }
+
+  /** Before anything is deleted for `householdId`: re-read disk if memory holds another household's data. */
+  async readHouseholdFromDisk(householdId: string): Promise<void> {
+    const current = this.getHouseholdId();
+    if (current !== "" && current !== householdId) await this.reloadFromDisk();
+  }
+
   private replaceFromDisk(snapshot: DiskSnapshot): void {
     this.loadSnapshot(snapshot, this.getDeviceId(), true);
     this.dataVersion += 1;
@@ -404,13 +426,15 @@ export class LocalStore extends JournaledState implements ClientState {
 
   // ---------------------------------------------------------------- commits
 
-  protected onCommitted(writes: Write[], dataTouched: boolean): void {
+  protected onCommitted(writes: Write[], dataTouched: boolean, household: string): void {
     if (dataTouched) this.dataVersion += 1;
     const version = this.dataVersion;
     const disk = this.disk as Disk;
     this.tail = this.tail.then(async () => {
       try {
-        await disk.commit(writes);
+        // Disk must still belong to the household these writes were made under: another tab may
+        // have rebound the database meanwhile, and nothing of the old household may land in it.
+        await disk.commit(writes, household);
       } catch (cause) {
         throw this.commitFailed(cause);
       }

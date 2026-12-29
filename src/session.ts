@@ -3,7 +3,8 @@
 // so the ORDER of steps is tested directly.
 //
 // Start-up: open the store, deal with a pending sign-out FIRST, ask the server whether the session
-// is valid, then start syncing. Sign-out: stop syncing, tell other tabs, end the session on the
+// is valid (and which household it belongs to: the phone binds to it, or starts over if its data
+// came from another one), then start syncing. Sign-out: stop syncing, tell other tabs, end the session on the
 // server, delete local data, clear run-time caches.
 
 import type { AuthClient } from "./auth/client.ts";
@@ -151,6 +152,7 @@ export class SessionController {
       case "signed-in":
         account.set(storage, result.email);
         this.set({ email: result.email });
+        await this.adoptHousehold(result.householdId);
         this.enterReady();
         return;
       case "signed-out":
@@ -184,6 +186,23 @@ export class SessionController {
     if (result.kind !== "signed-in" || this.snapshot.phase.kind !== "ready") return;
     account.set(storage, result.email);
     this.set({ email: result.email });
+    // The same answer names the household. For a phone that is bound to it already (every phone
+    // until a second household exists) this changes nothing.
+    await this.adoptHousehold(result.householdId);
+  }
+
+  /**
+   * Bind the phone to the household the session belongs to, or start it over when its data came
+   * from another one. A failure here is not the person's problem: the server refuses a request that
+   * names the wrong household, and its answer does the same job at the first sync.
+   */
+  private async adoptHousehold(householdId: string | null): Promise<void> {
+    if (householdId === null) return;
+    try {
+      await this.deps.engine.learnHousehold(householdId);
+    } catch {
+      // the store is in an error state: the screens already say so
+    }
   }
 
   /** Try again after a store error. Nothing was deleted by the error. */
@@ -239,6 +258,12 @@ export class SessionController {
       return;
     }
     void this.deps.requestPersistence();
+    // A sign-in may be as a member of another household than the one the data on this phone came
+    // from. Ask first, so that list is never shown as the new person's.
+    if (this.deps.isOnline()) {
+      const result = await this.deps.auth.session();
+      if (result.kind === "signed-in") await this.adoptHousehold(result.householdId);
+    }
     this.deps.engine.start();
     this.setPhase({ kind: "ready" });
     void this.deps.engine.resume();

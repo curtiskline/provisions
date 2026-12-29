@@ -151,6 +151,10 @@ export class FakeEngine {
   start = () => void this.calls.push("engine.start");
   stop = async () => void this.calls.push("engine.stop");
   resume = async () => void this.calls.push("engine.resume");
+  learnHousehold = async (id: string) => {
+    this.calls.push(`engine.learnHousehold ${id}`);
+    return "same" as const;
+  };
   subscribe = (l: () => void) => {
     this.listeners.add(l);
     return () => void this.listeners.delete(l);
@@ -168,7 +172,7 @@ export function fakeAuth(calls: string[] = []): AuthClient & {
   return {
     session: vi.fn(async () => {
       calls.push("auth.session");
-      return { kind: "signed-in", email: "alex@example.com" } as const;
+      return { kind: "signed-in", email: "alex@example.com", householdId: null } as const;
     }),
     sendCode: vi.fn(async () => {
       calls.push("auth.sendCode");

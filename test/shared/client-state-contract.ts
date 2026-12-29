@@ -149,6 +149,80 @@ export function describeClientStateContract(name: string, makeState: () => Clien
       expect(state.getCursor()).toBe(4);
     });
 
+    it("starts bound to no household", () => {
+      expect(makeState().getHouseholdId()).toBe("");
+    });
+
+    it("bindHousehold records the household and keeps rows, queue, marks and scalars", () => {
+      const state = makeState();
+      state.putItem(item("i1", "milk"));
+      state.enqueue(queued("op-1"));
+      state.putMark(mark("op-9"));
+      state.setEpoch("e1");
+      state.setCursor(4);
+      state.bindHousehold("household-a");
+      expect(state.getHouseholdId()).toBe("household-a");
+      expect(state.listItems().map((r) => r.id)).toEqual(["i1"]);
+      expect(state.getQueue().map((o) => o.id)).toEqual(["op-1"]);
+      expect(state.getMarks()).toHaveLength(1);
+      expect(state.getEpoch()).toBe("e1");
+      expect(state.getCursor()).toBe(4);
+      // Operations made from now on are of that household too.
+      state.enqueue(queued("op-2"));
+      expect(state.getQueue().map((o) => o.id)).toEqual(["op-1", "op-2"]);
+    });
+
+    it("resetForHousehold drops every row, the queue and the marks, resets epoch, cursor and initialised, keeps the clock, and records the household", () => {
+      const state = makeState();
+      state.bindHousehold("household-a");
+      state.putAdd(add("a1"));
+      state.putItem(item("i1", "milk"));
+      state.putPointer({ id: "i2", target: "i1" });
+      state.putPurchase({ id: "p1", itemId: "i1", date: "2026-12-01" });
+      state.enqueue(queued("op-1"));
+      state.putMark(mark("op-9"));
+      state.setEpoch("e1");
+      state.setCursor(4);
+      state.setInitialised(true);
+      state.setStatus("update-required");
+      state.setClock({ ms: 5, counter: 2 });
+      state.resetForHousehold("household-b");
+      expect(state.getHouseholdId()).toBe("household-b");
+      expect(state.listAdds()).toEqual([]);
+      expect(state.listItems()).toEqual([]);
+      expect(state.listPointers()).toEqual([]);
+      expect(state.listPurchases()).toEqual([]);
+      expect(state.getKeyOwner("milk")).toBeUndefined();
+      expect(state.getQueue()).toEqual([]);
+      expect(state.getMarks()).toEqual([]);
+      expect(state.getEpoch()).toBe("");
+      expect(state.getCursor()).toBe(0);
+      expect(state.isInitialised()).toBe(false);
+      expect(state.getStatus()).toBe("ok");
+      expect(state.getClock()).toEqual({ ms: 5, counter: 2 });
+      // Nothing of the old queue comes back, and new operations are the new household's.
+      state.enqueue(queued("op-2"));
+      expect(state.getQueue().map((o) => o.id)).toEqual(["op-2"]);
+    });
+
+    it("a transaction that throws leaves the household, the queue and the rows as they were", () => {
+      const state = makeState();
+      state.bindHousehold("household-a");
+      state.putItem(item("i1", "milk"));
+      state.enqueue(queued("op-1"));
+      state.setEpoch("e1");
+      expect(() =>
+        state.transaction(() => {
+          state.resetForHousehold("household-b");
+          throw new Error("storage failed");
+        }),
+      ).toThrow("storage failed");
+      expect(state.getHouseholdId()).toBe("household-a");
+      expect(state.listItems().map((r) => r.id)).toEqual(["i1"]);
+      expect(state.getQueue().map((o) => o.id)).toEqual(["op-1"]);
+      expect(state.getEpoch()).toBe("e1");
+    });
+
     it("keeps a transaction's writes when it finishes, and returns its value", () => {
       const state = makeState();
       const value = state.transaction(() => {

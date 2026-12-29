@@ -352,9 +352,21 @@ describe("the auth client", () => {
   it("reads the session: signed in, JSON 401, and everything else as offline", async () => {
     const answer = (res: Response) =>
       createAuthClient((async () => res) as unknown as typeof fetch).session();
+    // The household comes with the answer; one that is missing or is not an id reads as none.
     expect(await answer(json(200, { email: ADDRESS }))).toEqual({
       kind: "signed-in",
       email: ADDRESS,
+      householdId: null,
+    });
+    expect(await answer(json(200, { email: ADDRESS, householdId: "household" }))).toEqual({
+      kind: "signed-in",
+      email: ADDRESS,
+      householdId: "household",
+    });
+    expect(await answer(json(200, { email: ADDRESS, householdId: "../x" }))).toEqual({
+      kind: "signed-in",
+      email: ADDRESS,
+      householdId: null,
     });
     expect(await answer(json(401, { error: "unauthorized" }))).toEqual({ kind: "signed-out" });
     expect(await answer(json(401, "<html>", "text/html"))).toEqual({ kind: "offline" });

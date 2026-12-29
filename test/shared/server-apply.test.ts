@@ -32,6 +32,7 @@ function request(operations: Op[], extra: Partial<SyncRequest> = {}): SyncReques
     protocol: PROTOCOL_VERSION,
     epoch: "epoch-1",
     deviceId: A,
+    householdId: "",
     operations,
     cursor: 0,
     ...extra,
@@ -58,9 +59,10 @@ describe("the protocol version", () => {
       "A change to the matching rules needs a decision about PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL and re-keying stored items.",
     ).toBe(2);
     // Version 3 added stores. A phone on version 2 cannot show or keep store rows, so it must update
-    // (and keeps its queue). Version 2 itself was the matching rules change.
-    expect(PROTOCOL_VERSION).toBe(3);
-    expect(MIN_SUPPORTED_PROTOCOL).toBe(3);
+    // (and keeps its queue). Version 2 itself was the matching rules change. Version 4 binds a
+    // phone to its household: a phone on version 3 does not say which, so it must update too.
+    expect(PROTOCOL_VERSION).toBe(4);
+    expect(MIN_SUPPORTED_PROTOCOL).toBe(4);
     expect(MIN_SUPPORTED_PROTOCOL).toBeLessThanOrEqual(PROTOCOL_VERSION);
   });
 });
@@ -81,11 +83,13 @@ describe("refusing a request (nothing applied)", () => {
     expectNothingApplied(store);
   });
 
-  it("a protocol 2 request gets update-required and nothing it sent is applied or logged", () => {
-    const store = new MemoryServerStore();
-    const response = applySync(store, request([first()], { protocol: 2 }), { now: NOW });
-    expect(response).toEqual({ kind: "update-required", minProtocol: 3 });
-    expectNothingApplied(store);
+  it("a protocol 2 or 3 request gets update-required and nothing it sent is applied or logged", () => {
+    for (const protocol of [2, 3]) {
+      const store = new MemoryServerStore();
+      const response = applySync(store, request([first()], { protocol }), { now: NOW });
+      expect(response).toEqual({ kind: "update-required", minProtocol: 4 });
+      expectNothingApplied(store);
+    }
   });
 
   it("a protocol version above this server's own applies and logs nothing and tells the phone to retry", () => {
@@ -321,14 +325,14 @@ describe("deduplication by operation ID", () => {
     expect((store.getItem("item-milk") as ItemRow).name).toBe("Milk");
   });
 
-  it("operations queued under protocol 2 and sent inside a protocol 3 request are applied (the gate is per request)", () => {
+  it("operations queued under protocol 2 and sent inside a protocol 4 request are applied (the gate is per request)", () => {
     const store = new MemoryServerStore();
     const queued = [
       { ...op.addTyped(A, at(1), "a1", "item-milk", "Milk"), protocol: 2 },
       { ...op.rename(A, at(2), "item-milk", "Whole milk"), protocol: 2 },
       { ...op.dontSuggest(A, at(3), "item-milk", true), protocol: 2 },
     ] as Op[];
-    const response = serve(store, queued, { protocol: 3 });
+    const response = serve(store, queued, { protocol: 4 });
     expect(response.outcomes.map((o) => o.status)).toEqual(["applied", "applied", "applied"]);
     expect(store.getItem("item-milk")).toMatchObject({ name: "Whole milk", dontSuggest: true });
     expect(store.logEntries().map((entry) => entry.op?.protocol)).toEqual([2, 2, 2]);

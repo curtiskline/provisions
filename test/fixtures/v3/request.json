@@ -1,0 +1,23 @@
+{
+  "protocol": 4,
+  "epoch": "epoch-1",
+  "deviceId": "device-a",
+  "householdId": "household",
+  "operations": [
+    {
+      "id": "op-01",
+      "deviceId": "device-a",
+      "stamp": "001798106401000.000000000000.device-a",
+      "deviceTime": 1798106401000,
+      "protocol": 4,
+      "type": "add",
+      "addId": "add-1",
+      "itemId": "item-bread",
+      "name": "Bread",
+      "note": "",
+      "urgent": false
+    }
+  ],
+  "cursor": 0,
+  "pageSize": 500
+}

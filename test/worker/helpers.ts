@@ -204,6 +204,7 @@ export function syncRequest(epoch: string, rest: Partial<SyncRequest> = {}): Syn
     protocol: PROTOCOL_VERSION,
     epoch,
     deviceId: "device-a",
+    householdId: HOUSEHOLD_NAME,
     operations: [],
     cursor: 0,
     ...rest,

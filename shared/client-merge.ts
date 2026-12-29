@@ -76,7 +76,27 @@ export interface ClientState extends ClientRows {
   getClock(): ClockState;
   setClock(clock: ClockState): void;
 
-  /** Operations not yet answered, oldest first. Never changed once written. */
+  /**
+   * The household the rows, cursor and queue belong to; "" until the phone has learned its own.
+   * Never set directly: `bindHousehold` and `resetForHousehold` are the only ways it changes.
+   */
+  getHouseholdId(): string;
+  /**
+   * First binding (the id was ""): record `id`, stamp the operations made while unbound with it,
+   * keep everything else.
+   */
+  bindHousehold(id: string): void;
+  /**
+   * Rebinding (the id was another one): in the caller's transaction, delete every row, the whole
+   * queue and every notice, reset epoch, cursor and "initialised", and record `id`. Nothing of the
+   * old household remains readable. Device identity and clock are kept.
+   */
+  resetForHousehold(id: string): void;
+
+  /**
+   * Operations not yet answered, oldest first. Never changed once written. Only operations made
+   * under the household the phone is bound to now; none of any other is ever returned.
+   */
   getQueue(): Op[];
   enqueue(op: Op): void;
   removeFromQueue(opIds: string[]): void;
@@ -119,6 +139,7 @@ export function buildRequest(state: ClientState, options: RequestOptions): SyncR
     protocol: PROTOCOL_VERSION,
     epoch: state.getEpoch(),
     deviceId: options.deviceId,
+    householdId: state.getHouseholdId(),
     operations,
     cursor: state.getCursor(),
     ...(options.pageSize === undefined ? {} : { pageSize: options.pageSize }),
@@ -130,10 +151,37 @@ export type MergeResult =
   /** Not current (other epoch or cursor): nothing was changed. */
   | { kind: "stale" }
   | { kind: "epoch-changed" }
+  /**
+   * The server named the household this caller belongs to. `change` says what the phone did about
+   * it: "bound" (it had none; everything kept), "rebound" (it held another household's data, which
+   * is now gone) or "same" (it already is bound to it, so the request was out of date).
+   */
+  | { kind: "wrong-household"; householdId: string; change: HouseholdChange }
   | { kind: "update-required" }
   | { kind: "server-problem" }
   | { kind: "too-large"; maxBodyBytes: number }
   | { kind: "too-many-operations"; maxOperations: number };
+
+export type HouseholdChange = "bound" | "rebound" | "same";
+
+/**
+ * The phone has learned which household its caller belongs to (from the session answer or from a
+ * "wrong-household" answer). One transaction: nothing, a first binding that keeps everything, or a
+ * start from nothing that deletes everything of the old household, queue included.
+ */
+export function learnHousehold(state: ClientState, householdId: string): HouseholdChange {
+  const current = state.getHouseholdId();
+  // The server never names no household; an empty id is not something to bind to.
+  if (householdId === "" || current === householdId) return "same";
+  return state.transaction((): HouseholdChange => {
+    if (current === "") {
+      state.bindHousehold(householdId);
+      return "bound";
+    }
+    state.resetForHousehold(householdId);
+    return "rebound";
+  });
+}
 
 /** Put one pulled row where it belongs. A pointer row replaces any item row for its ID. */
 function storeRow(state: ClientRows, wire: WireRow): void {
@@ -301,6 +349,12 @@ export function mergeResponse(state: ClientState, response: SyncResponse): Merge
         state.setStatus("ok");
       });
       return { kind: "epoch-changed" };
+    }
+    case "wrong-household": {
+      // Not the epoch-changed path: that one KEEPS the queue for the new data, and this queue
+      // belongs to another household.
+      const change = learnHousehold(state, response.householdId);
+      return { kind: "wrong-household", householdId: response.householdId, change };
     }
     case "update-required":
       state.setStatus("update-required");

@@ -117,6 +117,7 @@ describe("sync simulation: the protocol", () => {
       protocol: PROTOCOL_VERSION,
       epoch: "epoch-2",
       deviceId: "importer",
+      householdId: "",
       operations: [op.addTyped("importer", sim.wall, "imported-add", "imported-rice", "Rice")],
       cursor: 0,
     });
@@ -406,6 +407,7 @@ describe("sync simulation: the protocol", () => {
       protocol: PROTOCOL_VERSION,
       epoch: "epoch-2",
       deviceId: "importer",
+      householdId: "",
       operations: [op.addTyped("importer", sim.wall, "imported-add", "imported-rice", "Rice")],
       cursor: 0,
     });
