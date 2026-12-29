@@ -50,6 +50,19 @@
 //                                                         (the household parameter is REQUIRED here, and `confirm`
 //                                                         must repeat it; the object is emptied first, then the
 //                                                         D1 rows go; running it again after a failure is safe)
+//   /api/admin/household/restore-to { time | bookmark, confirm }
+//                                                       -> { household, target, undo, epoch }
+//                                                         | 400 bad_request | target_required | invalid_time
+//                                                         | time_in_future | time_too_old | invalid_bookmark
+//                                                         | confirm_mismatch (all before the object is reached)
+//                                                         | 501 point_in_time_recovery_unavailable
+//                                                         | 500 not_scheduled (the object answered: nothing changed)
+//                                                         | 500 schedule_unknown (the call threw: a restore may be waiting)
+//                                                         | 500 restore_incomplete { failed, reason?, target, undo }
+//   /api/admin/household/new-epoch { confirm }          -> { household, epoch } | 400 confirm_mismatch
+//                                                         | 409 not_ready | 409 wipe_incomplete
+//                                                         (`confirm` must repeat the resolved household's id; `undo`
+//                                                         is a bookmark that restores the state from just before)
 //
 // Deployment-wide:
 //   /api/admin/household/create { name, emails }       -> { id, name, invitations: [{ email, outcome, reason? }] }
@@ -85,6 +98,12 @@ import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
 import type { Env } from "./env.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
+import {
+  parseRestoreRequest,
+  type RestoreOutcome,
+  type RestoreSteps,
+  runRestore,
+} from "./household-restore.ts";
 import {
   cancelInvite,
   canOwnNewHousehold,
@@ -668,6 +687,94 @@ scoped("/household/delete", "household-delete", async (c, body, hid) => {
   const { householdDeleted, membersRemoved } = await deleteHouseholdRows(c.env.DB, hid);
   log("household-delete", { deleted: householdDeleted ? 1 : 0, members: membersRemoved }, hid);
   return c.json({ deleted: true, members: membersRemoved });
+});
+
+// ---- restore one household to an earlier moment -----------------------------------------------
+
+/** The one log line of a restore: the household, how it went, and the two bookmarks. Nothing else. */
+const logRestore = (household: HouseholdId, outcome: string, target?: string, undo?: string) =>
+  console.log(
+    JSON.stringify({
+      event: "admin",
+      action: "household-restore-to",
+      household,
+      outcome,
+      ...(target === undefined ? {} : { target }),
+      ...(undo === undefined ? {} : { undo }),
+    }),
+  );
+
+/** The steps of a restore, each one call on this household's object (and no other). */
+function restoreSteps(c: Context<AppEnv>, hid: HouseholdId): RestoreSteps {
+  // A fresh stub for every call: one wake straight after the abort may land on the old instance.
+  const stub = () => householdStub(c.env, hid);
+  return {
+    schedule: (target) => stub().adminScheduleRestore(target),
+    scheduled: (target, undo) => logRestore(hid, "scheduled", target, undo),
+    restart: () => stub().adminRestart(),
+    sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+    wake: async () => {
+      const woke = await stub().adminWake();
+      return woke.ok ? woke : { ok: false, error: woke.error };
+    },
+    newEpoch: () => stub().adminNewEpoch(),
+  };
+}
+
+function restoreAnswer(c: Context<AppEnv>, hid: HouseholdId, outcome: RestoreOutcome): Response {
+  switch (outcome.kind) {
+    case "unavailable":
+      logRestore(hid, "unavailable");
+      return c.json({ error: "point_in_time_recovery_unavailable" }, 501);
+    case "not-scheduled":
+      logRestore(hid, "not-scheduled");
+      return c.json({ error: "not_scheduled" }, 500);
+    case "schedule-unknown":
+      logRestore(hid, "schedule-unknown");
+      return c.json({ error: "schedule_unknown" }, 500);
+    case "partial":
+      logRestore(hid, `failed-${outcome.failed}`, outcome.target, outcome.undo);
+      return c.json(
+        {
+          error: "restore_incomplete",
+          failed: outcome.failed,
+          ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+          household: hid,
+          target: outcome.target,
+          undo: outcome.undo,
+        },
+        500,
+      );
+    case "done":
+      logRestore(hid, "done", outcome.target, outcome.undo);
+      return c.json({
+        household: hid,
+        target: outcome.target,
+        undo: outcome.undo,
+        epoch: outcome.epoch,
+      });
+  }
+}
+
+scoped("/household/restore-to", "household-restore-to", async (c, body, hid) => {
+  // Everything that can be refused is refused BEFORE the object is reached.
+  if (body.confirm !== hid) return c.json({ error: "confirm_mismatch" }, 400);
+  const request = parseRestoreRequest(body, Date.now());
+  if (!request.ok) return c.json({ error: request.error }, 400);
+  return restoreAnswer(c, hid, await runRestore(restoreSteps(c, hid), request.target));
+});
+
+// The epoch step of a restore on its own, for when the restore went through and the epoch did not.
+scoped("/household/new-epoch", "household-new-epoch", async (c, body, hid) => {
+  if (body.confirm !== hid) return c.json({ error: "confirm_mismatch" }, 400);
+  const result = await householdStub(c.env, hid).adminNewEpoch();
+  if (!result.ok) {
+    return result.error === "not_ready" || result.error === "wipe_incomplete"
+      ? c.json({ error: result.error }, 409)
+      : objectFailure(c, result.error);
+  }
+  log("household-new-epoch", {}, hid);
+  return c.json({ household: hid, epoch: result.epoch });
 });
 
 // ---- the household parameter -------------------------------------------------------------------

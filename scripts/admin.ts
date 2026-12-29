@@ -10,6 +10,8 @@
 //   node scripts/admin.ts members [--household <id>]
 //   node scripts/admin.ts household create "<name>" <address> [<address>...]
 //   node scripts/admin.ts household delete --household <id> [--yes]
+//   node scripts/admin.ts household restore-to <time> | --bookmark <bookmark> [--household <id>] [--yes]
+//   node scripts/admin.ts household new-epoch [--household <id>] [--yes]
 //   node scripts/admin.ts invite <address> [--household <id>]
 //   node scripts/admin.ts invite cancel <address> --yes [--household <id>]
 //   node scripts/admin.ts member remove <address> --yes [--household <id>]
@@ -132,6 +134,9 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   households
   household create "<name>" <address> [<address>...]
   household delete --household <id> --yes
+  household restore-to <time> --yes
+  household restore-to --bookmark <bookmark> --yes
+  household new-epoch --yes
   members
   invite <address>
   invite cancel <address> --yes
@@ -144,8 +149,8 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
 
 Common: --url <deployment URL> (or PROVISIONS_URL).
 
-Household: init, import, export, restore, check, rekey, members, invite, member remove and
-household delete work on one household. Pass --household <id> (ids are listed by the households command) to choose it; left
+Household: init, import, export, restore, check, rekey, members, invite, member remove,
+household delete, household restore-to and household new-epoch work on one household. Pass --household <id> (ids are listed by the households command) to choose it; left
 out, the deployment's only household is used, and the command stops and lists the ids when there are
 several. end-sessions, sign-in-code, connector-key, households and household create are
 deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
@@ -165,6 +170,22 @@ household delete DELETES a household for good: its list, every member's account,
 connector keys, and its invitations. EXPORT FIRST (export --household <id>), because nothing brings
 it back. It needs --household <id> (never "the only household") and --yes; without --yes it only
 shows what would be deleted. Running it again after a failure is safe.
+
+household restore-to puts ONE household's list and history back to an earlier moment, using
+Cloudflare's point-in-time recovery (the last 30 days). <time> is an ISO 8601 date and time WITH an
+offset or Z, such as 2026-12-24T14:00:00-07:00 (a time without one is refused: this tool will not guess
+your time zone). Everything that household changed since then is GONE from the server, so EXPORT
+FIRST (export --household <id>). It restores ONE household's list and history and does not touch
+accounts, members, invitations or connector keys, nor any other household. When the restore is done
+the household gets a new epoch (phones then drop their copy and pull the restored list on their next
+sync; changes a phone had not sent yet are kept and sent on top of it), the tool prints the exact
+command that UNDOES it (keep that line), then runs the check. It needs --yes (without it, it only
+shows what would happen). --bookmark restores to a saved point: a bookmark belongs to the household
+it was printed for, so use only one printed for this household. --household is optional when there
+is only one household.
+
+household new-epoch only gives a household a new epoch (needs --yes): use it when a restore went
+through but its last step did not, so that phones fetch the list afresh. The list is not changed.
 
 While ALLOWED_EMAILS is set it is a gate on top of membership: an address not on it is refused,
 nothing is deleted. members marks the people and invitations it blocks; remove them (member remove,
@@ -506,6 +527,11 @@ class Client {
   /** The deployment's origin, such as https://list.example.com. */
   get origin(): string {
     return this.base.origin;
+  }
+
+  /** The household every request of this client is scoped to, if any. */
+  get householdId(): string | undefined {
+    return this.household;
   }
 
   /** POSTs JSON. Network failures and 5xx answers are retried (the calls are all safe to repeat). */
@@ -1512,8 +1538,10 @@ async function cmdHousehold(base: Context, args: string[], opts: Options): Promi
   const [sub, ...rest] = args;
   if (sub === "create") return cmdHouseholdCreate(base, rest, opts);
   if (sub === "delete") return cmdHouseholdDelete(base, rest, opts);
+  if (sub === "restore-to") return cmdHouseholdRestoreTo(base, rest, opts);
+  if (sub === "new-epoch") return cmdHouseholdNewEpoch(base, rest, opts);
   throw new UsageError(
-    'household takes create "<name>" <address>... or delete --household <id> --yes',
+    'household takes create "<name>" <address>..., delete --household <id> --yes, restore-to <time> --yes or new-epoch --yes',
   );
 }
 
@@ -1654,6 +1682,337 @@ async function cmdHouseholdDelete(base: Context, args: string[], opts: Options):
   return 0;
 }
 
+// ---- household restore-to ----------------------------------------------------------------------
+// (The same rules as the server's household/restore-to route; the server checks them again.)
+
+/** Cloudflare keeps 30 days of point-in-time recovery. */
+const RESTORE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+/** How far ahead of this computer's clock a time may be before it counts as the future. */
+const RESTORE_CLOCK_SLACK_MS = 60_000;
+
+const RESTORE_BOOKMARK = /^[0-9a-f]+(?:-[0-9a-f]+){1,7}$/i;
+const isRestoreBookmark = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length >= 16 &&
+  value.length <= 128 &&
+  RESTORE_BOOKMARK.test(value);
+
+const ISO_WITH_OFFSET =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-](\d{2}):(\d{2}))$/i;
+const ISO_WITHOUT_OFFSET = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+/** An ISO 8601 date and time with an offset or Z, as milliseconds; null when it is not one. */
+function parseTimeWithOffset(text: string): number | null {
+  const m = ISO_WITH_OFFSET.exec(text);
+  if (m === null) return null;
+  const [year, month, day, hour, minute, second] = [m[1], m[2], m[3], m[4], m[5], m[6] ?? "0"].map(
+    Number,
+  ) as [number, number, number, number, number, number];
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInMonth ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    Number(m[8] ?? 0) > 23 ||
+    Number(m[9] ?? 0) > 59
+  ) {
+    return null;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** A time in UTC without the milliseconds: 2026-12-24T14:00:00Z. */
+const utcText = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/** "3 hours 12 minutes", "2 days 1 hour", "less than a minute": the two largest units that are not zero. */
+function howLongAgo(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  const units: [number, string][] = [
+    [Math.floor(minutes / 1440), "day"],
+    [Math.floor((minutes % 1440) / 60), "hour"],
+    [minutes % 60, "minute"],
+  ];
+  const shown = units
+    .filter(([n]) => n > 0)
+    .slice(0, 2)
+    .map(([n, unit]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return shown.length === 0 ? "less than a minute" : shown.join(" ");
+}
+
+const RESTORE_REFUSALS: Record<string, string> = {
+  confirm_mismatch: "the server did not accept the confirmation",
+  target_required: "give either a time or a bookmark, not both and not neither",
+  invalid_time: "the server did not accept the time",
+  time_in_future: "the time is in the future",
+  time_too_old: "the time is more than 30 days back",
+  invalid_bookmark: "the server did not accept the bookmark",
+  bad_request: "the server did not accept the request",
+};
+
+/** A bookmark the server sent that is safe to print inside single quotes: printable ASCII, no space or quote. */
+const undoOf = (value: unknown): string | null =>
+  typeof value === "string" && /^[\x21-\x26\x28-\x7e]{1,200}$/.test(value) ? value : null;
+
+/** ` --url '<value>'` for a command this tool prints, or null when the value holds a single quote. */
+function urlFlag(opts: Options): string | null {
+  if (opts.url === undefined) return "";
+  return opts.url.includes("'") ? null : ` --url '${opts.url}'`;
+}
+
+/** The undo command, set apart so it cannot be missed. */
+function sayUndo(base: Context, opts: Options, id: string, undo: string): void {
+  const usual = isRestoreBookmark(undo);
+  const flag = urlFlag(opts);
+  base.say(
+    "",
+    "==================================================================",
+    "UNDO: to put back what this restore removed, run exactly this:",
+    `  node scripts/admin.ts household restore-to --bookmark ${usual ? undo : `'${undo}'`} --household ${id} --yes${flag ?? ""}`,
+    ...(flag === null
+      ? ["  (and add --url followed by your deployment's address, or set PROVISIONS_URL)"]
+      : []),
+    ...(usual
+      ? []
+      : ["  Note: this bookmark is not in the usual shape; it is printed as the server sent it."]),
+    "Keep this line. Cloudflare can undo it for 30 days.",
+    "==================================================================",
+  );
+}
+
+const UNKNOWN_OUTCOME = (id: string): string =>
+  `The restore may or may not have happened. Do NOT run it again until you have looked: run check --household ${shownId(id)} and look at the list in the app. If a restore was scheduled, the Worker's logs hold a "household-restore-to" line with outcome "scheduled" and the two bookmarks (target and undo).`;
+
+/** What to say when the server named a step that failed after the restore was scheduled. */
+function sayIncomplete(
+  base: Context,
+  opts: Options,
+  row: HouseholdRow,
+  failed: string,
+  undo: string,
+): void {
+  const id = shownId(row.id);
+  const flag = urlFlag(opts) ?? "";
+  base.say(
+    `The restore of ${row.name} (${id}) was STARTED but did not finish: the step "${failed}" failed. Phones have NOT been told yet: they still hold the old list and the old epoch.`,
+  );
+  if (failed === "epoch") {
+    base.say("The list itself was restored.");
+  } else {
+    base.say(
+      failed === "restart"
+        ? "The household's object was not seen restarting, so the restore may still be WAITING for its next start and may happen at any moment; until then the list is as it was."
+        : "The household's object did not answer after the restart, so the list may or may not be restored yet.",
+    );
+  }
+  base.say(
+    `Next: run  node scripts/admin.ts check --household ${id}${flag}  and look at the list in the app. Once the list is the restored one, run  node scripts/admin.ts household new-epoch --household ${id} --yes${flag}  so phones fetch it afresh.`,
+  );
+  if (failed === "restart") {
+    base.say(
+      "Running the UNDO command below is expected to replace the waiting restore (this has not been confirmed on a real deployment: look at the list afterwards).",
+    );
+  }
+  sayUndo(base, opts, id, undo);
+}
+
+async function cmdHouseholdRestoreTo(
+  base: Context,
+  args: string[],
+  opts: Options,
+): Promise<number> {
+  const hasBookmark = opts.bookmark !== undefined;
+  if (hasBookmark ? args.length > 0 : args.length !== 1) {
+    throw new UsageError(
+      "household restore-to takes one time (such as 2026-12-24T14:00:00-07:00) or --bookmark <bookmark>, not both",
+    );
+  }
+  // Everything that can be refused is refused here, before a single request.
+  const now = base.deps.now().getTime();
+  let targetMs: number | null = null;
+  if (hasBookmark) {
+    if (!isRestoreBookmark(opts.bookmark)) {
+      throw new UsageError("--bookmark is not a bookmark: it is made of hex digits and dashes");
+    }
+  } else {
+    const text = args[0] as string;
+    if (ISO_WITHOUT_OFFSET.test(text)) {
+      throw new UsageError(
+        `the time ${printable(text)} has no offset. Give an offset or Z, such as 2026-12-24T14:00:00-07:00 or 2026-12-24T21:00:00Z: this tool will not guess a time zone. Nothing was sent.`,
+      );
+    }
+    targetMs = parseTimeWithOffset(text);
+    if (targetMs === null) {
+      throw new UsageError(
+        "the time must be an ISO 8601 date and time with an offset or Z, such as 2026-12-24T14:00:00-07:00. Nothing was sent.",
+      );
+    }
+    if (targetMs > now + RESTORE_CLOCK_SLACK_MS) {
+      throw new ToolError("that time is in the future; nothing was sent");
+    }
+    if (targetMs < now - RESTORE_WINDOW_MS) {
+      throw new ToolError(
+        "that time is more than 30 days back, beyond what Cloudflare keeps; nothing was sent",
+      );
+    }
+  }
+
+  // The household is chosen once (and a server from before households is refused here).
+  const ctx = await scoped(base, opts, true);
+  const id = ctx.client().householdId as string;
+  const row = await householdRow(base, id);
+  const when =
+    targetMs === null
+      ? `the saved point ${opts.bookmark}`
+      : `${utcText(targetMs)} UTC (${howLongAgo(now - targetMs)} ago)`;
+
+  if (opts.yes !== true) {
+    base.say(
+      `household restore-to would put the household ${row.name} (${shownId(row.id)}) back to ${when}. Nothing was changed.`,
+      "Everything that household changed since then will be GONE from the server: items added, ticks, removals and history. Accounts, members, invitations and connector keys are not touched, and nor is any other household.",
+      ...(targetMs === null
+        ? [
+            "A bookmark belongs to the household it was printed for: use only one that was printed for this household.",
+          ]
+        : []),
+      `Export it first: node scripts/admin.ts export --household ${shownId(row.id)}`,
+      "When it is done the tool prints the command that undoes it. Run the same command again with --yes to go ahead.",
+    );
+    return 2;
+  }
+
+  // Never retried, and a lost answer is not guessed at: a repeat would make the undo point wrong.
+  let reply: Reply;
+  try {
+    reply = await ctx
+      .client()
+      .post(
+        "/api/admin/household/restore-to",
+        targetMs === null
+          ? { bookmark: opts.bookmark, confirm: id }
+          : { time: new Date(targetMs).toISOString(), confirm: id },
+        0,
+      );
+  } catch (error) {
+    if (!(error instanceof ToolError)) throw error;
+    throw new ToolError(`${error.message}. ${UNKNOWN_OUTCOME(id)}`);
+  }
+  const { body } = reply;
+  if (reply.status === 404 && body.error === "not_found") {
+    throw new ToolError(
+      "This server is older than this tool and has no household restore-to; deploy the current version first. Nothing was changed.",
+    );
+  }
+  if (reply.status === 404 && body.error === "no_household") throw new ToolError(NO_SUCH_HOUSEHOLD);
+  if (reply.status === 501 && body.error === "point_in_time_recovery_unavailable") {
+    throw new ToolError(
+      "This server cannot restore to an earlier time: point-in-time recovery is not available on its runtime (it works on a deployed Cloudflare Worker, not in local development). Nothing was changed.",
+    );
+  }
+  if (reply.status === 400 && typeof body.error === "string" && body.error in RESTORE_REFUSALS) {
+    throw new ToolError(`${RESTORE_REFUSALS[body.error]}; nothing was changed`);
+  }
+  if (reply.status === 500 && body.error === "not_scheduled") {
+    throw new ToolError(
+      "the household's object answered that it did not schedule the restore, so nothing was changed; try again, or look at the server's logs",
+    );
+  }
+  if (reply.status === 500 && body.error === "schedule_unknown") {
+    throw new ToolError(
+      `The call that schedules the restore failed and its answer was lost: a restore may be WAITING for this household and would take effect the next time its object starts. No undo bookmark is known. ${UNKNOWN_OUTCOME(id)}`,
+    );
+  }
+  if (reply.status === 500 && body.error === "restore_incomplete") {
+    const undo = undoOf(body.undo);
+    const failed =
+      typeof body.failed === "string" && /^[a-z]{1,20}$/.test(body.failed) ? body.failed : null;
+    if (undo !== null && failed !== null) {
+      sayIncomplete(base, opts, row, failed, undo);
+      return 1;
+    }
+  }
+  if (reply.status !== 200) {
+    // Any other 5xx (a foreign body, not JSON, 502, 504, 524) says nothing about what happened.
+    if (reply.status >= 500) {
+      throw new ToolError(`the server answered ${reply.status}. ${UNKNOWN_OUTCOME(id)}`);
+    }
+    throw new ToolError(failure(reply));
+  }
+  const undo = undoOf(body.undo);
+  if (undo === null || typeof body.epoch !== "string" || !isRestoreBookmark(body.target)) {
+    if (undo !== null) sayUndo(base, opts, id, undo);
+    throw new ToolError(`unexpected answer to a household restore-to. ${UNKNOWN_OUTCOME(id)}`);
+  }
+  // The undo comes first, before anything that could fail or take long.
+  base.say(
+    `Restored the household ${row.name} (${shownId(row.id)}) to ${when}.`,
+    "Phones have been told the list is a new history: on its next sync each one drops its copy and pulls the restored list. Changes a phone made after that moment and had already sent are gone; changes it had not sent yet are kept and sent on top of the restored list.",
+  );
+  sayUndo(base, opts, id, undo);
+  base.say("", "Checking the restored list:");
+  try {
+    const code = await cmdCheck(ctx);
+    if (code !== 0) base.say("The restore happened, but the check found problems.");
+    return code;
+  } catch (error) {
+    if (!(error instanceof ToolError)) throw error;
+    base.say(
+      `The check could not be completed (${error.message}). The restore itself is done. Run  node scripts/admin.ts check --household ${shownId(id)}  again.`,
+    );
+    return 1;
+  }
+}
+
+/** The household's row from the households route (name and id for what is printed). */
+async function householdRow(base: Context, id: string): Promise<HouseholdRow> {
+  const listed = await base.client().post("/api/admin/households", {});
+  if (listed.status !== 200) throw new ToolError(failure(listed));
+  const row = householdsOf(listed.body).find((entry) => entry.id === id);
+  if (row === undefined) throw new ToolError(NO_SUCH_HOUSEHOLD);
+  return row;
+}
+
+async function cmdHouseholdNewEpoch(base: Context, args: string[], opts: Options): Promise<number> {
+  if (args.length > 0) {
+    throw new UsageError("household new-epoch takes no words, only --household <id> and --yes");
+  }
+  const ctx = await scoped(base, opts, true);
+  const id = ctx.client().householdId as string;
+  const row = await householdRow(base, id);
+  if (opts.yes !== true) {
+    base.say(
+      `household new-epoch would give the household ${row.name} (${shownId(row.id)}) a new epoch: on its next sync every phone of that household drops its copy of the list and fetches it afresh, keeping the changes it had not sent yet. The list itself is not changed. Nothing was changed.`,
+      "Run the same command again with --yes to go ahead.",
+    );
+    return 2;
+  }
+  const reply = await ctx.client().post("/api/admin/household/new-epoch", { confirm: id }, 0);
+  if (reply.status === 404 && reply.body.error === "not_found") {
+    throw new ToolError(
+      "This server is older than this tool and has no household new-epoch; deploy the current version first. Nothing was changed.",
+    );
+  }
+  if (reply.status === 409) {
+    throw new ToolError(
+      reply.body.error === "wipe_incomplete"
+        ? "an earlier wipe did not finish, so no epoch was given; nothing was changed"
+        : "the household is not ready (it is empty or an import is under way), so no epoch was given; nothing was changed",
+    );
+  }
+  if (reply.status !== 200) throw new ToolError(failure(reply));
+  if (typeof reply.body.epoch !== "string") {
+    throw new ToolError("unexpected answer to a household new-epoch");
+  }
+  base.say(
+    `The household ${row.name} (${shownId(row.id)}) has a new epoch: on its next sync every phone drops its copy and fetches the list afresh, keeping the changes it had not sent yet.`,
+  );
+  return 0;
+}
+
 // ---- main --------------------------------------------------------------------------------------
 
 class UsageError extends Error {}
@@ -1667,6 +2026,7 @@ interface Options {
   report?: string;
   "warm-up"?: string;
   household?: string;
+  bookmark?: string;
   yes?: boolean;
   help?: boolean;
 }
@@ -1731,6 +2091,7 @@ export async function main(
         report: { type: "string" },
         "warm-up": { type: "string" },
         household: { type: "string" },
+        bookmark: { type: "string" },
         yes: { type: "boolean" },
         help: { type: "boolean" },
       },
@@ -1756,6 +2117,12 @@ export async function main(
       err(`--household must be a household id, as listed by the households command.\n${USAGE}`);
       return 2;
     }
+  }
+
+  // Refused before anything is sent: --bookmark only means something to household restore-to.
+  if (opts.bookmark !== undefined && !(command === "household" && args[0] === "restore-to")) {
+    err(`--bookmark is only used by household restore-to.\n${USAGE}`);
+    return 2;
   }
 
   let client: Client | undefined;

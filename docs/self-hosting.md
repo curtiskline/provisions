@@ -513,6 +513,70 @@ that no longer exist are accepted and do nothing; a tap on a grid tile for an it
 exists is refused by the server ("itemId names no item") and the phone keeps a mark of it; a newly typed item
 is created. In effect, some unsent changes are kept and some have no effect. Do these when the phones have synced, and look at the list on the phones afterwards.
 
+### Put one household back to an earlier time
+
+Cloudflare keeps 30 days of history for every household's list. If a household deleted half its
+list an hour ago, you can put just that household back to how it was at a given time:
+
+```sh
+node scripts/admin.ts household restore-to 2026-12-24T14:00:00-07:00 --household <id>
+```
+
+Without `--yes` it only shows what would happen (the household, the time in UTC, how long ago that
+is) and exits with 2. Export that household first (`export --household <id>`), then run it again
+with `--yes`. The time must have an offset or `Z`: the tool will not guess a time zone. Use it
+instead of `restore` from an export file when the problem is recent (inside the 30 days) and you do
+not have a file from before it went wrong; use `restore` when the moment you want is older, or when
+you are moving a list to a new deployment. It is not available in local development.
+
+- It acts on ONE household's list and history and nothing else. Accounts, members, invitations,
+  sessions and connector keys are not touched, and no other household is.
+- Everything that household changed after that time is gone from the server.
+- The tool prints an UNDO line, the exact command that is meant to put back what the restore
+  removed, BEFORE it checks the list. Keep it. The server also writes a log line as soon as the
+  restore is scheduled (`"action":"household-restore-to"`, `"outcome":"scheduled"`, with the
+  household, the `target` and the `undo` bookmark), and another at the end. If the tool never
+  printed an undo line (the connection dropped, say), look for those lines in the Worker's logs
+  (`wrangler tail`, or the dashboard's logs).
+- Then it runs the usual integrity check for that household as its own request and prints the
+  summary. If that request fails, the restore is done: run `check --household <id>` again.
+- Do not run the command again after an unclear failure until you have looked at the list (and run
+  `check --household <id>`): a second run would take its undo point from the list as it is then.
+  Whether a second schedule replaces one that is still waiting has not been confirmed: look at the
+  list before relying on it.
+- `--bookmark <bookmark>` restores to a saved point instead of a time; that is how the undo line
+  works. A bookmark belongs to the household it was printed for: use only one that was printed for
+  the household you name.
+
+When the tool reports success, the household has been given a new epoch, so every phone is told the
+list is a new history. On its next sync a phone throws away its copy, keeps the changes it had not
+sent yet, pulls the restored list from the start and sends those changes on top of it. A change a
+phone made after the restore time and had already sent is gone from the phone too. A change it had
+not sent is applied only if it still makes sense on the restored list (see the paragraph above on
+unsent changes). Do it when people are not in the middle of shopping, and tell them.
+
+If the tool says a step failed, phones have NOT been told yet: until a household has a new epoch a
+phone that synced after the restore point still holds the old list and cursor. The message names
+the next commands: `check --household <id>` to look at the list, then
+
+```sh
+node scripts/admin.ts household new-epoch --household <id> --yes
+```
+
+which only gives the household a new epoch (the list is not changed): every phone of that household
+then fetches the list afresh and keeps its unsent changes. It is refused while the household is
+empty, mid-import or has an unfinished wipe. If the failed step was the restart, the restore may
+still be waiting for the object's next start; the UNDO command is expected to replace a waiting
+restore, but that is not confirmed, so look at the list afterwards.
+
+The accounts, members, invitations and connector keys live in a different database (D1).
+Cloudflare's D1 Time Travel can restore that database separately, but doing so also brings back
+members who were removed, invitations that were cancelled and connector keys that were revoked. After
+a D1 restore, end every session (`end-sessions <address>` for each person), remove again the members
+who should not be there (`member remove <address> --yes`), cancel again the invitations that should
+not exist (`invite cancel <address> --yes`) and revoke again the keys (`connector-key revoke
+<address>`; `connector-key list` shows which exist). `members` lists who is in the household now.
+
 Export before every upgrade. See [upgrading](upgrading.md).
 
 ## Costs and limits
