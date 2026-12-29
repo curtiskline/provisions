@@ -5,7 +5,7 @@
 //
 // Its RPC surface is reachable only through the Durable Object stub from Worker code:
 //   sync(request, now, bodyBytes)  serve one sync round (called by worker/sync.ts)
-//   adminStatus, adminInit, adminImportBegin, adminImportBatch, adminImportFinish, adminExportPage,
+//   adminStatus, adminCounts, adminInit, adminImportBegin, adminImportBatch, adminImportFinish, adminExportPage,
 //   adminCheckPage, adminRekey, adminScheduleRestore, adminRestart, adminWake, adminNewEpoch,
 //   destroy                        the admin routes (worker/admin.ts); they return a result
 //                                  object instead of throwing, so a refusal or a stored row that
@@ -72,6 +72,16 @@ export interface AdminStatus {
   hasData: boolean;
   /** A wipe was started and not finished: only begin-with-wipe is accepted. */
   wiping: boolean;
+}
+
+/** What `adminCounts` answers: numbers only. */
+export interface HouseholdCounts {
+  adds: number;
+  items: number;
+  stores: number;
+  purchases: number;
+  sequence: number;
+  bytes: number;
 }
 
 export type ImportBeginResult =
@@ -236,6 +246,27 @@ export class Household extends DurableObject<Env> {
         sequence: this.admin.sequence(),
         hasData: this.admin.hasData(),
         wiping: this.store.isWiping(),
+      }),
+      { error: "internal" },
+    );
+  }
+
+  /**
+   * Counts only, for the operator's pages: row counts of adds, items, stores and purchases, the
+   * sequence and the storage size. `COUNT(*)` never reads a row's content. An object that was never
+   * set up answers zeros, as `adminStatus` answers its empty state (its tables exist from wake).
+   */
+  adminCounts(): HouseholdCounts | { error: "unavailable" | "internal" } {
+    if (!this.usable()) return { error: "unavailable" };
+    return this.attempt<
+      HouseholdCounts | { error: "unavailable" | "internal" },
+      { error: "internal" }
+    >(
+      "counts",
+      () => ({
+        ...this.admin.rowCounts(),
+        sequence: this.admin.sequence(),
+        bytes: this.ctx.storage.sql.databaseSize,
       }),
       { error: "internal" },
     );

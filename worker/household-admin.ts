@@ -133,6 +133,17 @@ export class AdminSql {
     return this.all(`SELECT 1 AS x FROM ${name} WHERE id = ?`, id).length > 0;
   }
 
+  /** Row counts of the four tables the operator's pages report. Counts only: no row is read. */
+  rowCounts(): { adds: number; items: number; stores: number; purchases: number } {
+    const count = (query: string): number => this.all<{ n: number }>(query)[0]?.n ?? 0;
+    return {
+      adds: count("SELECT COUNT(*) AS n FROM adds"),
+      items: count("SELECT COUNT(*) AS n FROM items"),
+      stores: count("SELECT COUNT(*) AS n FROM stores"),
+      purchases: count("SELECT COUNT(*) AS n FROM purchases"),
+    };
+  }
+
   /** True when any household table holds a row. Constant statements, one row read each at most. */
   hasData(): boolean {
     return COUNTED_TABLES.some(

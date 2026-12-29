@@ -4,6 +4,7 @@
 //
 //   householdIdOfMember   a member row (the session check, and the connector's key resolution, which
 //                         reaches the household through the key holder's member row)
+//   householdIdOfRow      a `household` row just read from D1 (the admin pages' counts)
 //   existingHouseholdId   the admin tool's household parameter, checked against the `household` table
 //                         in D1 BEFORE any object is reached (`getByName` on an unknown name would
 //                         create an empty object)
@@ -25,6 +26,11 @@ export function householdIdOfMember(membership: Pick<Membership, "householdId">)
   return membership.householdId as HouseholdId;
 }
 
+/** The household a `household` row read from D1 names (the admin pages, which pass rows they just read). */
+export function householdIdOfRow(row: { id: string }): HouseholdId {
+  return row.id as HouseholdId;
+}
+
 /** The id as an id of a household that exists in D1, or null (malformed, or no such household). */
 export async function existingHouseholdId(
   db: D1Database,
@@ -34,9 +40,12 @@ export async function existingHouseholdId(
   return (await getHousehold(db, raw)) === null ? null : (raw as HouseholdId);
 }
 
+/** What `householdStub` needs of the environment. */
+export type HouseholdBinding = Pick<Env, "HOUSEHOLD">;
+
 export type HouseholdStub = DurableObjectStub<Household>;
 
 /** The household's object. The id's name is the object's name. */
-export function householdStub(env: Pick<Env, "HOUSEHOLD">, id: HouseholdId): HouseholdStub {
+export function householdStub(env: HouseholdBinding, id: HouseholdId): HouseholdStub {
   return env.HOUSEHOLD.getByName(id);
 }
