@@ -60,6 +60,15 @@ export async function settle(times = 4): Promise<void> {
   }
 }
 
+/**
+ * Settles until `ready` is true, for work whose length depends on the machine (a hundred writes
+ * reaching the disk double). A fixed number of turns passes on a fast machine and fails on a busy
+ * one; this waits as long as it takes, up to a generous limit, and the caller's assertion follows.
+ */
+export async function settleUntil(ready: () => boolean, turns = 400): Promise<void> {
+  for (let i = 0; i < turns && !ready(); i++) await settle(1);
+}
+
 export async function click(el: Element | null): Promise<void> {
   if (el === null) throw new Error("nothing to click");
   await act(async () => {

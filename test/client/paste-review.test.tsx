@@ -11,7 +11,7 @@ import {
   searchInput,
   tile,
 } from "./add-helpers.tsx";
-import { button, cleanupMounted, click, settle, text } from "./app-helpers.tsx";
+import { button, cleanupMounted, click, settleUntil, text } from "./app-helpers.tsx";
 
 beforeEach(() => {
   history.replaceState(null, "", "/add");
@@ -81,6 +81,7 @@ describe("the review sheet", () => {
     expect(flour?.itemId).not.toBe("");
     expect(commits).toHaveBeenCalledTimes(1);
 
+    await settleUntil(() => announced(m.el).includes("Added 4 items"));
     expect(dialogOf(m.el)).toBeNull();
     expect(announced(m.el)).toContain("Added 4 items");
     expect(tile(m.el, "Bread").getAttribute("aria-pressed")).toBe("true");
@@ -194,7 +195,8 @@ describe("the review sheet", () => {
     expect(text(dialogOf(m.el) as HTMLElement)).toContain("Only the first 100 lines are shown");
     await click(button(dialogOf(m.el) as HTMLElement, "Add 100 items"));
     expect(store.getQueue()).toHaveLength(100);
-    await settle(10); // F19: the announcement waits for the 100 operations to reach the disk
+    // F19: the announcement waits for the 100 operations to reach the disk, however long that takes.
+    await settleUntil(() => announced(m.el).includes("Added 100 items"));
     expect(announced(m.el)).toContain("Added 100 items");
   });
 
