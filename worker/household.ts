@@ -52,10 +52,13 @@ import {
 } from "./household-connector.ts";
 import {
   isBookmark,
+  isRefusal,
   isUnavailable,
+  messageOf,
   type PitrStorage,
   pitrOf,
   RESTART_REASON,
+  type Refusal,
   type RestoreTarget,
   type ScheduleAnswer,
 } from "./household-restore.ts";
@@ -503,28 +506,35 @@ export class Household extends DurableObject<Env> {
       bookmark =
         "bookmark" in target ? target.bookmark : await this.pitr.getBookmarkForTime(target.time);
     } catch (error) {
-      return { ok: false, error: this.scheduleFailure(error, "internal") };
+      return { ok: false, error: this.scheduleFailure(error, "internal", "before-history") };
     }
     try {
       const undo = await this.pitr.onNextSessionRestoreBookmark(bookmark);
       return { ok: true, target: bookmark, undo, instance: this.instanceId };
     } catch (error) {
-      return { ok: false, error: this.scheduleFailure(error, "unknown") };
+      return { ok: false, error: this.scheduleFailure(error, "unknown", "bookmark-refused") };
     }
   }
 
-  /** Logs the kind of failure only, and says whether it means "no recovery on this runtime". */
-  private scheduleFailure(error: unknown, otherwise: "internal" | "unknown") {
+  /**
+   * Logs the failure (its kind and the platform's message) and says what it means: "no recovery on
+   * this runtime", or the one refusal this call is known to give (see BEFORE_HISTORY_MESSAGE and
+   * BOOKMARK_REFUSED_MESSAGE), or else `otherwise`. The message is Cloudflare's own words about a
+   * storage call, cut to 300 characters; it holds nothing of the household's.
+   */
+  private scheduleFailure(error: unknown, otherwise: "internal" | "unknown", refusal: Refusal) {
     if (isUnavailable(error)) return "unavailable" as const;
+    const message = messageOf(error);
     console.error(
       JSON.stringify({
         event: "admin.error",
         household: this.householdId(),
         action: "restore-schedule",
         what: error instanceof Error ? error.name : "other",
+        ...(message === undefined ? {} : { message }),
       }),
     );
-    return otherwise;
+    return isRefusal(error, refusal) ? refusal : otherwise;
   }
 
   /** Restart this object so a scheduled restore happens. The caller expects this call to fail. */

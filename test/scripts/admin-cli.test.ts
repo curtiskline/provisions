@@ -3513,6 +3513,7 @@ describe("the household restore-to command", () => {
     expect(sent[0]?.query).toBe("?household=household");
     expect(result.out).toContain("Restored the household Home (household)");
     expect(result.out).toContain(undoLine);
+    expect(result.out).toMatch(/It carries --yes, so it runs at once when pasted/);
     expect(result.out.indexOf("UNDO:")).toBeLessThan(result.out.indexOf("Checked 12 rows"));
     expect(result.out).toContain("Checked 12 rows: no violations");
     // The check ran as its own request, scoped to the same household, after the restore.
@@ -3546,12 +3547,23 @@ describe("the household restore-to command", () => {
       { handler: restored() },
     );
     expect(quoted.out).toContain(`${undoLine} --url 'https://other.example.com'`);
+    // A single quote can sit in the host of an address that is otherwise accepted, so it is sent to.
     const odd = await run(
+      ["household", "restore-to", THEN, "--yes", "--url", "https://it's.example.com"],
+      { handler: restored() },
+    );
+    expect(odd.code).toBe(0);
+    expect(sentRestore(odd.calls)).toHaveLength(1);
+    expect(odd.out).toContain(undoLine);
+    expect(odd.out).toContain("(and add --url followed by your deployment's address");
+    expect(odd.out).not.toContain("--url '");
+    // A quote anywhere else is refused as a target before anything is sent.
+    const refused = await run(
       ["household", "restore-to", THEN, "--yes", "--url", "http://localhost/'x"],
       { handler: restored() },
     );
-    // (The odd address is refused as a target before anything is sent, so nothing is printed.)
-    expect(odd.out).not.toContain("--url 'http://localhost/'x'");
+    expect(refused.code).toBe(1);
+    expect(refused.calls).toEqual([]);
   });
 
   test("an undo of an unusual shape is still printed, quoted, with a note; an unprintable one is not invented", async () => {
@@ -3560,6 +3572,19 @@ describe("the household restore-to command", () => {
     });
     expect(result.out).toContain("--bookmark 'weird.undo_value$1'");
     expect(result.out).toMatch(/not in the usual shape/);
+    expect(result.out).toMatch(/this tool will refuse that command as written/);
+    expect(result.out).toMatch(/for use from Cloudflare's dashboard or API/);
+    expect(result.out).not.toContain("run exactly this");
+    // The tool does refuse it, as said.
+    const again = await run([
+      "household",
+      "restore-to",
+      "--bookmark",
+      "weird.undo_value$1",
+      "--yes",
+    ]);
+    expect(again.code).toBe(2);
+    expect(again.calls).toEqual([]);
     const spaced = await run(["household", "restore-to", THEN, "--yes"], {
       handler: restored({ undo: "has space'quote" }),
     });
@@ -3670,6 +3695,62 @@ describe("the household restore-to command", () => {
     expect(result.code).toBe(1);
     expect(result.err).toMatch(UNKNOWN);
     expect(result.err).not.toMatch(/nothing was changed/i);
+  });
+
+  test.each([
+    ["a step name of the wrong shape", { failed: "Not A Step!" }],
+    ["a step that is not a string", { failed: 7 }],
+    ["no step", { failed: undefined }],
+  ])(
+    "an incomplete answer with a usable undo but %s still prints the UNDO line before failing",
+    async (_name, extra) => {
+      const result = await run(["household", "restore-to", THEN, "--yes"], {
+        handler: server(incomplete("epoch", extra)),
+      });
+      expect(result.code).toBe(1);
+      expect(result.out).toContain("UNDO:");
+      expect(result.out).toContain(undoLine);
+      expect(result.err).toMatch(UNKNOWN);
+      expect(sentRestore(result.calls)).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    [
+      "before_history",
+      /before this household's restore history starts/,
+      /history can start a few minutes after it is made/,
+    ],
+    [
+      "bookmark_not_valid",
+      /Cloudflare refused that bookmark because it does not belong to this household/,
+      /a bookmark only works for the household it was printed for/,
+    ],
+  ])(
+    "the 409 %s refusal says nothing was changed, exits 1, is not retried and prints no undo",
+    async (error, first, second) => {
+      const result = await run(["household", "restore-to", THEN, "--yes"], {
+        handler: server({ status: 409, body: { error } }),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toMatch(first);
+      expect(result.err).toMatch(second);
+      expect(result.err).toMatch(/Nothing was changed/);
+      expect(result.err).not.toMatch(/WAITING|may or may not have happened/);
+      expect(result.all).not.toContain("UNDO:");
+      expect(sentRestore(result.calls)).toHaveLength(1);
+      expect(result.calls.some((c) => c.path === "/api/admin/check")).toBe(false);
+    },
+  );
+
+  test("a 409 the tool does not know (a newer server) is reported by its code, true and no more", async () => {
+    const result = await run(["household", "restore-to", THEN, "--yes"], {
+      handler: server({ status: 409, body: { error: "something_new" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("the server answered 409 (something_new)");
+    expect(result.err).not.toMatch(/WAITING|UNDO/);
+    expect(sentRestore(result.calls)).toHaveLength(1);
   });
 
   test("an answer of the wrong shape after a restore still shows the undo line", async () => {
@@ -3801,6 +3882,7 @@ describe("the household restore-to command", () => {
     expect(result.out).toContain("household restore-to <time> --yes");
     expect(result.out).toContain("household new-epoch --yes");
     expect(result.out).toMatch(/does not touch\s+accounts, members, invitations or connector keys/);
+    expect(result.out).toMatch(/carries --yes, so it runs at once when\s+pasted/);
     expect(result.out).toMatch(
       /household delete, household restore-to and household new-epoch work on one household/,
     );

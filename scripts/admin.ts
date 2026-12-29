@@ -183,7 +183,8 @@ FIRST (export --household <id>). It restores ONE household's list and history an
 accounts, members, invitations or connector keys, nor any other household. When the restore is done
 the household gets a new epoch (phones then drop their copy and pull the restored list on their next
 sync; changes a phone had not sent yet are kept and sent on top of it), the tool prints the exact
-command that UNDOES it (keep that line), then runs the check. It needs --yes (without it, it only
+command that UNDOES it (keep that line; it carries --yes, so it runs at once when pasted), then runs
+the check. It needs --yes (without it, it only
 shows what would happen). --bookmark restores to a saved point: a bookmark belongs to the household
 it was printed for, so use only one printed for this household. --household is optional when there
 is only one household.
@@ -1767,7 +1768,11 @@ const RESTORE_REFUSALS: Record<string, string> = {
 const undoOf = (value: unknown): string | null =>
   typeof value === "string" && /^[\x21-\x26\x28-\x7e]{1,200}$/.test(value) ? value : null;
 
-/** ` --url '<value>'` for a command this tool prints, or null when the value holds a single quote. */
+/**
+ * ` --url '<value>'` for a command this tool prints, or null when the value holds a single quote
+ * (it cannot be put inside single quotes). A single quote can only be in the host of an address that
+ * is otherwise accepted (https://it's.example.com), so this is reached.
+ */
 function urlFlag(opts: Options): string | null {
   if (opts.url === undefined) return "";
   return opts.url.includes("'") ? null : ` --url '${opts.url}'`;
@@ -1780,14 +1785,18 @@ function sayUndo(base: Context, opts: Options, id: string, undo: string): void {
   base.say(
     "",
     "==================================================================",
-    "UNDO: to put back what this restore removed, run exactly this:",
+    usual
+      ? "UNDO: to put back what this restore removed, run exactly this:"
+      : "UNDO: this is the command that would put back what this restore removed (see the note below):",
     `  node scripts/admin.ts household restore-to --bookmark ${usual ? undo : `'${undo}'`} --household ${id} --yes${flag ?? ""}`,
     ...(flag === null
       ? ["  (and add --url followed by your deployment's address, or set PROVISIONS_URL)"]
       : []),
     ...(usual
-      ? []
-      : ["  Note: this bookmark is not in the usual shape; it is printed as the server sent it."]),
+      ? ["It carries --yes, so it runs at once when pasted."]
+      : [
+          "  Note: this bookmark is not in the usual shape, and this tool will refuse that command as written. The bookmark is recorded here as the server sent it, for use from Cloudflare's dashboard or API.",
+        ]),
     "Keep this line. Cloudflare can undo it for 30 days.",
     "==================================================================",
   );
@@ -1930,6 +1939,20 @@ async function cmdHouseholdRestoreTo(
       "the household's object answered that it did not schedule the restore, so nothing was changed; try again, or look at the server's logs",
     );
   }
+  // Cloudflare's own refusals, answered by a newer server. Nothing was scheduled; not retried. (A
+  // server older than this tool answers these two cases as not_scheduled or schedule_unknown, which
+  // are handled above and below as before; a tool older than the server reaches the generic 409
+  // line "the server answered 409 (before_history)", which is true and says no more.)
+  if (reply.status === 409 && body.error === "before_history") {
+    throw new ToolError(
+      "that time is before this household's restore history starts. A new household's history can start a few minutes after it is made, so try a later time. Nothing was changed.",
+    );
+  }
+  if (reply.status === 409 && body.error === "bookmark_not_valid") {
+    throw new ToolError(
+      "Cloudflare refused that bookmark because it does not belong to this household (a bookmark only works for the household it was printed for). Nothing was changed.",
+    );
+  }
   if (reply.status === 500 && body.error === "schedule_unknown") {
     throw new ToolError(
       `The call that schedules the restore failed and its answer was lost: a restore may be WAITING for this household and would take effect the next time its object starts. No undo bookmark is known. ${UNKNOWN_OUTCOME(id)}`,
@@ -1943,6 +1966,8 @@ async function cmdHouseholdRestoreTo(
       sayIncomplete(base, opts, row, failed, undo);
       return 1;
     }
+    // A usable undo with a step the tool does not know: the restore was scheduled, so print the undo first.
+    if (undo !== null) sayUndo(base, opts, shownId(id), undo);
   }
   if (reply.status !== 200) {
     // Any other 5xx (a foreign body, not JSON, 502, 504, 524) says nothing about what happened.
