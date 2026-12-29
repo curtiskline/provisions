@@ -31,6 +31,7 @@ import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_ADMIN_FORM_BYTES } from "../shared/limits.ts";
 import { verifyAccessToken } from "./access.ts";
 import { type AdminPagesConfig, adminPagesConfig } from "./admin-config.ts";
+import { createHousehold, householdActions, newHouseholdForm } from "./admin-forms.ts";
 import { householdPage, households, overview, stylesheet } from "./admin-views.ts";
 import type { Env } from "./env.ts";
 import { type AppEnv, rawPathname } from "./session.ts";
@@ -102,7 +103,30 @@ export const ADMIN_PAGES: AdminRoute[] = [
   route("GET", "/admin/", {}, overview),
   route("GET", "/admin", {}, overview),
   route("GET", "/admin/households", {}, households),
+  // `new` is listed before `:id` so it is the form, not a household called "new".
+  route("GET", "/admin/households/new", {}, newHouseholdForm),
+  route("POST", "/admin/households/new", {}, createHousehold),
   route("GET", "/admin/households/:id", { id: isHouseholdId }, householdPage),
+  route("POST", "/admin/households/:id/invite", { id: isHouseholdId }, householdActions.invite),
+  route(
+    "POST",
+    "/admin/households/:id/cancel-invitation",
+    { id: isHouseholdId },
+    householdActions.cancelInvitation,
+  ),
+  route("POST", "/admin/households/:id/sign-out", { id: isHouseholdId }, householdActions.signOut),
+  route(
+    "POST",
+    "/admin/households/:id/revoke-key",
+    { id: isHouseholdId },
+    householdActions.revokeKey,
+  ),
+  route(
+    "POST",
+    "/admin/households/:id/remove-member",
+    { id: isHouseholdId },
+    householdActions.removeMember,
+  ),
   route("GET", "/admin/admin.css", {}, stylesheet),
 ];
 
@@ -124,8 +148,11 @@ function notFound(head = false): Response {
   return withHeaders(res, head);
 }
 
+const FAILED_TEXT =
+  "Something went wrong. If you were making a change, look at the Households page before trying again: part of it may have been done.";
+
 function failed(head: boolean): Response {
-  const res = new Response("Something went wrong", {
+  const res = new Response(FAILED_TEXT, {
     status: 500,
     headers: { "Content-Type": "text/plain; charset=utf-8" },
   });

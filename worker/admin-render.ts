@@ -87,7 +87,8 @@ export function notice(kind: "info" | "warning" | "error", html: Cell): string {
   return `<p class="notice ${kind}" role="${role}">${cellHtml(html)}</p>`;
 }
 
-export type Column = { label: string; numeric?: boolean };
+/** `wrap`: a cell of running text that may take two lines (the other cells never wrap). */
+export type Column = { label: string; numeric?: boolean; actions?: boolean; wrap?: boolean };
 
 /** A real table; `id` is a constant slug the caller passes (unique on the page). It has a caption, header cells with scope, and its own sideways-scrolling container. */
 export function table(id: string, caption: string, columns: Column[], rows: Cell[][]): string {
@@ -97,7 +98,14 @@ export function table(id: string, caption: string, columns: Column[], rows: Cell
   const body = rows
     .map((row) => {
       const cells = row.map((cell, i) => {
-        const cls = columns[i]?.numeric ? ' class="num"' : "";
+        const col = columns[i];
+        const cls = col?.numeric
+          ? ' class="num"'
+          : col?.actions
+            ? ' class="acts"'
+            : col?.wrap
+              ? ' class="wrap"'
+              : "";
         // The first cell names the row.
         return i === 0
           ? `<th scope="row">${cellHtml(cell)}</th>`
@@ -121,6 +129,66 @@ export function defs(items: [label: string, value: Cell][], className = "facts")
       .map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${cellHtml(value)}</dd></div>`)
       .join("") +
     "</dl>"
+  );
+}
+
+/** An attribute value or text with the characters a newline would lose in a value kept as it is. */
+const attr = (value: string): string => esc(value).replace(/\r/g, "&#13;").replace(/\n/g, "&#10;");
+
+export type PostFormOptions = {
+  /** A calm red button (Remove, Cancel, Revoke). */
+  danger?: boolean;
+  /** The filled main button of a confirmation. */
+  primary?: boolean;
+  /** The button's accessible name when the visible label alone does not say whom it acts on. */
+  ariaLabel?: string;
+  /** Visible fields built by `textInput` / `textArea`, placed before the button. */
+  fields?: string;
+};
+
+/**
+ * A form that POSTs to an admin path (never a query string, never an address: the caller builds
+ * `action` from an id that passed its check). Every hidden value and label is escaped; values are
+ * kept exactly, newlines included. The page has no script, so this is a plain submit.
+ */
+export function postForm(
+  action: string,
+  hidden: [name: string, value: string][],
+  buttonLabel: string,
+  opts: PostFormOptions = {},
+): string {
+  if (!/^\/admin\/[A-Za-z0-9_/-]+$/.test(action)) throw new Error("not an admin path");
+  const inputs = hidden
+    .map(([name, value]) => `<input type="hidden" name="${esc(name)}" value="${attr(value)}">`)
+    .join("");
+  const cls = `btn${opts.danger ? " danger" : ""}${opts.primary ? " primary" : ""}`;
+  const label = opts.ariaLabel === undefined ? "" : ` aria-label="${esc(opts.ariaLabel)}"`;
+  return (
+    `<form method="post" action="${action}">${inputs}${opts.fields ?? ""}` +
+    `<button type="submit" class="${cls}"${label}>${esc(buttonLabel)}</button></form>`
+  );
+}
+
+export type FieldOptions = { id: string; maxLength: number; required?: boolean };
+
+/** A one-line text field with its label. `id` is a constant the caller picks. */
+export function textInput(name: string, label: string, value: string, o: FieldOptions): string {
+  return (
+    `<div class="field"><label for="${o.id}">${esc(label)}</label>` +
+    `<input type="text" id="${o.id}" name="${esc(name)}" value="${attr(value)}" maxlength="${o.maxLength}" autocomplete="off"${o.required ? " required" : ""}></div>`
+  );
+}
+
+/** A multi-line field with its label. */
+export function textArea(
+  name: string,
+  label: string,
+  value: string,
+  o: FieldOptions & { rows?: number },
+): string {
+  return (
+    `<div class="field"><label for="${o.id}">${esc(label)}</label>` +
+    `<textarea id="${o.id}" name="${esc(name)}" rows="${o.rows ?? 6}" maxlength="${o.maxLength}"${o.required ? " required" : ""}>${esc(value)}</textarea></div>`
   );
 }
 
@@ -152,6 +220,7 @@ export const ADMIN_CSS = `:root {
   --border: #d6dcd5;
   --accent: #1f7a3f;
   --danger: #b3261e;
+  --accent-contrast: #ffffff;
   --urgent: #a84e00;
 }
 @media (prefers-color-scheme: dark) {
@@ -163,6 +232,7 @@ export const ADMIN_CSS = `:root {
     --border: #303832;
     --accent: #5fc27f;
     --danger: #ff8f86;
+    --accent-contrast: #07130b;
     --urgent: #f2b04a;
   }
 }
@@ -186,7 +256,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 .top nav a { color: var(--text); text-decoration: none; padding: 0.15rem 0; border-bottom: 2px solid transparent; }
 .top nav a[aria-current="page"] { border-bottom-color: var(--accent); font-weight: 600; }
 .who { color: var(--muted); font-size: 0.9rem; overflow-wrap: anywhere; }
-main { max-width: 64rem; margin: 0 auto; padding: 1rem; }
+main { max-width: 80rem; margin: 0 auto; padding: 1rem; }
 h1 { font-size: 1.5rem; margin: 0.5rem 0 1rem; overflow-wrap: anywhere; }
 h2 { font-size: 1.15rem; margin: 2rem 0 0.5rem; }
 p { margin: 0.5rem 0; }
@@ -209,9 +279,25 @@ table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
 /* The caption names the table for a screen reader; the heading above it already shows the same words. */
 caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 th, td { padding: 0.45rem 0.8rem; border-top: 1px solid var(--border); text-align: left; vertical-align: top; white-space: nowrap; }
-thead th { color: var(--muted); font-size: 0.85rem; font-weight: 600; border-top: 0; }
+thead th { color: var(--muted); font-size: 0.85rem; font-weight: 600; border-top: 0; white-space: normal; vertical-align: bottom; }
 /* The first cell (a name or an address) may wrap, but never letter by letter: the table scrolls sideways instead. */
-tbody th { font-weight: 600; white-space: normal; overflow-wrap: anywhere; min-width: 11rem; max-width: 24rem; }
+tbody th { font-weight: 600; white-space: normal; overflow-wrap: break-word; min-width: 11rem; max-width: 24rem; }
 .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.field { margin: 0.75rem 0; }
+label { display: block; font-weight: 600; margin-bottom: 0.25rem; }
+input[type="text"], textarea { width: 100%; max-width: 36rem; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.6rem; min-height: 44px; }
+.btn { font: inherit; min-height: 44px; padding: 0.35rem 0.9rem; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); font-weight: 600; }
+.btn.danger { color: var(--danger); border-color: var(--danger); }
+.btn.danger.primary { background: var(--danger); color: var(--background); }
+/* Row buttons sit side by side and are smaller than a page's main button; a touch screen gets full-height ones. */
+td.acts { white-space: nowrap; }
+td.wrap { white-space: normal; min-width: 10rem; }
+thead th.num { white-space: normal; }
+.acts .actions { display: flex; gap: 0.4rem; }
+.acts form { display: inline-block; margin: 0; }
+.acts .btn { min-height: 32px; padding: 0.15rem 0.6rem; font-size: 0.85rem; }
+@media (pointer: coarse) { .acts .btn { min-height: 44px; } }
+.row { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: center; margin: 1rem 0; }
 .pager { display: flex; gap: 1rem; align-items: center; margin: 1rem 0; }
 `;
