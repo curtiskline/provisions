@@ -38,8 +38,10 @@
 //                                                           invitations: [{ email, createdAt, expiresAt, listed? }] }
 //                                                         (`listed` only while the allow-list is non-empty)
 //   /api/admin/invite         { email }                -> { usable, listed, expiresAt, emailed, reason? } | 400 bad_request
-//                                                         | 409 limit (`listed` is false when a non-empty
-//                                                         allow-list does not name the address; `emailed` says
+//                                                         | 409 limit | 409 has_members (works only for a household
+//                                                         with NO members; its members invite from Settings, and
+//                                                         nothing is written or sent). `listed` is false when a
+//                                                         non-empty allow-list does not name the address; `emailed` says
 //                                                         whether the invitation email went out and, when not,
 //                                                         `reason` is void, no-site-address, sending-off, failed
 //                                                         or refused-name; the invitation exists either way)
@@ -474,6 +476,12 @@ scoped("/members", "members", async (c, _body, hid) => {
 scoped("/invite", "invite", async (c, body, hid) => {
   const email = addressOf(body);
   if (email === null) return badRequest(c);
+  // The operator's invitation is for getting the FIRST person into a household (for example after
+  // the owner's invitation expired). A household with members invites its own people from Settings.
+  if ((await listMembers(c.env.DB, hid)).length > 0) {
+    log("invite", { invited: 0, hasMembers: 1 }, hid);
+    return c.json({ error: "has_members" }, 409);
+  }
   const result = await inviteAsOperator(c.env.DB, hid, email);
   if (result.outcome !== "invited") {
     log("invite", { invited: 0 }, hid);
@@ -481,8 +489,8 @@ scoped("/invite", "invite", async (c, body, hid) => {
     if (result.outcome === "limit") return c.json({ error: "limit" }, 409);
     return c.json({ error: "no_household" }, 404);
   }
-  // The operator may be told: usable (a person can sign in with it) or void (the address is already
-  // a member, or already has a usable invitation the operator made), whether the allow-list would
+  // The operator may be told: usable (a person can sign in with it) or void (the address is a member
+  // of, or invited to, ANOTHER household, or already holds the operator's invitation), whether the allow-list would
   // stop them (a non-empty list that does not name the address), and whether the email went out.
   const usable = result.serverOnlyEmailToSend !== null;
   const listed = listPermits(c.env.ALLOWED_EMAILS, email);

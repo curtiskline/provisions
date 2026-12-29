@@ -451,6 +451,22 @@ export class SyncEngine {
     return this.chain;
   }
 
+  /** What a round's JSON 401 does: stop polling and wait for a sign-in. Local data is kept. */
+  private enterSignedOut(): void {
+    this.outcome = "signed-out";
+    this.clearPoll();
+    this.clearDebounce();
+  }
+
+  /**
+   * Another request of this session (Settings, Household) was answered with our own JSON 401: the
+   * same state a sync round's 401 leaves, so the app's "Sign in to sync" handling takes over.
+   */
+  noteSignedOut(): void {
+    this.enterSignedOut();
+    this.emit();
+  }
+
   /** After a successful sign-in: leave "signed-out" and sync at once. */
   resume(): Promise<void> {
     if (this.outcome === "signed-out") {
@@ -880,9 +896,7 @@ export class SyncEngine {
         case "server-problem":
           return this.fail("server-problem");
         case "signed-out":
-          this.outcome = "signed-out";
-          this.clearPoll();
-          this.clearDebounce();
+          this.enterSignedOut();
           return "stop";
         case "response":
           break;

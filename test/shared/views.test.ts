@@ -555,20 +555,33 @@ describe("performance", () => {
     gridView(input, UTC_TIME);
     searchView(input, UTC_TIME, "thing 1");
 
-    const t0 = performance.now();
-    const grid = gridView(input, UTC_TIME);
-    const t1 = performance.now();
-    const search = searchView(input, UTC_TIME, "thing 1");
-    const t2 = performance.now();
-    listView(input, UTC_TIME);
-    const t3 = performance.now();
+    // The best of three runs, so a busy machine cannot fail a budget that the code meets.
+    let grid: ReturnType<typeof gridView> = [];
+    let search: ReturnType<typeof searchView> = searchView(input, UTC_TIME, "");
+    const best = {
+      grid: Number.POSITIVE_INFINITY,
+      search: Number.POSITIVE_INFINITY,
+      list: Number.POSITIVE_INFINITY,
+    };
+    for (let run = 0; run < 3; run++) {
+      const t0 = performance.now();
+      grid = gridView(input, UTC_TIME);
+      const t1 = performance.now();
+      search = searchView(input, UTC_TIME, "thing 1");
+      const t2 = performance.now();
+      listView(input, UTC_TIME);
+      const t3 = performance.now();
+      best.grid = Math.min(best.grid, t1 - t0);
+      best.search = Math.min(best.search, t2 - t1);
+      best.list = Math.min(best.list, t3 - t2);
+    }
     console.log(
-      `grid ${(t1 - t0).toFixed(1)} ms, search ${(t2 - t1).toFixed(1)} ms, list ${(t3 - t2).toFixed(1)} ms`,
+      `grid ${best.grid.toFixed(1)} ms, search ${best.search.toFixed(1)} ms, list ${best.list.toFixed(1)} ms (best of 3)`,
     );
     expect(grid).toHaveLength(60);
     expect(search.results).toHaveLength(50);
-    expect(t1 - t0).toBeLessThan(50);
-    expect(t2 - t1).toBeLessThan(50);
-    expect(t3 - t2).toBeLessThan(50);
+    expect(best.grid).toBeLessThan(50);
+    expect(best.search).toBeLessThan(50);
+    expect(best.list).toBeLessThan(50);
   });
 });

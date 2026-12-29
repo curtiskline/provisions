@@ -31,11 +31,15 @@ const STRANGER = "stranger@example.com";
 const count = async (table: string) =>
   (await env.DB.prepare(`SELECT COUNT(*) AS n FROM "${table}"`).first<{ n: number }>())?.n;
 
-/** A household with a member (OWNER), one pending invitation (INVITED) and nobody else. */
-async function world() {
+/**
+ * A household with a member (OWNER), one pending invitation (INVITED) and nobody else. With
+ * `member: false` OWNER has not signed in: the household has no members, which is the only kind the
+ * operator's `invite` route works for.
+ */
+async function world(options: { member?: boolean } = {}) {
   const made = await createHousehold(env.DB, "Alder Family", [OWNER], "");
   if (made.outcome !== "created") throw new Error(made.outcome);
-  await becomeMemberWith(OWNER, NO_LIST);
+  if (options.member !== false) await becomeMemberWith(OWNER, NO_LIST);
   const invited = await inviteAsOperator(env.DB, made.id, INVITED);
   expect(invited.outcome).toBe("invited");
   plunk.calls = [];
@@ -95,7 +99,7 @@ describe("who is sent a code", () => {
   });
 
   test("the operator's invite gives an invited address a fresh allowance, after cancel and invite", async () => {
-    await world();
+    await world({ member: false });
     const site = { ...NO_LIST, APP_URL: "https://list.example.com" };
     for (let i = 0; i < 4; i++) await ask(INVITED);
     expect(plunk.calls).toHaveLength(3);
@@ -131,12 +135,25 @@ describe("who is sent a code", () => {
     ).toBe(0);
   });
 
-  test("an operator invite that comes out void leaves a member's counts alone", async () => {
-    await world();
+  test("an operator invite that comes out void leaves the address's counts alone", async () => {
+    // OWNER holds the operator's invitation (no member yet), so a second one comes out void.
+    await world({ member: false });
     for (let i = 0; i < 2; i++) await ask(OWNER);
     const before = await count("code_request");
     const res = await admin("/invite", { email: OWNER }, { env: NO_LIST });
     expect(await res.json()).toMatchObject({ usable: false });
+    expect(await count("code_request")).toBe(before);
+  });
+
+  test("the operator's invite into a household with members changes nothing, the counts included", async () => {
+    await world();
+    for (let i = 0; i < 2; i++) await ask(OWNER);
+    for (let i = 0; i < 4; i++) await ask(INVITED);
+    const before = await count("code_request");
+    for (const email of [OWNER, INVITED]) {
+      const res = await admin("/invite", { email }, { env: NO_LIST });
+      expect(res.status).toBe(409);
+    }
     expect(await count("code_request")).toBe(before);
   });
 

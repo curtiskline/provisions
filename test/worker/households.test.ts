@@ -779,25 +779,59 @@ describe("invite", () => {
     });
   });
 
-  test("deployment daily limit: the 100th is accepted, the 101st refused, for members and the operator alike", async () => {
+  test("deployment daily limit: the 100th member-made invitation is accepted, the 101st refused", async () => {
     await household();
     await addHousehold("h2");
     for (let i = 0; i < MAX_INVITES_PER_DEPLOYMENT_PER_DAY - 1; i++) {
       await addInvite({
         email: email(`z${i}`),
         household: "h2",
-        invitedBy: null,
+        invitedBy: "someone-in-h2",
         createdAt: NOW - 1000,
         cancelledAt: NOW - 500,
       });
     }
     expect((await inviteAsMember(db, "h1", email("hundredth"), "m0", NOW)).outcome).toBe("invited");
     expect(await inviteAsMember(db, "h1", email("over"), "m0", NOW)).toEqual({ outcome: "limit" });
-    expect(await inviteAsOperator(db, "h1", email("over"), NOW)).toEqual({ outcome: "limit" });
     expect(await count("invite", "email = ?1", email("over"))).toBe(0);
   });
 
-  test("an operator invitation ignores the household's limits and respects the deployment's", async () => {
+  test("the deployment's daily limit never blocks the operator, whatever members have used", async () => {
+    await household();
+    await addHousehold("h2");
+    for (let i = 0; i < MAX_INVITES_PER_DEPLOYMENT_PER_DAY; i++) {
+      await addInvite({
+        email: email(`full${i}`),
+        household: "h2",
+        invitedBy: "someone-in-h2",
+        createdAt: NOW - 1000,
+        cancelledAt: NOW - 500,
+      });
+    }
+    // Members are stopped; the operator is not.
+    expect(await inviteAsMember(db, "h1", email("member-over"), "m0", NOW)).toEqual({
+      outcome: "limit",
+    });
+    expect((await inviteAsOperator(db, "h1", email("operator-ok"), NOW)).outcome).toBe("invited");
+  });
+
+  test("operator-made invitations are not counted by the deployment's daily limit", async () => {
+    await household();
+    await addHousehold("h2");
+    for (let i = 0; i < MAX_INVITES_PER_DEPLOYMENT_PER_DAY + 20; i++) {
+      await addInvite({
+        email: email(`op${i}`),
+        household: "h2",
+        invitedBy: null,
+        createdAt: NOW - 1000,
+        cancelledAt: NOW - 500,
+      });
+    }
+    expect((await inviteAsMember(db, "h1", email("member-ok"), "m0", NOW)).outcome).toBe("invited");
+    expect((await inviteAsOperator(db, "h1", email("op-again"), NOW)).outcome).toBe("invited");
+  });
+
+  test("an operator invitation ignores the household's limits", async () => {
     await household();
     for (let i = 0; i < MAX_PENDING_INVITES_PER_HOUSEHOLD + 3; i++) {
       await addInvite({ email: email(`q${i}`), invitedBy: "m0", createdAt: NOW - 100 });
@@ -1416,6 +1450,25 @@ describe("removeMember", () => {
 // ---- Create a household -------------------------------------------------------------------------
 
 describe("createHousehold", () => {
+  test("the owner's invitation is made even when members have used the deployment's daily limit, and is not counted", async () => {
+    await addHousehold("h1");
+    await addMemberUser("m0", email("m0"), "h1", "owner");
+    for (let i = 0; i < MAX_INVITES_PER_DEPLOYMENT_PER_DAY; i++) {
+      await addInvite({
+        email: email(`used${i}`),
+        invitedBy: "m0",
+        createdAt: NOW - 1000,
+        cancelledAt: NOW - 500,
+      });
+    }
+    const made = await createHousehold(db, "Birch Family", [email("owner")], "", NOW);
+    expect(made).toMatchObject({ outcome: "created", toEmail: [email("owner")] });
+    expect(await count("invite", "email = ?1 AND invited_by IS NULL", email("owner"))).toBe(1);
+    expect(await count("invite", "invited_by IS NOT NULL")).toBe(
+      MAX_INVITES_PER_DEPLOYMENT_PER_DAY,
+    );
+  });
+
   test("the first household gets the id `household`; the second a random valid id; the marker exists after either", async () => {
     const first = await createHousehold(db, "Smith Family", [email(1), email(2)], "", NOW);
     expect(first).toEqual({

@@ -277,7 +277,17 @@ It prints the household's id and, for each address, whether the invitation email
 first address becomes the owner when they join. If an email could not be sent (see below), it says
 why, and you tell that person yourself: they open the site and sign in with the address.
 
-To invite one more person to a household:
+A household's own members invite people from Settings in the app (Household, then "Invite someone"),
+and its owner can also remove people and rename the household there. The operator's `invite` is for
+getting the first person into a household that has no members yet (for example after the owner's
+invitation expired); for a household with members it refuses and sends nothing.
+
+Members' invitations are limited: each household 10 a day, 10 waiting at once and 10 people in all,
+and the whole deployment 100 a day. The deployment's daily limit counts only invitations members
+made, so households inviting heavily can never stop the operator: `invite` and `household create`
+are not limited by it and do not count toward it. A member's invitation is also not emailed when
+more than 2 invitations members made for the same address (any household) were created in the last
+24 hours; the invitation itself is still made, and the app says the same words either way.
 
 ```sh
 node scripts/admin.ts invite <address> [--household <id>]
@@ -309,8 +319,9 @@ Removing a member:
 An invited person who has not signed in yet can be sent only 3 codes a day (a stranger who knows the
 address, or the person themselves using Safari and then the Home Screen app, can use them up). The
 fix is the operator's: `invite cancel <address> --yes` and then `invite <address> [--household <id>]`
-(or `household create`) forgets that address's code requests and gives a fresh allowance. It never
-does this for a member. The other way out is `ADMIN_SIGN_IN_CODES=on` and `sign-in-code <address>`.
+(or `household create`) forgets that address's code requests and gives a fresh allowance, but only in
+a household with no members yet; an invitation a member made from Settings never does it, so that
+person waits until the next day. It never does this for a member. The other way out is `ADMIN_SIGN_IN_CODES=on` and `sign-in-code <address>`.
 
 An address that the old `ALLOWED_EMAILS` (if the deployment still has one) does not name is not
 emailed: `invite` and `household create` say "not on ALLOWED_EMAILS" for it, because no code would

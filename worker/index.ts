@@ -2,6 +2,13 @@ import { Hono } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
 import { handleConnector } from "./connector.ts";
+import {
+  handleHouseholdCancel,
+  handleHouseholdInvite,
+  handleHouseholdRead,
+  handleHouseholdRemove,
+  handleHouseholdRename,
+} from "./household-routes.ts";
 import { getHousehold } from "./households.ts";
 import {
   type AppEnv,
@@ -114,6 +121,14 @@ app.get("/api/session", async (c) => {
 // One sync round: the phone pushes its queued operations and pulls changed rows.
 app.post("/api/sync", handleSync);
 
+// What a household's own members do from Settings. The household is always the caller's (from their
+// member row); see household-routes.ts.
+app.get("/api/household", handleHouseholdRead);
+app.post("/api/household/invite", handleHouseholdInvite);
+app.post("/api/household/invite/cancel", handleHouseholdCancel);
+app.post("/api/household/member/remove", handleHouseholdRemove);
+app.post("/api/household/rename", handleHouseholdRename);
+
 app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
 
 /**
@@ -121,7 +136,7 @@ app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
  * carrying the URL, the query string or anything else the client chose.
  */
 export function routeLabel(rawPath: string): string {
-  const match = /^\/api\/(sync|session|auth|admin|mcp|health)(?:\/|$)/.exec(rawPath);
+  const match = /^\/api\/(sync|session|household|auth|admin|mcp|health)(?:\/|$)/.exec(rawPath);
   return match?.[1] ?? "other";
 }
 

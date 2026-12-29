@@ -22,9 +22,28 @@ import { deliver, escapeHtml, type MailEnv } from "./send.ts";
 
 export type InvitationEnv = MailEnv & { APP_URL?: string; ALLOWED_EMAILS?: string };
 
+/**
+ * Pass for an invitation a MEMBER made (never the operator's): the per-address limit on EMAIL is
+ * applied. A row is member-made when its `invited_by` is not NULL; the operator's rows have NULL.
+ */
+export interface MemberMade {
+  db: D1Database;
+  now?: number;
+}
+
+/** A member-made invitation is emailed only while no more than this many were made for the address in 24 hours (the new one counted). */
+export const MAX_MEMBER_INVITE_EMAILS_PER_ADDRESS_PER_DAY = 2;
+
 /** What happened to one invitation's email. Only `sent` means a message went out. */
 export type InvitationOutcome =
-  "sent" | "void" | "no-site-address" | "sending-off" | "failed" | "refused-name" | "not-listed";
+  | "sent"
+  | "void"
+  | "no-site-address"
+  | "sending-off"
+  | "failed"
+  | "refused-name"
+  | "not-listed"
+  | "address-limit";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -142,16 +161,39 @@ export async function emailInvitation(
   householdId: string,
   invite: InviteEmail | null,
   ttlMs: number | null = INVITE_TTL_MS,
+  memberMade?: MemberMade,
 ): Promise<InvitationOutcome> {
-  const outcome = await decide(env, invite, ttlMs);
+  const outcome = await decide(env, invite, ttlMs, memberMade);
   log(householdId, outcome);
   return outcome;
+}
+
+/**
+ * True when more than MAX_MEMBER_INVITE_EMAILS_PER_ADDRESS_PER_DAY member-made invitation rows exist
+ * for the address (case-insensitive, any household, cancelled and void rows included) from the last
+ * 24 hours. The row for this invitation is already written, so it is counted. A lookup that fails
+ * counts as over: nothing is emailed that cannot be counted.
+ */
+async function overAddressLimit(memberMade: MemberMade, address: string): Promise<boolean> {
+  try {
+    const row = await memberMade.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM "invite"
+          WHERE lower("email") = ?1 AND "invited_by" IS NOT NULL AND "created_at" > ?2`,
+      )
+      .bind(address, (memberMade.now ?? Date.now()) - DAY_MS)
+      .first<{ n: number }>();
+    return (row?.n ?? 0) > MAX_MEMBER_INVITE_EMAILS_PER_ADDRESS_PER_DAY;
+  } catch {
+    return true;
+  }
 }
 
 async function decide(
   env: InvitationEnv,
   invite: InviteEmail | null,
   ttlMs: number | null,
+  memberMade: MemberMade | undefined,
 ): Promise<InvitationOutcome> {
   if (invite === null) return "void";
   const address = normalizeAddress(invite.address);
@@ -169,6 +211,9 @@ async function decide(
   if (url === null) return "no-site-address";
   const built = buildInvitation(invite, url, (env.APP_NAME ?? "").trim() || "Provisions", ttlMs);
   if (built === null) return "refused-name";
+  if (memberMade !== undefined && (await overAddressLimit(memberMade, address))) {
+    return "address-limit";
+  }
   const from = env.EMAIL_FROM?.trim();
   const result = await deliver(
     env,

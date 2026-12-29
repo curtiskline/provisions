@@ -515,8 +515,10 @@ describe("an address that is not on a non-empty allow-list", () => {
   });
 
   test("invite answers whether the list would stop the person; a void invitation is not an error", async () => {
+    // The operator's invite works only for a household with no members, so the owner has not signed
+    // in yet: the address holds the operator's invitation from `createHousehold`, which makes a
+    // second one void.
     await createHousehold(env.DB, "Maple Family", ["owner@example.com"], "");
-    await becomeMemberWith("owner@example.com", NO_LIST);
     const list = { ALLOWED_EMAILS: "owner@example.com" };
     const blocked = await admin("/invite", { email: "guest@example.com" }, { env: list });
     expect(await blocked.json()).toMatchObject({ usable: true, listed: false });
@@ -703,8 +705,8 @@ describe("the new admin routes", () => {
   });
 
   test("members and invite: usable, then void for a known address, and no email is sent", async () => {
+    // No member yet (the operator's invite works only then); the owner's own invitation is usable.
     await createHousehold(env.DB, "Maple Family", ["owner@example.com"], "");
-    await becomeMemberWith("owner@example.com", NO_LIST);
     const usable = await admin("/invite", { email: "guest@example.com" }, { env: NO_LIST });
     expect(usable.status).toBe(200);
     expect(await usable.json()).toMatchObject({ usable: true });
@@ -720,11 +722,12 @@ describe("the new admin routes", () => {
       members: { email: string; role: string }[];
       invitations: { email: string }[];
     };
-    expect(members.members).toMatchObject([{ email: "owner@example.com", role: "owner" }]);
+    expect(members.members).toEqual([]);
     // Void invitations are listed like any other (an inviter cannot tell a known address from a new one).
     expect(members.invitations.map((i) => i.email).sort()).toEqual([
       "guest@example.com",
       "guest@example.com",
+      "owner@example.com",
       "owner@example.com",
     ]);
   });
