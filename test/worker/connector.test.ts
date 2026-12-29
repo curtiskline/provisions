@@ -15,7 +15,7 @@ import { authenticateKey, hashKey } from "../../worker/connector-keys.ts";
 import { type AddResult as Reported, settleResults } from "../../worker/household-connector.ts";
 import app from "../../worker/index.ts";
 import { op } from "../shared/op-helpers.ts";
-import { admin, adminJson, becomeMember, runCheck, TOKEN } from "./admin-helpers.ts";
+import { admin, adminJson, becomeMember, memberKey, runCheck, TOKEN } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -33,7 +33,7 @@ const plunk = installFakePlunk();
 resetDatabase();
 resetHousehold();
 beforeEach(async () => {
-  await env.DB.prepare('DELETE FROM "connector_key"').run();
+  await env.DB.prepare('DELETE FROM "connector_user_key"').run();
 });
 
 const MCP = `${ORIGIN}/api/mcp`;
@@ -62,8 +62,7 @@ function workerFetch(
 async function makeKey(email = LISTED): Promise<string> {
   // A key is only made for a member, so the address signs in first (as a person would).
   await becomeMember(email);
-  const { key } = await adminJson<{ key: string }>("/connector-key/create", { email });
-  return key;
+  return memberKey(email);
 }
 
 async function connect(
@@ -283,45 +282,47 @@ describe("who may call /api/mcp", () => {
 // ---- keys --------------------------------------------------------------------------------------
 
 describe("connector keys", () => {
-  test("create makes a key of the right shape and stores only its hash", async () => {
+  test("a key has the right shape and only its hash is stored", async () => {
     await becomeMember();
-    const res = await admin("/connector-key/create", { email: ` ${LISTED.toUpperCase()} ` });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { key: string; email: string; replaced: boolean };
-    expect(body.key).toMatch(KEY_PATTERN);
-    expect(body).toMatchObject({ email: LISTED, replaced: false });
-    const rows = (await env.DB.prepare('SELECT * FROM "connector_key"').all()).results;
+    const key = await memberKey();
+    expect(key).toMatch(KEY_PATTERN);
+    const rows = (await env.DB.prepare('SELECT * FROM "connector_user_key"').all()).results;
     expect(rows).toHaveLength(1);
-    expect(JSON.stringify(rows)).not.toContain(body.key);
-    expect(rows[0]).toMatchObject({
-      email: LISTED,
-      key_hash: await hashKey(body.key),
-      last_used_at: null,
-    });
+    expect(JSON.stringify(rows)).not.toContain(key);
+    expect(rows[0]).toMatchObject({ key_hash: await hashKey(key), last_used_at: null });
+    // Nothing goes into the old table any more.
+    expect((await env.DB.prepare('SELECT * FROM "connector_key"').all()).results).toEqual([]);
   });
 
-  test("creating again replaces the key: the old one stops working at once", async () => {
+  test("making another replaces the key: the old one stops working at once", async () => {
     const first = await makeKey();
-    const res = await admin("/connector-key/create", { email: LISTED });
-    const second = (await res.json()) as { key: string; replaced: boolean };
-    expect(second.replaced).toBe(true);
-    expect(second.key).not.toBe(first);
+    const second = await memberKey();
+    expect(second).not.toBe(first);
     expect((await rpc({ authorization: `Bearer ${first}` })).status).toBe(401);
-    expect((await rpc({ authorization: `Bearer ${second.key}` })).status).toBe(200);
+    expect((await rpc({ authorization: `Bearer ${second}` })).status).toBe(200);
     expect(
-      (await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_key"').first<{ n: number }>())?.n,
+      (
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_user_key"').first<{
+          n: number;
+        }>()
+      )?.n,
     ).toBe(1);
   });
 
-  test("an address that is not on the allow-list gets no key; a bad body is a 400", async () => {
-    const res = await admin("/connector-key/create", { email: "stranger@example.com" });
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: "not_listed" });
+  test("the operator cannot make a key: the create route answers like an unknown route", async () => {
+    await becomeMember();
+    const gone = await admin("/connector-key/create", { email: LISTED });
+    const unknown = await admin("/connector-key/frobnicate", { email: LISTED });
+    expect(gone.status).toBe(404);
+    expect(gone.status).toBe(unknown.status);
+    expect(await gone.text()).toBe(await unknown.text());
     expect(
-      (await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_key"').first<{ n: number }>())?.n,
+      (
+        await env.DB.prepare('SELECT COUNT(*) AS n FROM "connector_user_key"').first<{
+          n: number;
+        }>()
+      )?.n,
     ).toBe(0);
-    expect((await admin("/connector-key/create", {})).status).toBe(400);
-    expect((await admin("/connector-key/create", { email: "nope" })).status).toBe(400);
     expect((await admin("/connector-key/revoke", {})).status).toBe(400);
   });
 
@@ -334,7 +335,9 @@ describe("connector keys", () => {
     const text = JSON.stringify(listed);
     expect(text).not.toContain(key);
     expect(text).not.toContain(await hashKey(key));
-    expect(await adminJson("/connector-key/revoke", { email: LISTED.toUpperCase() })).toEqual({
+    expect(
+      await adminJson("/connector-key/revoke", { email: ` ${LISTED.toUpperCase()} ` }),
+    ).toEqual({
       revoked: true,
     });
     expect(await adminJson("/connector-key/revoke", { email: LISTED })).toEqual({ revoked: false });
@@ -348,20 +351,22 @@ describe("connector keys", () => {
     const asHeaders = (value: string) => new Headers({ authorization: value });
     const lastUsed = async () =>
       (
-        await env.DB.prepare('SELECT last_used_at AS t FROM "connector_key"').first<{
+        await env.DB.prepare('SELECT last_used_at AS t FROM "connector_user_key"').first<{
           t: number | null;
         }>()
       )?.t;
     const t0 = 1_800_000_000_000;
     expect(await lastUsed()).toBeNull();
-    expect((await authenticateKey(env.DB, LISTED, asHeaders(header), t0))?.email).toBe(LISTED);
+    expect((await authenticateKey(env.DB, LISTED, asHeaders(header), t0))?.userId).toEqual(
+      expect.any(String),
+    );
     expect(await lastUsed()).toBe(t0);
     await authenticateKey(env.DB, LISTED, asHeaders(header), t0 + LAST_USED_INTERVAL_MS - 1);
     expect(await lastUsed()).toBe(t0);
     await authenticateKey(env.DB, LISTED, asHeaders(header), t0 + LAST_USED_INTERVAL_MS);
     expect(await lastUsed()).toBe(t0 + LAST_USED_INTERVAL_MS);
     // The whole path sets it too, from the Worker's own clock.
-    await env.DB.prepare('UPDATE "connector_key" SET last_used_at = NULL').run();
+    await env.DB.prepare('UPDATE "connector_user_key" SET last_used_at = NULL').run();
     const before = Date.now();
     expect((await rpc({ authorization: header })).status).toBe(200);
     expect(await lastUsed()).toBeGreaterThanOrEqual(before);

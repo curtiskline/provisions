@@ -83,9 +83,12 @@
 //                                                         nor invited). Only while ADMIN_SIGN_IN_CODES is
 //                                                         exactly `on`; otherwise it answers exactly as an
 //                                                         unknown admin route does.
-//   /api/admin/connector-key/create  { email }         -> { key, email, replaced } | 403 not_listed (not a member)
-//   /api/admin/connector-key/list    {}                -> { keys: [{ email, createdAt, lastUsedAt }] }
-//   /api/admin/connector-key/revoke  { email }         -> { revoked }
+//   /api/admin/connector-key/list    {}                -> { keys: [{ email, createdAt, lastUsedAt }] }  (this household's members)
+//   /api/admin/connector-key/revoke  { email }         -> { revoked }  (the member of this household with that address)
+//
+// There is no way for the operator to make a connector key: each member makes their own in Settings
+// (see worker/household-routes.ts), so the operator cannot obtain a working key for someone else's
+// list. `/connector-key/create` is not a route and answers like any unknown one.
 //
 // A call the household object could not complete (a stored row it cannot read) answers 500
 // { error: "internal" }; the object logs one line naming the action and the kind of row.
@@ -99,7 +102,7 @@ import { FIRST_HOUSEHOLD_ID, isHouseholdId, normalizeAddress } from "../shared/h
 import { MAX_REQUEST_BYTES, MIN_ADMIN_TOKEN_LENGTH } from "../shared/limits.ts";
 import { listPermits, normalizeEmail, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
-import { createKey, listKeys, revokeKey } from "./connector-keys.ts";
+import { listHouseholdKeys, revokeKeyOfMember } from "./connector-keys.ts";
 import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
 import type { Env } from "./env.ts";
 import { type CheckCursor, isCheckCursor, isExportCursor } from "./household-admin.ts";
@@ -125,7 +128,7 @@ import {
   resetCodeAllowance,
   rollBackNewHousehold,
 } from "./households.ts";
-import { authMembership, membershipOfAddress } from "./membership.ts";
+import { authMembership } from "./membership.ts";
 import { type AppEnv, authConfigured, authFor, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
 
@@ -396,39 +399,18 @@ route(
   (env) => env.ADMIN_SIGN_IN_CODES === "on",
 );
 
-route("/connector-key/create", "connector-key-create", async (c, body) => {
-  const email = addressOf(body);
-  if (email === null) return badRequest(c);
-  // A key is only made for an address that could use it: permitted by the list and the address of a
-  // member (after the first-household step), not merely listed.
-  if (
-    !listPermits(c.env.ALLOWED_EMAILS, email) ||
-    (await membershipOfAddress(c.env.DB, c.env.ALLOWED_EMAILS, email)) === null
-  ) {
-    log("connector-key-create", { created: 0 });
-    return c.json({ error: "not_listed" }, 403);
-  }
-  const made = await createKey(c.env.DB, email);
-  if (made === null) {
-    // The member was removed between the check above and the write.
-    log("connector-key-create", { created: 0 });
-    return c.json({ error: "not_listed" }, 403);
-  }
-  log("connector-key-create", { created: 1, replaced: made.replaced ? 1 : 0 });
-  return c.json({ key: made.key, email, replaced: made.replaced });
-});
-
-route("/connector-key/list", "connector-key-list", async (c) => {
-  const keys = await listKeys(c.env.DB);
-  log("connector-key-list", { keys: keys.length });
+scoped("/connector-key/list", "connector-key-list", async (c, _body, hid) => {
+  const keys = await listHouseholdKeys(c.env.DB, hid);
+  log("connector-key-list", { keys: keys.length }, hid);
   return c.json({ keys });
 });
 
-route("/connector-key/revoke", "connector-key-revoke", async (c, body) => {
+scoped("/connector-key/revoke", "connector-key-revoke", async (c, body, hid) => {
   const email = addressOf(body);
   if (email === null) return badRequest(c);
-  const revoked = await revokeKey(c.env.DB, email);
-  log("connector-key-revoke", { revoked: revoked ? 1 : 0 });
+  // Only a member of THIS household: the same address in another household's scope changes nothing.
+  const revoked = await revokeKeyOfMember(c.env.DB, hid, email);
+  log("connector-key-revoke", { revoked: revoked ? 1 : 0 }, hid);
   return c.json({ revoked });
 });
 

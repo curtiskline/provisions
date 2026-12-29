@@ -11,11 +11,12 @@
 // session controller, so the list, the unsent changes and the sync engine are left exactly as they were.
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useServices } from "../app-context.tsx";
-import { CODE_LENGTH, type SendCodeResult, type VerifyCodeResult } from "../auth/client.ts";
+import { CODE_LENGTH } from "../auth/client.ts";
 import type { HouseholdView } from "../auth/household.ts";
 import { MESSAGES } from "../screens/SignInScreen.tsx";
 import { Button } from "../ui/Button.tsx";
 import { TextField } from "../ui/TextField.tsx";
+import { ConfirmCodeForm, codeMessage } from "./ConfirmCodeForm.tsx";
 import {
   checkHouseholdName,
   INVITE_LIMIT,
@@ -44,19 +45,6 @@ type Step =
   | { kind: "code"; email: string };
 
 const bdi = (text: string) => <bdi>{text}</bdi>;
-
-function codeMessage(result: Exclude<SendCodeResult | VerifyCodeResult, "sent" | "ok">): string {
-  switch (result) {
-    case "invalid-code":
-      return MESSAGES.badCode;
-    case "rate-limited":
-      return MESSAGES.tooMany;
-    case "offline":
-      return MESSAGES.offline;
-    default:
-      return MESSAGES.problem;
-  }
-}
 
 export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; backRef: BackRef }) {
   const { household: api, auth, session } = useServices();
@@ -477,42 +465,19 @@ export function HouseholdSettings({ onBack, backRef }: { onBack: () => void; bac
                   </div>
                 </div>
               ) : step.kind === "code" && step.email === member.email ? (
-                <form
+                <ConfirmCodeForm
+                  intro={
+                    <>To remove someone, confirm it's you. We'll email a code to {bdi(view.you)}.</>
+                  }
+                  submitLabel="Confirm and remove"
+                  code={code}
+                  error={codeError}
+                  busy={busy}
+                  onCode={setCode}
                   onSubmit={(event) => confirmWithCode(event, member.email)}
-                  noValidate
-                  className="flex flex-col gap-3 rounded-xl border border-danger p-3"
-                >
-                  <p className="break-words">
-                    To remove someone, confirm it's you. We'll email a code to {bdi(view.you)}.
-                  </p>
-                  <TextField
-                    label="Code"
-                    name="code"
-                    autoComplete="one-time-code"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    maxLength={CODE_LENGTH}
-                    value={code}
-                    error={codeError}
-                    autoFocus
-                    onChange={(event) => setCode(event.target.value.replace(/\D/g, ""))}
-                  />
-                  <div className="flex gap-2">
-                    <Button
-                      variant="secondary"
-                      className="flex-1"
-                      onClick={() => closeStep(`remove:${member.email}`)}
-                    >
-                      Cancel
-                    </Button>
-                    <Button type="submit" className="flex-[2]" loading={busy}>
-                      Confirm and remove
-                    </Button>
-                  </div>
-                  <Button variant="quiet" disabled={busy} onClick={() => void exclusive(sendCode)}>
-                    Send a new code
-                  </Button>
-                </form>
+                  onCancel={() => closeStep(`remove:${member.email}`)}
+                  onResend={() => void exclusive(sendCode)}
+                />
               ) : (
                 <div className="flex flex-col gap-3 rounded-xl border border-border p-3">
                   <div className="min-w-0">

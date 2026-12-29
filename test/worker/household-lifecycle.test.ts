@@ -9,7 +9,7 @@ import { FIRST_HOUSEHOLD_ID } from "../../shared/household-rules.ts";
 import { MAX_CREATE_ADDRESSES } from "../../worker/admin.ts";
 import { inviteAsOperator } from "../../worker/households.ts";
 import { op } from "../shared/op-helpers.ts";
-import { admin, becomeMemberWith } from "./admin-helpers.ts";
+import { admin, becomeMemberWith, memberKey } from "./admin-helpers.ts";
 import {
   call,
   installFakePlunk,
@@ -320,8 +320,7 @@ const NOW = Date.now();
 async function populated(name: string, owner: string, item: string): Promise<Household> {
   const { body } = await create(name, [owner]);
   const cookie = await becomeMemberWith(owner, NO_LIST);
-  const key = await admin("/connector-key/create", { email: owner }, { env: NO_LIST as never });
-  expect(key.status).toBe(200);
+  await memberKey(owner);
   const state = await env.HOUSEHOLD.getByName(body.id).adminStatus();
   if ("error" in state) throw new Error(state.error);
   const pushed = await call("/api/sync", {
@@ -353,7 +352,11 @@ async function rowsOf(household: Household): Promise<string> {
       'SELECT s.* FROM "session" s JOIN "user" u ON u."id" = s."userId" WHERE lower(u."email") = ?1',
       owner,
     ),
-    key: await q('SELECT * FROM "connector_key" WHERE "email" = ?1', owner),
+    key: await q(
+      `SELECT k.* FROM "connector_user_key" k JOIN "user" u ON u."id" = k."user_id"
+        WHERE lower(u."email") = ?1`,
+      owner,
+    ),
   });
 }
 
@@ -396,7 +399,9 @@ describe("household delete", () => {
     expect(await count("user", `WHERE lower("email") = '${OWNER}'`)).toBe(0);
     expect(await count("user")).toBe(1);
     expect(await count("account", `WHERE "userId" NOT IN (SELECT "id" FROM "user")`)).toBe(0);
-    expect(await count("connector_key", `WHERE "email" = '${OWNER}'`)).toBe(0);
+    // Only the other household's key is left, in either table.
+    expect(await count("connector_user_key")).toBe(1);
+    expect(await count("connector_key")).toBe(0);
     const stale = await call("/api/session", { cookie: a.cookie, env: NO_LIST as never });
     expect(stale.status).toBe(401);
     // The other household: every row, and its object, as they were.

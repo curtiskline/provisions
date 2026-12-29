@@ -5,7 +5,7 @@ to the list", and the items turn up on your phones with the rest of the list.
 
 This is optional. Nothing changes for you until you make a key (below). It works through a
 "custom connector": a web address in your own deployment that Claude's servers call, using a key
-that only you have.
+that only you have. Each member makes their own key, in the app.
 
 Placeholders are in `<angle brackets>`. Never paste a real key into a file in this repository, a
 commit or an issue.
@@ -49,32 +49,22 @@ with Claude. That means:
 
 If you would rather Claude never saw your list, do not make a key.
 
-The list is shared by the household, so a key reads and adds to the whole list, whoever's address it
-is made for.
+The list is shared by the household, so a key reads and adds to the whole list, whoever made it.
 
 ## Setting it up
 
-You need the admin tool working (see [using the admin tool](self-hosting.md#using-the-admin-tool))
-and a Claude account where you can add a custom connector. Whether you can, and where, depends on
-your Claude plan and app; see Claude's own help pages.
+You need to be signed in to the app, and a Claude account where you can add a custom connector.
+Whether you can, and where, depends on your Claude plan and app; see Claude's own help pages.
 
-1. Make a key for a member (an address that has signed in; it must also be on `ALLOWED_EMAILS` while that list is set):
-
-   ```sh
-   node scripts/admin.ts connector-key create <address>
-   ```
-
-   It prints the key once, the connector address (`https://<your-address>/api/mcp`) and the steps
-   below. The key is shown only this one time, and the server keeps only a scrambled copy that
-   cannot be turned back into it. Copy it somewhere private now, such as a password manager. If you
-   lose it, make another (the old one stops working).
-
-   The tool needs your deployment's address: pass `--url https://<your-address>` or set
-   `PROVISIONS_URL` once (the same address the app is at, see
-   [using the admin tool](self-hosting.md#using-the-admin-tool)).
-
+1. In the app, open Settings, then Connect Claude, and tap "Create key". If you have not signed in
+   within the last 24 hours, the app asks for a code it emails to you first, signs you in again in
+   place and carries on; your list and anything not yet sent are left as they are. The key is shown
+   once, with a Copy button and the connector address (`https://<your-address>/api/mcp`). It cannot
+   be shown again, and the server keeps only a scrambled copy that cannot be turned back into it.
+   Copy it somewhere private now, such as a password manager. If you lose it, make another (the
+   old one stops working). You can make at most five keys a day.
 2. In Claude, open Settings, then Connectors, and add a custom connector.
-3. For the address, paste `https://<your-address>/api/mcp`.
+3. For the address, paste the connector address from the app.
 4. For the sign-in method, choose "API key" and paste the key. If Claude asks how to send it,
    choose the Authorization header.
 
@@ -82,9 +72,8 @@ The key is accepted with or without the word `Bearer` in front of it, and also a
 header. The exact words on Claude's screens may differ from these, and they change over time. What
 matters is the address and the key.
 
-Each person adds the connector to their own Claude account, with a key of their own: run
-`connector-key create` once for each address. There is one key per address, and making a second one
-replaces the first.
+Each person adds the connector to their own Claude account, with a key of their own, made by them
+in Settings. There is one key per member, and making a second one replaces the first.
 
 ## Trying it
 
@@ -111,30 +100,28 @@ Open the app on a phone. The new lines arrive within a few seconds.
 
 ## Taking a key away
 
-To see who has a key and when it was last used:
+In Settings, Connect Claude shows whether you have a key, when it was made and when it was last
+used (a day, updated at most once an hour). "Revoke" stops it working at once. "Replace key" makes
+a new key and the old one stops working the moment the new one exists (do this if the key may have
+been pasted somewhere it should not have been); then put the new key in Claude's connector settings.
+Revoking or replacing takes effect on that connection's next call. Revoking needs no recent
+sign-in; making or replacing a key does.
+
+The person who runs the deployment can see who has a key and when it was last used, and can revoke
+one, but cannot make one or see one:
 
 ```sh
-node scripts/admin.ts connector-key list
+node scripts/admin.ts connector-key list [--household <id>]
+node scripts/admin.ts connector-key revoke <address> [--household <id>]
 ```
 
-To stop a key working at once:
-
-```sh
-node scripts/admin.ts connector-key revoke <address>
-```
-
-Revoking or replacing a key takes effect on that connection's next call. "Last used" is shown as a
-day, and is updated at most once an hour.
-
-To change a key (for example because it was pasted somewhere it should not have been), make a new
-one for the same address with `connector-key create`: the old key stops working the moment the new
-one exists. Then put the new key in Claude's connector settings.
-
-A key works only while its address belongs to a member of a household and, while `ALLOWED_EMAILS` is
-set, is on that list (see [people](self-hosting.md#people)). It acts on that member's household
-only. If the address is taken off the list the key stops working but is not deleted: it works again
-if the address is put back. Removing the member (`member remove`) deletes the key with their
-account.
+A key works only while its owner is a member of a household and, while `ALLOWED_EMAILS` is set, is
+on that list (see [people](self-hosting.md#people)). It acts on that member's household only (the
+one they belong to when the call is made). If the address is taken off the list the key stops
+working but is not deleted: it works again if the address is put back. Removing the member (a
+household owner removing them in Settings, or `member remove`) deletes their key with their account,
+and deleting a household deletes the keys of its members. Someone who is later invited back, to this
+household or another, starts with no key.
 
 If a key may have leaked, revoke it. It can add to your list and read it, and nothing more. It
 cannot sign in to the app and it cannot reach the admin routes.
@@ -166,8 +153,9 @@ several calls in one request is refused.
 
 - **Claude says it cannot connect, or the connector is refused (401).** The key is wrong (pasted
   with a space or a line break, or not a key at all), was revoked or replaced, or its
-  address is no longer a member, or is not on `ALLOWED_EMAILS` while that list is set. Run `connector-key list` to see whether the address has a
-  key, and make a new one if in doubt.
+  owner is no longer a member, or is not on `ALLOWED_EMAILS` while that list is set. Settings, Connect
+  Claude (or `connector-key list`, for the operator) shows whether there is a key; make a new one in
+  Settings if in doubt.
 - **"This list is not set up yet."** The deployment has no list yet. Run
   `node scripts/admin.ts init --url https://<your-address>` (see
   [when something is wrong](self-hosting.md#when-something-is-wrong)).

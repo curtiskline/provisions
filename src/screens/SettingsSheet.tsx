@@ -10,6 +10,7 @@ import {
   useStoreSnapshot,
   useUpdateState,
 } from "../app-context.tsx";
+import { ConnectClaude } from "../components/ConnectClaude.tsx";
 import { HouseholdSettings } from "../components/HouseholdSettings.tsx";
 import { StatusChip } from "../components/StatusChip.tsx";
 import { type BackRef, useReturnFocus } from "../components/StorePicker.tsx";
@@ -115,17 +116,22 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   const canInstall = useInstallAvailable();
   const stores = useLiveStores();
   const [confirming, setConfirming] = useState(false);
-  const [viewing, setViewing] = useState<"settings" | "stores" | "household">("settings");
+  const [viewing, setViewing] = useState<"settings" | "stores" | "household" | "claude">(
+    "settings",
+  );
   const storesRow = useReturnFocus<HTMLButtonElement>(viewing === "stores");
   const householdRow = useReturnFocus<HTMLButtonElement>(viewing === "household");
   const storesBack: BackRef = useRef(null);
   const householdBack: BackRef = useRef(null);
+  const claudeRow = useReturnFocus<HTMLButtonElement>(viewing === "claude");
+  const claudeBack: BackRef = useRef(null);
 
   // Back and Escape leave an inner view (after an open rename or confirmation inside it) before
   // they close settings.
   const back = (): boolean => {
     if (viewing === "settings") return false;
-    const inner = viewing === "stores" ? storesBack : householdBack;
+    const inner =
+      viewing === "stores" ? storesBack : viewing === "household" ? householdBack : claudeBack;
     if (!inner.current?.()) setViewing("settings");
     return true;
   };
@@ -157,6 +163,9 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
       ) : null}
       {viewing === "household" ? (
         <HouseholdSettings onBack={() => setViewing("settings")} backRef={householdBack} />
+      ) : null}
+      {viewing === "claude" ? (
+        <ConnectClaude onBack={() => setViewing("settings")} backRef={claudeBack} />
       ) : null}
       <div hidden={viewing !== "settings"} className="contents">
         <dl className="flex flex-col gap-3">
@@ -195,6 +204,16 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
           className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-left"
         >
           <span className="font-medium">Household</span>
+        </button>
+
+        <button
+          type="button"
+          ref={claudeRow}
+          aria-label="Connect Claude"
+          onClick={() => setViewing("claude")}
+          className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-left"
+        >
+          <span className="font-medium">Connect Claude</span>
         </button>
 
         {marks.length > 0 ? (

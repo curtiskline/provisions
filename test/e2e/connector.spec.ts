@@ -16,7 +16,7 @@ test("an item added through the connector appears on a signed-in phone", async (
 }, testInfo) => {
   const item = attemptNames(testInfo)("Quillmelon");
   const a = await phone(PHONE_A_EMAIL);
-  const key = await createConnectorKey(PHONE_A_EMAIL);
+  const key = await createConnectorKey(a.page);
   try {
     const result = await callConnectorTool(key, "add_items", {
       items: [{ name: item, note: "2 tins" }],
@@ -30,6 +30,6 @@ test("an item added through the connector appears on a signed-in phone", async (
     const again = await callConnectorTool(key, "add_items", { items: [{ name: item }] });
     expect(again.structuredContent).toMatchObject({ added: 0, alreadyOnList: 1 });
   } finally {
-    await revokeConnectorKey(PHONE_A_EMAIL);
+    await revokeConnectorKey(a.page);
   }
 });

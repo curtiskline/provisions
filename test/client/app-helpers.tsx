@@ -8,9 +8,13 @@ import type { AppServices } from "../../src/app-context.tsx";
 import type { AuthClient } from "../../src/auth/client.ts";
 import type {
   CancelResult,
+  ConnectorKeyView,
   HouseholdClient,
   HouseholdView,
   InviteResult,
+  KeyCreateResult,
+  KeyReadResult,
+  KeyRevokeResult,
   RemoveResult,
   RenameResult,
 } from "../../src/auth/household.ts";
@@ -220,9 +224,16 @@ export function fakeHousehold(initial?: Partial<HouseholdView>) {
       invitations: [],
       ...initial,
     } as HouseholdView,
+    /** What the server holds about the signed-in person's connector key (never its text). */
+    key: { exists: false, createdAt: null, lastUsedAt: null } as ConnectorKeyView,
+    /** The key text the next successful create hands over. */
+    keyText: `pvc_${"abcdefghij".repeat(4)}_-A`,
     calls: [] as string[],
     /** Answers to give next, per method (consumed in order); otherwise the default behaviour. */
     next: {
+      readKey: [] as ("failed" | "problem" | "signed-out" | "ok")[],
+      createKey: [] as KeyCreateResult["kind"][],
+      revokeKey: [] as KeyRevokeResult[],
       read: [] as ("failed" | "problem" | "signed-out" | "ok")[],
       invite: [] as InviteResult[],
       cancelInvite: [] as CancelResult[],
@@ -271,6 +282,26 @@ export function fakeHousehold(initial?: Partial<HouseholdView>) {
       state.calls.push(`rename ${name}`);
       const answer = state.next.rename.shift() ?? "ok";
       if (answer === "ok") state.view.name = name;
+      return answer;
+    }),
+    readConnectorKey: vi.fn(async (): Promise<KeyReadResult> => {
+      state.calls.push("readKey");
+      const answer = state.next.readKey.shift() ?? "ok";
+      if (answer !== "ok") return { kind: answer };
+      return { kind: "ok", key: { ...state.key } };
+    }),
+    createConnectorKey: vi.fn(async (): Promise<KeyCreateResult> => {
+      state.calls.push("createKey");
+      const answer = state.next.createKey.shift() ?? "ok";
+      if (answer !== "ok") return { kind: answer } as KeyCreateResult;
+      const replaced = state.key.exists;
+      state.key = { exists: true, createdAt: 1_800_000_000_000, lastUsedAt: null };
+      return { kind: "ok", key: state.keyText, replaced, createdAt: 1_800_000_000_000 };
+    }),
+    revokeConnectorKey: vi.fn(async (): Promise<KeyRevokeResult> => {
+      state.calls.push("revokeKey");
+      const answer = state.next.revokeKey.shift() ?? "ok";
+      if (answer === "ok") state.key = { exists: false, createdAt: null, lastUsedAt: null };
       return answer;
     }),
   };

@@ -3,6 +3,9 @@ import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
 import { handleConnector } from "./connector.ts";
 import {
+  handleConnectorKeyCreate,
+  handleConnectorKeyRead,
+  handleConnectorKeyRevoke,
   handleHouseholdCancel,
   handleHouseholdInvite,
   handleHouseholdRead,
@@ -128,6 +131,10 @@ app.post("/api/household/invite", handleHouseholdInvite);
 app.post("/api/household/invite/cancel", handleHouseholdCancel);
 app.post("/api/household/member/remove", handleHouseholdRemove);
 app.post("/api/household/rename", handleHouseholdRename);
+// The caller's own Claude connector key (never another member's).
+app.get("/api/household/connector-key", handleConnectorKeyRead);
+app.post("/api/household/connector-key", handleConnectorKeyCreate);
+app.post("/api/household/connector-key/revoke", handleConnectorKeyRevoke);
 
 app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
 

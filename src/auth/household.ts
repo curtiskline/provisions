@@ -8,6 +8,7 @@
 //   "problem"    any other answer (a 5xx, an unknown 4xx, a body of the wrong shape).
 //   "forbidden"  our 403 `forbidden`: the person's role changed since the view loaded.
 
+import { CONNECTOR_KEY_PATTERN } from "../../shared/connector-key.ts";
 import { type Answer, call, type FetchFn, isOurUnauthorized } from "./client.ts";
 
 export interface HouseholdMember {
@@ -42,12 +43,34 @@ export type CancelResult = "ok" | Trouble;
 export type RemoveResult = "ok" | "confirm" | "is-owner" | "not-found" | "forbidden" | Trouble;
 export type RenameResult = "ok" | "invalid" | "forbidden" | Trouble;
 
+/** Whether the caller has a connector key, and its dates. Never the key. */
+export interface ConnectorKeyView {
+  exists: boolean;
+  createdAt: number | null;
+  lastUsedAt: number | null;
+}
+
+export type KeyReadResult = { kind: "ok"; key: ConnectorKeyView } | { kind: Trouble };
+/**
+ * `ok` carries the key text, which the server shows this once and which is never stored here.
+ * `confirm`: the session is not recent enough; sign in again with a code first. `limit`: too many
+ * keys made today.
+ */
+export type KeyCreateResult =
+  | { kind: "ok"; key: string; replaced: boolean; createdAt: number }
+  | { kind: "confirm" | "limit" }
+  | { kind: Trouble };
+export type KeyRevokeResult = "ok" | Trouble;
+
 export interface HouseholdClient {
   read(): Promise<ReadResult>;
   invite(email: string): Promise<InviteResult>;
   cancelInvite(id: string): Promise<CancelResult>;
   removeMember(email: string): Promise<RemoveResult>;
   rename(name: string): Promise<RenameResult>;
+  readConnectorKey(): Promise<KeyReadResult>;
+  createConnectorKey(): Promise<KeyCreateResult>;
+  revokeConnectorKey(): Promise<KeyRevokeResult>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -99,6 +122,22 @@ export function parseHousehold(body: unknown): HouseholdView | null {
 const errorOf = (body: unknown): unknown => (isRecord(body) ? body.error : undefined);
 const isOk = (body: unknown): boolean => isRecord(body) && body.ok === true;
 
+const isTime = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** The answer of GET /api/household/connector-key, or null when it is not the shape the server sends. */
+export function parseConnectorKeyView(body: unknown): ConnectorKeyView | null {
+  if (!isRecord(body) || typeof body.exists !== "boolean") return null;
+  const { createdAt, lastUsedAt } = body;
+  if (body.exists) {
+    if (!isTime(createdAt) || !(lastUsedAt === null || isTime(lastUsedAt))) return null;
+    return { exists: true, createdAt, lastUsedAt };
+  }
+  return createdAt === null && lastUsedAt === null
+    ? { exists: false, createdAt: null, lastUsedAt: null }
+    : null;
+}
+
 /** What an answer that was not one of the expected ones means. */
 function trouble(answer: Answer | null): Trouble {
   if (answer === null) return "failed";
@@ -145,6 +184,35 @@ export function createHouseholdClient(
       if (answer?.status === 400 && errorOf(answer.body) === "invalid_name") return "invalid";
       if (answer?.status === 403 && errorOf(answer.body) === "forbidden") return "forbidden";
       return trouble(answer);
+    },
+
+    async readConnectorKey() {
+      const answer = await call(fetchFn, "GET", "/api/household/connector-key");
+      const key = answer?.status === 200 ? parseConnectorKeyView(answer.body) : null;
+      return key === null ? { kind: trouble(answer) } : { kind: "ok", key };
+    },
+
+    async createConnectorKey() {
+      const answer = await call(fetchFn, "POST", "/api/household/connector-key", {});
+      const body = answer?.body;
+      if (
+        answer?.status === 200 &&
+        isRecord(body) &&
+        typeof body.key === "string" &&
+        CONNECTOR_KEY_PATTERN.test(body.key) &&
+        typeof body.replaced === "boolean" &&
+        isTime(body.createdAt)
+      ) {
+        return { kind: "ok", key: body.key, replaced: body.replaced, createdAt: body.createdAt };
+      }
+      if (answer?.status === 403 && errorOf(body) === "confirm") return { kind: "confirm" };
+      if (answer?.status === 409 && errorOf(body) === "limit") return { kind: "limit" };
+      return { kind: trouble(answer) };
+    },
+
+    async revokeConnectorKey() {
+      const answer = await call(fetchFn, "POST", "/api/household/connector-key/revoke", {});
+      return answer?.status === 200 && isOk(answer.body) ? "ok" : trouble(answer);
     },
   };
 }

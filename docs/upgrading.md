@@ -120,6 +120,29 @@ echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-n
 The optional settings `EMAIL_SENDING` and `ADMIN_SIGN_IN_CODES` are described in
 [self-hosting](self-hosting.md#the-secrets).
 
+## Upgrading to the households release
+
+The rest of this section is filled in by the households release notes; what follows is about
+Claude connector keys, which now belong to a member instead of an address.
+
+**Connector keys.** Each key now belongs to the member who made it, and members make their own in
+the app (Settings, Connect Claude). `node scripts/admin.ts connector-key create` is gone: the
+operator can list the keys of a household (`connector-key list`) and revoke one
+(`connector-key revoke <address>`), never make one. Existing keys keep working after the upgrade,
+with the same key text: the migration copies the key of every address that belongs to a member into
+a new table, and a key for an address with no account, or an account that is not a member of a
+household, is not carried over (that person makes a new one in Settings). The old table is left in
+place and is dropped in a later release. Until then every removal and revocation deletes from both.
+
+**Make no key commands during this deploy.** Run no `connector-key` command (and have nobody make
+or revoke a key) from the moment you run `npm run deploy` until it has finished. The migration
+runs before the new code is live, and a key created or revoked by the old code in those minutes
+would not be copied.
+
+A deployment upgraded from one household, which has no household or member yet when the migration
+runs, gets its keys carried over when its first household is made from `ALLOWED_EMAILS` (the first
+request that needs it); the keys of addresses not on the list are deleted then.
+
 ## Rolling back
 
 After the stores release has run, do not go back to a version from before it. That old version

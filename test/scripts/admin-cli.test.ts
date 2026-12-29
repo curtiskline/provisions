@@ -1313,70 +1313,23 @@ describe("M1: the whole file is validated before anything is sent", () => {
 });
 
 describe("connector-key", () => {
-  const KEY = `pvc_${"abcdefghij".repeat(4)}_-A`;
-  const create = (body: Record<string, unknown> = { key: KEY, replaced: false }, status = 200) =>
-    run(["connector-key", "create", "someone@example.com"], { handler: () => ({ status, body }) });
-
-  test("create prints the key once with the connector URL and the setup steps, and does not echo the address", async () => {
-    const result = await create();
-    expect(result.code).toBe(0);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0]?.path).toBe("/api/admin/connector-key/create");
-    expect(result.calls[0]?.body).toEqual({ email: "someone@example.com" });
-    expect(result.err).toBe("");
-    expect(result.out.split(KEY)).toHaveLength(2); // exactly once
-    expect(result.out).toContain(`Connector URL: ${URL_OK}/api/mcp`);
-    expect(result.out).toMatch(/Settings, then Connectors/);
-    expect(result.out).toMatch(/sign-in method "API key"/);
-    expect(result.out).toMatch(/Authorization header/);
-    expect(result.out).toMatch(/X-API-Key/);
-    expect(result.out).not.toMatch(/Bearer\s+\S/);
-    expect(result.out).not.toContain("someone");
-    expect(result.out).not.toContain(TOKEN);
-    expect(result.out).not.toMatch(/replaced/i);
-  });
-
-  test("create says when it replaced an earlier key", async () => {
-    const result = await create({ key: KEY, replaced: true });
-    expect(result.code).toBe(0);
-    expect(result.out).toMatch(/replaced the key/);
-  });
-
-  test("create is not retried: a server error is one call and no key is printed", async () => {
-    const result = await create({}, 500);
-    expect(result.code).toBe(1);
-    expect(result.calls).toHaveLength(1);
-    expect(result.out).toBe("");
-  });
-
-  test("an address that is not allowed is refused without echoing it", async () => {
-    const result = await run(["connector-key", "create", "stranger@example.com"], {
-      handler: () => ({ status: 403, body: { error: "not_listed" } }),
-    });
-    expect(result.code).toBe(1);
-    expect(result.all).not.toContain("stranger");
-    expect(result.all).not.toMatch(/pvc_/);
-  });
-
-  test("a key that is not shaped like a key is refused, never printed", async () => {
-    for (const key of [
-      `${ESC}]52;c;ZXZpbA==\u0007`,
-      "pvc_short",
-      `pvc_${"a".repeat(44)}`,
-      KEY.replace("pvc_", "xyz_"),
-      5,
+  test("create is gone: a usage error that points to Settings, and nothing is sent", async () => {
+    for (const argv of [
+      ["connector-key", "create", "someone@example.com"],
+      ["connector-key", "create"],
     ]) {
-      const result = await create({ key, replaced: false });
-      expect(result.code, String(key)).toBe(1);
-      expect(result.out).toBe("");
-      expect(result.all).not.toMatch(CONTROLS);
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls).toEqual([]);
+      expect(result.err).toContain("each member makes their own key in the app");
+      expect(result.all).not.toContain("someone@example.com");
+      expect(result.all).not.toMatch(/pvc_/);
     }
-    expect((await create({ key: KEY, replaced: "no" })).code).toBe(1);
   });
 
-  test("list prints each address with its dates; hostile values are refused", async () => {
+  test("list asks about one household, prints each address with its dates; hostile values are refused", async () => {
     const day = Date.UTC(2026, 11, 20);
-    const result = await run(["connector-key", "list"], {
+    const result = await run(["connector-key", "list", "--household", "second"], {
       handler: () => ({
         body: {
           keys: [
@@ -1389,6 +1342,10 @@ describe("connector-key", () => {
     expect(result.out).toBe(
       "a@example.com  created 2026-12-20  last used never\nb@example.com  created 2026-12-20  last used 2026-12-21\n",
     );
+    const sent = afterProbe(result.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.path).toBe("/api/admin/connector-key/list");
+    expect(sent[0]?.query).toBe("?household=second");
     const empty = await run(["connector-key", "list"], { handler: () => ({ body: { keys: [] } }) });
     expect(empty.out).toBe("No connector keys.\n");
     for (const keys of [
@@ -1413,12 +1370,14 @@ describe("connector-key", () => {
       handler: () => ({ body: { revoked: true } }),
     });
     expect(yes.out).toBe("Key revoked.\n");
-    expect(yes.calls[0]?.path).toBe("/api/admin/connector-key/revoke");
-    expect(yes.calls[0]?.body).toEqual({ email: "someone@example.com" });
+    const sent = afterProbe(yes.calls);
+    expect(sent[0]?.path).toBe("/api/admin/connector-key/revoke");
+    expect(sent[0]?.query).toBe("?household=household");
+    expect(sent[0]?.body).toEqual({ email: "someone@example.com" });
     const no = await run(["connector-key", "revoke", "someone@example.com"], {
       handler: () => ({ body: { revoked: false } }),
     });
-    expect(no.out).toBe("That address had no key.\n");
+    expect(no.out).toBe("That address has no key in that household.\n");
     expect(`${yes.all}${no.all}`).not.toContain("someone");
     const odd = await run(["connector-key", "revoke", "someone@example.com"], {
       handler: () => ({ body: { revoked: "yes" } }),
@@ -1426,24 +1385,24 @@ describe("connector-key", () => {
     expect(odd.code).toBe(1);
   });
 
-  test("usage mistakes exit 2 and send nothing; the commands are in the usage text", async () => {
+  test("usage mistakes exit 2 and send nothing; list and revoke are in the usage text, create is not", async () => {
     for (const argv of [
       ["connector-key"],
       ["connector-key", "frob"],
-      ["connector-key", "create"],
-      ["connector-key", "create", "not-an-address"],
-      ["connector-key", "create", "a@example.com", "b@example.com"],
       ["connector-key", "list", "extra"],
       ["connector-key", "revoke"],
+      ["connector-key", "revoke", "a@example.com", "b@example.com"],
+      ["connector-key", "revoke", "not-an-address"],
     ]) {
       const result = await run(argv);
       expect(result.code, argv.join(" ")).toBe(2);
       expect(result.calls).toEqual([]);
     }
     const usage = (await run(["--help"])).out;
-    expect(usage).toMatch(/^ {2}connector-key create <address>$/m);
     expect(usage).toMatch(/^ {2}connector-key list$/m);
     expect(usage).toMatch(/^ {2}connector-key revoke <address>$/m);
+    expect(usage).not.toMatch(/connector-key create/);
+    expect(usage).toMatch(/each member in the app/);
   });
 });
 
@@ -2607,6 +2566,8 @@ describe("choosing the household", () => {
         ["init"],
         ["rekey"],
         ["members"],
+        ["connector-key", "list"],
+        ["connector-key", "revoke", "a@example.com"],
         ["invite", "a@example.com"],
         ["member", "remove", "a@example.com", "--yes"],
         ["import", copyFixtureOutside()],
@@ -2623,8 +2584,6 @@ describe("choosing the household", () => {
     for (const argv of [
       ["end-sessions", "a@example.com"],
       ["sign-in-code", "a@example.com"],
-      ["connector-key", "list"],
-      ["connector-key", "create", "a@example.com"],
       ["households"],
     ]) {
       const result = await run([...argv, "--household", "household"]);
@@ -2637,8 +2596,6 @@ describe("choosing the household", () => {
     for (const argv of [
       ["end-sessions", "a@example.com"],
       ["sign-in-code", "a@example.com"],
-      ["connector-key", "list"],
-      ["connector-key", "revoke", "a@example.com"],
     ]) {
       const result = await run(argv, { handler: () => ({ body: { keys: [], revoked: true } }) });
       expect(result.calls.length, argv.join(" ")).toBeGreaterThan(0);
@@ -2914,19 +2871,14 @@ describe("the member remove command", () => {
   });
 });
 
-describe("sign-in-code and connector-key create for an address that is not a member", () => {
-  test("say so without echoing the address, and exit 1", async () => {
+describe("sign-in-code for an address that is not a member", () => {
+  test("says so without echoing the address, and exits 1", async () => {
     const refuse = () => ({ status: 403, body: { error: "not_listed" } });
     const code = await run(["sign-in-code", "who@example.com"], { handler: refuse });
     expect(code.code).toBe(1);
     expect(code.out).toContain("not a member of a household, or has no invitation");
     expect(code.out).toContain("no code was made");
     expect(code.all).not.toContain("who@example.com");
-    const key = await run(["connector-key", "create", "who@example.com"], { handler: refuse });
-    expect(key.code).toBe(1);
-    expect(key.out).toContain("not a member of a household, or has no invitation");
-    expect(key.out).toContain("no key was made");
-    expect(key.all).not.toContain("who@example.com");
   });
 });
 

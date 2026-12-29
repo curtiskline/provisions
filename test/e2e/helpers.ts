@@ -78,14 +78,27 @@ export async function endSessions(email: string): Promise<void> {
   await adminPost("sessions/end", { email });
 }
 
-/** Makes a connector key for an allow-listed address, from the admin route. */
-export async function createConnectorKey(email: string): Promise<string> {
-  return (await adminPost<{ key: string }>("connector-key/create", { email })).key;
+/**
+ * Makes the signed-in person's own connector key, through the member route their phone uses (the
+ * operator has no way to make one). The phone signed in a moment ago, so its session is fresh. The
+ * request rides the page's cookies and carries the app's own origin, as the app's fetch does.
+ */
+export async function createConnectorKey(page: Page): Promise<string> {
+  const res = await page.context().request.post(`${BASE}/api/household/connector-key`, {
+    headers: { origin: BASE },
+    data: {},
+  });
+  if (!res.ok()) throw new Error(`making a connector key answered ${res.status()}`);
+  return ((await res.json()) as { key: string }).key;
 }
 
-/** Deletes an address's connector key. */
-export async function revokeConnectorKey(email: string): Promise<void> {
-  await adminPost("connector-key/revoke", { email });
+/** Deletes the signed-in person's own connector key, through the member route. */
+export async function revokeConnectorKey(page: Page): Promise<void> {
+  const res = await page.context().request.post(`${BASE}/api/household/connector-key/revoke`, {
+    headers: { origin: BASE },
+    data: {},
+  });
+  if (!res.ok()) throw new Error(`revoking a connector key answered ${res.status()}`);
 }
 
 /** Calls one tool of the connector over HTTP, as Claude's servers do: a JSON-RPC call with the key. */
