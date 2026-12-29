@@ -1,8 +1,9 @@
 # Contributing
 
-Provisions was built for one household first and is published as it is. Issues and pull requests are
-welcome, with no promise of a reply or of a merge. Small changes that fix a bug, make the docs
-clearer or improve a rough edge are the easiest to accept. Read "What it deliberately does not do"
+Provisions was built for one household first and is published as it is. A deployment can now hold
+several households. Issues and pull requests are welcome, with no promise of a reply or of a merge.
+Small changes that fix a bug, make the docs clearer or improve a rough edge are the easiest to
+accept. Read "What it deliberately does not do"
 in the [README](README.md) before proposing a feature.
 
 ## Local development
@@ -99,6 +100,16 @@ any secret.
   injected dependency in the scripts, so the tests can fake it.
 - Nothing logs item names, notes, addresses, codes or tokens. Errors are logged by name.
 - The admin tool never takes a secret on the command line, and never prints one.
+- A route that touches a household must be registered in the isolation test,
+  `test/worker/isolation.test.ts`. The test lists every route, auth route, admin route and connector
+  tool and fails for one that has no entry saying how it is exercised as one household's member, so a
+  new route fails until it is covered. A household's Durable Object is reached only through
+  `householdStub` in `worker/household-ref.ts`, with an id from a member row or a checked admin
+  parameter, never from a request body, header or query.
+- Every sentence on the privacy page (`worker/privacy.ts`) must stay true of the code. A change to
+  what is stored or sent, who sees it, how long it is kept or which service handles it needs a
+  matching change to that page in the same pull request, and a new `PRIVACY_CHANGED` date. Numbers
+  on the page come from the same constants the code uses; keep it that way.
 - D1 migrations only add. Never edit a released migration; add a new file. Never edit a released
   Durable Object migration tag in `wrangler.base.jsonc`.
 - No new dependency without a reason. The runtime dependencies are few on purpose.

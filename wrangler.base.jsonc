@@ -26,8 +26,8 @@
       "migrations_dir": "migrations"
     }
   ],
-  // The household's data: one SQLite-backed Durable Object, reached only by its fixed name. Never
-  // edit a released migration tag; add a new one.
+  // Each household's data: one SQLite-backed Durable Object per household, reached only through
+  // householdStub (worker/household-ref.ts). Never edit a released migration tag; add a new one.
   "durable_objects": {
     "bindings": [{ "name": "HOUSEHOLD", "class_name": "Household" }]
   },

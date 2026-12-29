@@ -5,7 +5,9 @@ to the list", and the items turn up on your phones with the rest of the list.
 
 This is optional. Nothing changes for you until you make a key (below). It works through a
 "custom connector": a web address in your own deployment that Claude's servers call, using a key
-that only you have. Each member makes their own key, in the app.
+that only you have. Each member makes their own key, in the app, in Settings, then Connect Claude.
+The key is the only way in: there is no "sign in with your account" step for the connector (OAuth
+sign-in for it is not built), so Claude is given the key instead.
 
 Placeholders are in `<angle brackets>`. Never paste a real key into a file in this repository, a
 commit or an issue.
@@ -146,7 +148,8 @@ is wrong, revoked or replaced.
 
 Each call reads the household's rows from the Durable Object, so it counts toward the same
 Cloudflare allowances as the app (a call reads more rows than a phone's sync does). One call adds at
-most 50 items, and the connector stops adding once 500 lines are open on the list. A request body is at most 256 KB, and a batch of
+most 50 items, a lookup takes at most 25 names at once, and the connector stops adding once 500
+lines are open on the list. A request body is at most 256 KB, and a batch of
 several calls in one request is refused.
 
 ## When it does not work
@@ -169,9 +172,10 @@ several calls in one request is refused.
 
 ## How well it has been tested
 
-The connector has been tested against the MCP protocol (the standard Claude uses to talk to
-connectors) with the official MCP client library, in this repository's tests. It has not been tested
-inside Claude's apps. The first person to connect Claude to a deployment is the first to try that.
+The connector is tested against the MCP protocol (the standard Claude uses to talk to connectors)
+with the official MCP client library, in this repository's tests. It has also been used from Claude
+as a custom connector, added with a key as described above, and it works. Connecting uses a key
+sent in a header, as this page describes; OAuth sign-in for the connector is not built.
 If it does not work for you, an issue with what you saw (no keys, no list contents) is welcome.
 
 ## Notes for the curious

@@ -12,8 +12,8 @@ real problem fixed as time allows.
 
 ## What is in scope
 
-- The Worker and its API: sign-in, sessions, the allow-list, the sync routes, the admin routes and
-  the connector route and its keys.
+- The Worker and its API: sign-in, sessions, households, membership and invitations, the sync
+  routes, the admin routes and the connector route and its keys.
 - The admin tool and the setup script, for example a way to make them print or store a secret, or
   write household data inside the repository.
 - The app, for example a way to read or change another household's list, to get past sign-in, or to
@@ -22,11 +22,11 @@ real problem fixed as time allows.
 
 ## What is not in scope
 
-- Someone who already has your admin token, your Cloudflare account, your Plunk key or one of the
-  listed email accounts. Those give access by design. See "If the admin token leaks" in
+- Someone who already has your admin token, your Cloudflare account, your Plunk key or the email
+  account of a member or an invited person. Those give access by design. See "If the admin token leaks" in
   [docs/self-hosting.md](docs/self-hosting.md).
-- Using up an address's sign-in codes for the day by requesting them. This is known and documented,
-  with the admin tool's `sign-in-code` as the way round.
+- Using up an address's sign-in codes for the day by requesting them. This is known and documented
+  (see "When a limit is reached" in [docs/hosting-for-others.md](docs/hosting-for-others.md)).
 - Problems in Cloudflare, Plunk or other services themselves, or in a deployment someone has changed.
 - A phone with a wrong clock, a lost phone that is still signed in (end its sessions with the admin
   tool), or the content of a screenshot someone shared.
@@ -76,7 +76,7 @@ it like a root password.
 
 ## Looking after your own deployment
 
-Keep the five secrets and the admin token out of the repository, shell history and screenshots.
+Keep the secrets and the admin token out of the repository, shell history and screenshots.
 The guide has [a checklist for a leaked token](docs/self-hosting.md#if-the-admin-token-leaks).
 
 A Claude connector key (see [docs/claude-connector.md](docs/claude-connector.md)) lets its holder

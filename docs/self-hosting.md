@@ -22,20 +22,36 @@ Several commands below use the admin tool, `scripts/admin.ts`. It needs two thin
   [the admin token](#the-admin-token) for where it is. You never type it.
 
 `npm run admin -- <command>` is the same as `node scripts/admin.ts <command>`. This guide writes
-the second form. The tool's commands are `init`, `import`, `export`, `restore`, `check`, `rekey`,
-`end-sessions`, `sign-in-code` and `connector-key` (list and revoke only; see [Connecting Claude](claude-connector.md)).
+the second form. The tool's commands are:
+
+- on one household's list: `init`, `import`, `export`, `restore`, `check` and `rekey`;
+- on people: `members`, `invite`, `invite cancel`, `member remove` and `connector-key` (list and
+  revoke only; see [Connecting Claude](claude-connector.md)), all of them on one household;
+- on households: `households`, `household create`, `household delete`, `household restore-to` and
+  `household new-epoch`;
+- on the whole deployment: `end-sessions` and `sign-in-code`.
+
+A command that works on one household takes `--household <id>`. The ids are listed by
+`node scripts/admin.ts households`. Leave it out and the tool uses the deployment's only household;
+when there are several it stops and lists the ids, so a command never guesses. `end-sessions`,
+`sign-in-code`, `households` and `household create` work on the whole deployment and refuse
+`--household`. `node scripts/admin.ts` with no command prints every command and what it does.
 
 ## What you are deploying
 
 - One Cloudflare Worker (a small program that runs on Cloudflare's servers) that serves the app and
   its API.
-- One SQLite-backed Durable Object (Cloudflare's way of keeping one piece of data in one place)
-  that holds the list. There is one list per deployment.
+- One SQLite-backed Durable Object per household (Cloudflare's way of keeping one piece of data in
+  one place) that holds that household's list. A deployment can hold several households, and none
+  can see another's list.
 - One D1 database (Cloudflare's SQL database), used for sign-in (users, sessions, and a count
-  of sign-in codes) and for Claude connector keys (scrambled copies, see below).
-- Email through Plunk, for the sign-in codes.
+  of sign-in codes), for households, their members and invitations, and for Claude connector keys
+  (scrambled copies, see below).
+- Email through Plunk, for the sign-in codes and the invitations.
 
-Nothing else runs. The Worker's only request to anywhere else is to Plunk, to send a sign-in code.
+Nothing else runs. The Worker's only request to anywhere else is to Plunk, to send an email. If you
+mean to host people outside your own family, read [Hosting for other households](hosting-for-others.md)
+as well.
 
 ## What you need first
 
@@ -149,7 +165,8 @@ placeholders.
    ```
 
 2. Copy `.provisions.local.example.json` to `.provisions.local.json` and fill it in. The keys are
-   `workerName`, `appName`, `d1DatabaseId` (the ID from step 1) and, if you use one, `customDomain`.
+   `workerName`, `appName`, `d1DatabaseId` (the ID from step 1) and, if you use one, `customDomain`
+   (the others are in [the local file](#the-local-file)).
    If you have no custom domain, delete the `customDomain` line from the copy. Leaving it turns the
    workers.dev address off and tries to use a domain you do not own. Then generate the
    configuration:
@@ -213,7 +230,7 @@ applies migrations and deploys. See [upgrading](upgrading.md).
 
 ## The email domain
 
-Sign-in codes are sent by Plunk from `EMAIL_FROM`. Plunk will only send from a domain you have
+Sign-in codes and invitations are sent by Plunk from `EMAIL_FROM`. Plunk will only send from a domain you have
 verified with it. You need a domain whose DNS you control, and there is no way round this.
 
 1. Get a domain whose DNS records you can edit, if you do not have one.
@@ -270,6 +287,8 @@ A person gets in by being a **member** of a household or by holding an **invitat
 signing in with an emailed code. Addresses match after trimming and lowercasing, nothing more.
 `a+b@example.com` is a different address from `a@example.com`. Each household has a name that is
 shown in the invitation email. A deployment can have many households; nobody sees another's list.
+A person belongs to one household at a time. An invitation to an address that is already a member,
+or already invited, does nothing: it is listed as waiting but cannot be used.
 
 To make a household, with the people to invite (up to 10), and to email each of them:
 
@@ -308,7 +327,8 @@ The email is sent only when `APP_URL` is set to the site's own address (see belo
 `EMAIL_SENDING` is not `off`; otherwise the tool says "NOT sent" and why, and you tell the person
 yourself.
 
-To remove a person, run `node scripts/admin.ts member remove <address> --yes`. That deletes their
+To remove a person, run `node scripts/admin.ts member remove <address> --yes` (with `--household
+<id>` when the deployment has more than one household). That deletes their
 account, sessions and Claude connector key. It does not delete anything that person added to the
 list, which belongs to the household.
 
@@ -369,29 +389,62 @@ household (people who already had accounts became members, the first of them the
 got invitations that do not expire), and everything belonging to an address not on the list was
 deleted at that one moment. New deployments never have this secret. Once `members` shows the right
 people you can remove it (`npx wrangler secret delete ALLOWED_EMAILS`); remove or cancel anyone it
-was blocking first. While it is set, to add a person also add their address to it (`npx wrangler
-secret put ALLOWED_EMAILS` asks for the full new list and takes effect at once).
+was blocking first (`members` marks them `NOT ON ALLOWED_EMAILS`). While it is set, to add a person
+also add their address to it (`npx wrangler secret put ALLOWED_EMAILS` asks for the full new list
+and takes effect within about 30 seconds). The whole upgrade, in order, is in
+[upgrading](upgrading.md#upgrading-to-the-households-release).
 
 ## The secrets
 
-There are four secrets, and three settings. They are all Worker secrets, set through Wrangler, never in the repository.
+A deployment is set up through four required secrets, a few optional ones, and two plain variables.
+Secrets are set with Wrangler and are never in the repository. The plain variables are not secret:
+they come from `.provisions.local.json` when you deploy (see [the local file](#the-local-file)).
+
+Required secrets. A deploy fails when one is missing. `npm run setup` creates them:
 
 | Secret | What it is for | If you change it |
 |---|---|---|
-| `BETTER_AUTH_SECRET` | Signs the session cookies. At least 32 characters. | Everyone is signed out and signs in again. |
+| `BETTER_AUTH_SECRET` | Signs the session cookies and scrambles the stored sign-in codes. At least 32 characters. | Everyone is signed out and signs in again. |
 | `ADMIN_TOKEN` | Lets the admin tool in. At least 32 characters. Shorter or missing: the admin routes answer 404. | The admin tool stops working until the token file holds the same value. |
-| `PLUNK_API_KEY` | Sends the codes. | A wrong key stops codes being sent. People already signed in stay signed in. |
-| `EMAIL_FROM` | The sender of the codes. | A sender Plunk does not accept stops codes being sent. |
+| `PLUNK_API_KEY` | Sends the emails (sign-in codes and invitations). | A wrong key stops emails being sent. People already signed in stay signed in. |
+| `EMAIL_FROM` | The sender of those emails. | A sender Plunk does not accept stops emails being sent. |
 
-The settings are optional:
+Optional secrets. Unset is a normal state for each:
 
-| Setting | What it is for | Notes |
+| Secret | What it is for | Notes |
 |---|---|---|
-| `APP_URL` | The site's own address, `https://host` with no path, used only in invitation emails (never taken from a request). Setup sets it. | Missing or invalid: invitations are recorded but not emailed, and the tool says so. |
-| `EMAIL_SENDING` | The exact value `off` stops every email the Worker would send, invitations and sign-in codes alike. | Anything else, or unset, sends. For testing only. |
-| `ADMIN_SIGN_IN_CODES` | The exact value `on` lets the admin tool's `sign-in-code` command work. | Anything else: the route answers as if it did not exist and the tool says codes are switched off. Setup never sets it. |
-| `CONTACT_EMAIL` | The address the privacy page (`/privacy`) gives people to write to. Not a secret. Set it as `contactEmail` in `.provisions.local.json` and deploy; do not use `wrangler secret put`. | Unset: the page says to ask the person who invited you. |
-| `ALLOWED_EMAILS` | Old deployments only: an additional gate on who may sign in. See [people](#people). | Takes effect at once. |
+| `APP_URL` | The site's own address, `https://host` with no path. Used only to write the link in an invitation email (never taken from a request). Setup sets it after the first deploy. | Missing or not a plain `https://host`: invitations are recorded but not emailed, and the tool says so. Set it before you invite anyone. |
+| `EMAIL_SENDING` | The exact value `off` stops every email the Worker would send, invitations and sign-in codes alike. | Anything else, or unset, sends. For testing only. Setup never sets it. |
+| `ADMIN_SIGN_IN_CODES` | The exact value `on` lets the admin tool's `sign-in-code` command work. | Anything else: the route answers as if it did not exist and the tool says codes are switched off. Setup never sets it. Leave it off if you host other people. |
+| `ALLOWED_EMAILS` | Old deployments only: addresses separated by commas, an extra gate on who may sign in. A new deployment never has it. | Read once to make the first household when a deployment is upgraded, then still a gate while it is set. See [a deployment that has `ALLOWED_EMAILS`](#a-deployment-that-has-allowed_emails). |
+
+Plain variables. They are not secrets and are set by the generated Wrangler configuration, so
+`wrangler secret put` is the wrong way to change them:
+
+| Variable | What it is for | Default |
+|---|---|---|
+| `APP_NAME` | The name shown on the phone, in emails, on the privacy page and to Claude. From `appName`. | `Provisions` |
+| `CONTACT_EMAIL` | The address the privacy page (`/privacy`) gives people to write to. From `contactEmail`. | Unset: the page says to ask the person who invited you. |
+
+A change to a secret, or a deploy, can take up to about 30 seconds to reach every Cloudflare
+location. Wait before you test it, and expect the old value for a moment.
+
+To change a secret:
+
+```sh
+npx wrangler secret put <SECRET-NAME>
+```
+
+To remove an optional one: `npx wrangler secret delete <SECRET-NAME>`.
+
+Do not put a secret on a command line. To change the sign-in secret without seeing it:
+
+```sh
+openssl rand -hex 32 | npx wrangler secret put BETTER_AUTH_SECRET
+```
+
+`npm run setup -- --set-secrets` sets the other required secrets and `APP_URL` again from your answers and the token file. It
+leaves the sign-in secret alone, because changing it signs everyone out.
 
 Locally, `npm run dev` and the browser tests use a LOCAL form of the generated Wrangler config
 (`node scripts/config-to-wrangler.ts --local`) that also lists the settings, so a `.dev.vars` file
@@ -401,20 +454,20 @@ build made from the local form. Deploy only with `npm run deploy` (it rebuilds t
 checks the target): a bare `wrangler deploy` after `npm run dev` or a browser-test run would try to
 ship the local form, which fails on a deployment that lacks the optional secrets.
 
-To change one:
+### The local file
 
-```sh
-npx wrangler secret put <SECRET-NAME>
-```
+`.provisions.local.json` is untracked. `npm run setup` writes it, and you can edit it. Then run
+`npm run deploy`. A key it does not know is refused. A deploy needs `d1DatabaseId`; the rest is
+optional.
 
-Do not put a secret on a command line. To change the sign-in secret without seeing it:
-
-```sh
-openssl rand -hex 32 | npx wrangler secret put BETTER_AUTH_SECRET
-```
-
-`npm run setup -- --set-secrets` sets the other secrets and `APP_URL` again from your answers and the token file. It
-leaves the sign-in secret alone, because changing it signs everyone out.
+| Key | What it does |
+|---|---|
+| `workerName` | The Worker's name. |
+| `appName` | Becomes `APP_NAME`, and the name on the phone's home screen. |
+| `d1DatabaseId` | The D1 database. Setup fills it in. |
+| `customDomain` | A custom domain for the app (see [the address is permanent](#the-address-is-permanent)). |
+| `contactEmail` | Becomes `CONTACT_EMAIL`. One plain email address. |
+| `keepWorkersDev` | A JSON `true` (not the text `"true"`) keeps the `workers.dev` address on next to `customDomain`, for [a move between the two](hosting-for-others.md#moving-to-a-custom-domain). Refused without `customDomain`. |
 
 ## Connector keys
 
@@ -449,8 +502,9 @@ Keep it as private as a password.
 
 ### If the admin token leaks
 
-1. Take an export with the old token, so you have the list as it is:
-   `node scripts/admin.ts export`
+1. Take an export of every household with the old token, so you have the lists as they are:
+   `node scripts/admin.ts export --household <id>` (the ids are in `node scripts/admin.ts
+   households`).
 2. Make a new token in a new file, and set it as the secret:
 
    ```sh
@@ -462,8 +516,10 @@ Keep it as private as a password.
 
 3. Sign everyone out, because a token holder can ask for a sign-in code for any listed address:
    set a new `BETTER_AUTH_SECRET` (see [the secrets](#the-secrets)), and run
-   `node scripts/admin.ts end-sessions <address>` for every address on the list.
-4. Take another export and run `node scripts/admin.ts check`. Compare the export with the first one.
+   `node scripts/admin.ts end-sessions <address>` for every member of every household
+   (`node scripts/admin.ts members --household <id>` lists them).
+4. Take another export of each household and run `node scripts/admin.ts check --household <id>`.
+   Compare each export with the first one.
 5. Find out how it leaked and fix that.
 
 ## Sign-in codes and the daily limit
@@ -487,7 +543,9 @@ shell history.
 ## Backups
 
 When to export: before every upgrade, and before every import or restore. Otherwise once a month is
-plenty.
+plenty. An export is of one household. With several, export each: `node scripts/admin.ts export
+--household <id>`. Leave `--household` out and the tool uses the only household, or stops and lists
+the ids. The same goes for `import`, `restore`, `check` and `rekey`.
 
 Export the list:
 
@@ -501,7 +559,9 @@ repository, and refuses cloud-synced folders such as iCloud Drive, Dropbox, OneD
 Drive. The file is your whole shopping history, so keep it somewhere private. Use `--out <file>` for
 another place. It holds the list, its history and the household's stores (the ones it added, and the
 built-in ones it renamed or removed), and which store each item is in. Sign-in data (users, sessions) is not in it and is not needed: people sign in again
-with a new code after a restore of a new deployment.
+with a new code after a restore of a new deployment. To put a list into a new deployment, make its
+household first (`household create`), then restore into it with `--household <id>`. The people are
+the ones you invite.
 
 A file from an older version: an export made before stores existed (file format version 1) still
 restores, as a household with no stores of its own, so its items read as being in the default store.
@@ -519,7 +579,7 @@ Restore an export:
 node scripts/admin.ts restore <export-file>
 ```
 
-Restore replaces what the server holds, stores included. A file with stores is refused, before anything is changed, by a server that is older than the tool (deploy the current version first). It takes an export of the current data
+Restore replaces what that household holds, stores included. A file with stores is refused, before anything is changed, by a server that is older than the tool (deploy the current version first). It takes an export of the current data
 first (it prints the number of rows it wrote, stores among them) and refuses if that export would
 not restore. Run `node scripts/admin.ts check` afterwards.
 
@@ -611,7 +671,8 @@ Export before every upgrade. See [upgrading](upgrading.md).
 
 ## Costs and limits
 
-One household is expected to stay inside Cloudflare's free plan. Cloudflare's free allowances and
+One household is expected to stay inside Cloudflare's free plan. Several households share the
+allowances, so read [Hosting for other households](hosting-for-others.md) first. Cloudflare's free allowances and
 Plunk's change over time, so check their pricing pages rather than trusting this file: Cloudflare's
 Workers and Durable Objects pricing, and useplunk.com's pricing. What this app does that costs
 anything:

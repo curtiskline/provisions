@@ -1,11 +1,12 @@
 # Provisions
 
-A shared shopping list for two people. Both phones show the same list, it keeps working offline,
-and the things you buy every week become one tap away as the list learns what you buy.
+A shared shopping list for a household. Everyone's phone shows the same list, it keeps working
+offline, and the things you buy every week become one tap away as the list learns what you buy.
 
 Provisions is for a small household that wants to own its list. You deploy your own copy to your own
-Cloudflare account. There is no hosted service and no sign-up page: the people who can sign in are
-the addresses you list.
+Cloudflare account. There is no hosted service and no sign-up page: people get in because someone
+invited them. You can also invite other households to use your deployment (see
+[Hosting for other households](docs/hosting-for-others.md)).
 
 <p align="center">
   <img src="docs/screenshots/list.png" width="230" alt="The shopping list: lines to buy, with checked lines below">
@@ -17,7 +18,7 @@ the addresses you list.
 
 ## What it does
 
-- One flat list, shared by the phones of one household. A change on one phone reaches the other.
+- One flat list, shared by the phones of one household. A change on one phone reaches the others.
 - Each item belongs to a store: Grocery Store by default, plus Drugstore, Target and any you add.
   When the open items are in more than one store, the list is shown in a section for each.
 - Keeps working offline. Changes wait on the phone and are sent when there is a connection.
@@ -26,12 +27,28 @@ the addresses you list.
 - Paste a list of ingredients or notes. Each line is split into an item and a note, and you check
   the result before it is added.
 - Installs to the home screen on iPhone and Android. It is a web app, not a store app.
-- Sign-in is a six-digit code sent by email to an address on your list. There are no passwords.
+- Households and invitations. One deployment can hold several households, and none can see
+  another's list. The operator makes a household with the admin tool. After that its members invite
+  people, cancel invitations, rename the household and remove people from Settings. Invitations
+  go out by email, and a household has at most 10 members.
+- Sign-in is a six-digit code sent by email to a member's address, or to an address that has been
+  invited. There are no passwords.
 - Imports a simple CSV you can make from any list, or a Todoist export, so the grid starts out
   knowing what you buy.
-- Optionally, lets Claude add items to the list and read it, through a key you make and can revoke.
-  See [Connecting Claude](docs/claude-connector.md). Claude can see which store each item is under
-  and file a new item under one; managing stores stays in the app.
+- Optionally, lets Claude add items to the list and read it, through a key that each member makes
+  for themselves in Settings and can revoke. See [Connecting Claude](docs/claude-connector.md).
+  Claude can see which store each item is under and file a new item under one; managing stores stays
+  in the app. The connector uses a key, not an OAuth sign-in.
+- A privacy page at `/privacy` that says what is kept about people and who handles it. You can set
+  a contact address on it. See [Hosting for other households](docs/hosting-for-others.md).
+
+## How it works
+
+One Cloudflare Worker serves the app and its API. Each household's list lives in its own Durable
+Object, and sign-in, households, members and invitations live in a D1 database. Emails go through
+Plunk. The phone keeps its own copy of the list and syncs when it can, so it works offline. The
+operator looks after the deployment with a command line tool (`scripts/admin.ts`) that reads a token
+file on their own computer.
 
 ## What you need before you start
 
@@ -72,23 +89,25 @@ follow the main branch.
 `npx wrangler login` opens a browser to log in to Cloudflare.
 
 `npm run setup` asks up to six questions: a Worker name, an app name and an optional custom domain,
-and, on the first deploy, the addresses allowed to sign in, the sender address and the Plunk key.
-Both people's addresses go in the one question, separated by commas. Later changes are under
-[People](docs/self-hosting.md#people). The setup checks the answers, and then creates the
-database, deploys the Worker and makes the list ready. Run `npm run setup -- --dry-run` first to see
-the steps without changing anything.
+and, on the first deploy, the addresses of the first household's people, the sender address and the
+Plunk key. The addresses go in the one question, separated by commas (up to 10; the first is the
+household's owner). Setup checks the answers, and then creates the database, deploys the Worker,
+makes the first household and emails each person an invitation. Adding people later is under
+[People](docs/self-hosting.md#people). Run `npm run setup -- --dry-run` first to see the steps
+without changing anything.
 
 A good run prints one line per step and then where to go:
 
 ```text
-[1/8] Check the Cloudflare login: done
-[2/8] Find or create the D1 database: done
-[3/8] Write .provisions.local.json and the Wrangler configuration: done
-[4/8] Apply the D1 migrations: done
-[5/8] Find or create the admin token file: done
-[6/8] Build the app: done
-[7/8] Deploy the Worker: done
-[8/8] Wait for the deployment and set up the list: done
+[1/9] Check the Cloudflare login: done
+[2/9] Find or create the D1 database: done
+[3/9] Write .provisions.local.json and the Wrangler configuration: done
+[4/9] Apply the D1 migrations: done
+[5/9] Find or create the admin token file: done
+[6/9] Build the app: done
+[7/9] Deploy the Worker: done
+[8/9] Wait for the deployment: done
+[9/9] Make the first household: done
 
 Setup is finished. Next:
   1. Open https://<your-address> on a phone and sign in ...
@@ -106,8 +125,9 @@ Then, on each phone:
 - Android: open it in Chrome, then use the install prompt or the menu and choose Add to Home
   screen.
 
-Sign in with one of your addresses (the code comes by email). Opened from the home screen, the app
-has no browser bar, and after the first load it works offline.
+Sign in with an address you gave for the first household (the code comes by email, and so does the
+invitation). Opened from the home screen, the app has no browser bar, and after the first load it
+works offline.
 
 If the sign-in email does not arrive, see
 [The sign-in email does not arrive](docs/self-hosting.md#the-sign-in-email-does-not-arrive).
@@ -115,10 +135,10 @@ If the sign-in email does not arrive, see
 ## Guides
 
 - [Self-hosting](docs/self-hosting.md): the setup in detail, doing it by hand, the email domain,
-  people, secrets, backups, costs and limits.
+  people, secrets and settings, backups, costs and limits.
 - [Importing your history](docs/import.md): a simple CSV (with a template) or a Todoist export
 - [Connecting Claude](docs/claude-connector.md): let Claude add items to the list.
-- [Upgrading](docs/upgrading.md)
+- [Upgrading](docs/upgrading.md), including the step from the single-household release.
 - [Hosting for other households](docs/hosting-for-others.md): inviting people who are not your family,
   what you can see, limits, and moving to a custom domain.
 - [Contributing](CONTRIBUTING.md), including how to run the tests
@@ -127,7 +147,7 @@ If the sign-in email does not arrive, see
 
 ## What it deliberately does not do
 
-- Run as a hosted service or have more than one household per deployment.
+- Run as a hosted service: there is no sign-up page, and you run your own deployment.
 - Group items by aisle or category, or learn the order of a shop.
 - Send notifications, or sync while the app is closed.
 - Show who added an item.
@@ -135,6 +155,8 @@ If the sign-in email does not arrive, see
 - Use email services other than Plunk, or sign in with a password or a social account.
 - Import from other apps directly (arrange your list into the simple CSV instead), or keep syncing
   with another list app afterwards.
+- Let a person delete their own account or download their list from the app. The operator does
+  both, on request.
 - Ship native iOS or Android apps.
 
 ## Support
