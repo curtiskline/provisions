@@ -119,8 +119,10 @@ If the sign-in email does not arrive, see
 - [Importing your history](docs/import.md): a simple CSV (with a template) or a Todoist export
 - [Connecting Claude](docs/claude-connector.md): let Claude add items to the list.
 - [Upgrading](docs/upgrading.md)
+- [Hosting for other households](docs/hosting-for-others.md): inviting people who are not your family,
+  what you can see, limits, and moving to a custom domain.
 - [Contributing](CONTRIBUTING.md), including how to run the tests
-- [Reporting a security problem](SECURITY.md)
+- [Reporting a security problem](SECURITY.md), and how households are kept apart
 - [Testing a new deployment on real phones](docs/go-live-checklist.md)
 
 ## What it deliberately does not do

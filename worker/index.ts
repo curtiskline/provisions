@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { type Handler, Hono } from "hono";
 import { MCP_PATH } from "../shared/connector-key.ts";
 import { handleAdmin } from "./admin.ts";
 import { handleConnector } from "./connector.ts";
@@ -13,6 +13,7 @@ import {
   handleHouseholdRename,
 } from "./household-routes.ts";
 import { getHousehold } from "./households.ts";
+import { PRIVACY_HEADERS, renderPrivacyPage } from "./privacy.ts";
 import {
   type AppEnv,
   authConfigured,
@@ -26,6 +27,15 @@ import { handleSync } from "./sync.ts";
 export { Household } from "./household.ts";
 
 const app = new Hono<AppEnv>();
+
+// The privacy page: written here (not part of the app) so it opens as a plain link with no session and
+// shows this deployment's own name and contact address. Not under /api/, so none of the session
+// middleware below touches it. wrangler.base.jsonc sends the path to the Worker first and the service
+// worker is told to leave it alone (shared/worker-pages.ts lists both).
+const privacyPage: Handler<AppEnv> = (c) =>
+  new Response(renderPrivacyPage(c.env), { headers: PRIVACY_HEADERS });
+app.get("/privacy", privacyPage);
+app.get("/privacy/", privacyPage);
 
 // Plain HTTP is refused before anything else looks at the request (cookies are Secure, and a
 // code or session must never cross the wire in clear). Local dev and the Playwright preview

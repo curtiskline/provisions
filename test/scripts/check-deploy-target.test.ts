@@ -190,3 +190,29 @@ function fakeSecrets(): Record<string, string> {
     for (const [key, value] of Object.entries(before)) process.env[key] = value;
   }
 }
+
+describe("deploy target check: the address settings", () => {
+  test("a local file with contactEmail and keepWorkersDev is a valid target", () => {
+    ready();
+    put(
+      ".provisions.local.json",
+      JSON.stringify({
+        workerName: "my-list",
+        d1DatabaseId: REAL_ID,
+        customDomain: "list.example.com",
+        keepWorkersDev: true,
+        contactEmail: "help@example.com",
+      }),
+    );
+    expect(checkTarget(root)).toEqual([]);
+  });
+
+  test("keepWorkersDev without a custom domain is refused, naming the setting", () => {
+    ready();
+    put(
+      ".provisions.local.json",
+      JSON.stringify({ workerName: "my-list", d1DatabaseId: REAL_ID, keepWorkersDev: true }),
+    );
+    expect(checkTarget(root).join("\n")).toContain("keepWorkersDev");
+  });
+});

@@ -48,6 +48,60 @@ describe("config-to-wrangler", () => {
     expect(read(custom).routes?.[0]?.pattern).toBe("list.example.com");
   });
 
+  test("keepWorkersDev keeps the workers.dev address on next to the custom domain", () => {
+    const both = tree({ customDomain: "list.example.com", keepWorkersDev: true });
+    generate(both);
+    expect(read(both).workers_dev).toBe(true);
+    expect(read(both).routes?.[0]?.pattern).toBe("list.example.com");
+    // Left out or false: the custom domain is the only address.
+    for (const local of [
+      { customDomain: "list.example.com" },
+      { customDomain: "list.example.com", keepWorkersDev: false },
+    ]) {
+      const dir = tree(local);
+      generate(dir);
+      expect(read(dir).workers_dev).toBe(false);
+    }
+  });
+
+  test("keepWorkersDev is a boolean and needs a custom domain", () => {
+    expect(() => generate(tree({ keepWorkersDev: true }))).toThrow(/needs "customDomain"/);
+    for (const bad of ["true", "false", 1, null]) {
+      expect(() =>
+        generate(tree({ customDomain: "list.example.com", keepWorkersDev: bad })),
+      ).toThrow(/true or false/);
+    }
+    // false without a domain says nothing the default does not already say.
+    const dir = tree({ keepWorkersDev: false });
+    generate(dir);
+    expect(read(dir).workers_dev).toBe(true);
+  });
+
+  test("contactEmail becomes the plain variable CONTACT_EMAIL, never a secret name", () => {
+    const dir = tree({ contactEmail: " help@example.com " });
+    generate(dir);
+    expect(read(dir).vars.CONTACT_EMAIL).toBe("help@example.com");
+    expect(read(dir).secrets?.required).not.toContain("CONTACT_EMAIL");
+    const local = tree({ contactEmail: "help@example.com" });
+    generate(local, "local");
+    expect(read(local).secrets?.required).not.toContain("CONTACT_EMAIL");
+    expect(read(local).vars.CONTACT_EMAIL).toBe("help@example.com");
+    const none = tree();
+    generate(none);
+    expect(read(none).vars.CONTACT_EMAIL).toBeUndefined();
+  });
+
+  test.each([
+    "not an address",
+    "a@b",
+    "<a@example.com>",
+    'a"b@example.com',
+    "a@example.com, b@example.com",
+    `${"a".repeat(250)}@example.com`,
+  ])("contactEmail %j is refused", (bad) => {
+    expect(() => generate(tree({ contactEmail: bad }))).toThrow(/contactEmail/);
+  });
+
   test("declares the required secrets", () => {
     const dir = tree();
     generate(dir);

@@ -16,15 +16,30 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isContactAddress } from "../shared/contact.ts";
 
 export type LocalConfig = {
   workerName?: string;
   appName?: string;
   d1DatabaseId?: string;
   customDomain?: string;
+  /** Shown on the privacy page as the person to ask. Becomes the plain variable CONTACT_EMAIL. */
+  contactEmail?: string;
+  /**
+   * `true` keeps the workers.dev address working next to the custom domain, for a move between the
+   * two. A JSON boolean, not a string: the string "false" would be a trap. Needs `customDomain`.
+   */
+  keepWorkersDev?: boolean;
 };
 
-const LOCAL_KEYS = ["workerName", "appName", "d1DatabaseId", "customDomain"] as const;
+const LOCAL_KEYS = [
+  "workerName",
+  "appName",
+  "d1DatabaseId",
+  "customDomain",
+  "contactEmail",
+  "keepWorkersDev",
+] as const;
 
 export type ConfigForm = "deploy" | "local";
 
@@ -77,10 +92,29 @@ export function validateLocal(raw: unknown, source = ".provisions.local.json"): 
     if (!(LOCAL_KEYS as readonly string[]).includes(key)) {
       throw new Error(`${source}: unknown key "${key}" (allowed: ${LOCAL_KEYS.join(", ")})`);
     }
+    if (key === "keepWorkersDev") {
+      if (typeof value !== "boolean") {
+        throw new Error(`${source}: "keepWorkersDev" must be true or false (not a string)`);
+      }
+      result.keepWorkersDev = value;
+      continue;
+    }
     if (typeof value !== "string" || value.trim() === "") {
       throw new Error(`${source}: "${key}" must be a non-empty string`);
     }
-    result[key as keyof LocalConfig] = value.trim();
+    const text = value.trim();
+    if (key === "contactEmail" && !isContactAddress(text)) {
+      throw new Error(`${source}: "contactEmail" must be one email address`);
+    }
+    (result as Record<string, string>)[key] = text;
+  }
+  // Without a custom domain the workers.dev address is the only address and is always on, so the
+  // setting would do nothing. Refusing it catches a mistyped or deleted customDomain line, which
+  // would otherwise look fine and leave the deployment on its workers.dev address.
+  if (result.keepWorkersDev === true && result.customDomain === undefined) {
+    throw new Error(
+      `${source}: "keepWorkersDev" needs "customDomain" (without one, workers.dev is already on)`,
+    );
   }
   return result;
 }
@@ -106,16 +140,20 @@ export function buildConfig(
   }
   if (local.workerName) config.name = local.workerName;
   if (local.appName) config.vars = { ...config.vars, APP_NAME: local.appName };
+  // A plain variable, not a secret (it is printed on the privacy page), so it is never listed in
+  // `secrets.required` in either form and cannot clash with it.
+  if (local.contactEmail) config.vars = { ...config.vars, CONTACT_EMAIL: local.contactEmail };
   if (local.d1DatabaseId) {
     // Keep the base entry (binding, migrations_dir) and add the real id to it.
     const baseDbs = Array.isArray(base.d1_databases) ? base.d1_databases : [];
     const first = (baseDbs[0] ?? { binding: "DB", database_name: "provisions" }) as object;
     config.d1_databases = [{ ...first, database_id: local.d1DatabaseId }, ...baseDbs.slice(1)];
   }
-  // A deployment needs exactly one address: its custom domain, or else its workers.dev URL.
+  // A deployment has one address: its custom domain, or else its workers.dev URL. During a move
+  // from one to the other, `keepWorkersDev` leaves both on.
   if (local.customDomain) {
     config.routes = [{ pattern: local.customDomain, custom_domain: true }];
-    config.workers_dev = false;
+    config.workers_dev = local.keepWorkersDev === true;
   } else {
     config.workers_dev = true;
   }

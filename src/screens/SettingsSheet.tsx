@@ -217,6 +217,15 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
         >
           <span className="font-medium">Household</span>
         </button>
+        <a
+          href="/privacy"
+          className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3"
+        >
+          <span className="font-medium">Privacy</span>
+          <span className="text-muted" aria-hidden="true">
+            Read
+          </span>
+        </a>
 
         <button
           type="button"

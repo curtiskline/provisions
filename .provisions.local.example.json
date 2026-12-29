@@ -2,5 +2,7 @@
   "workerName": "provisions",
   "appName": "Provisions",
   "d1DatabaseId": "00000000-0000-0000-0000-000000000000",
-  "customDomain": "list.example.com"
+  "customDomain": "list.example.com",
+  "contactEmail": "you@example.com",
+  "keepWorkersDev": false
 }

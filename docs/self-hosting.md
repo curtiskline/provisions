@@ -6,6 +6,10 @@ version is in the [README](../README.md): `npm install`, then `npm run setup`.
 Placeholders are in `<angle brackets>`. Never paste a real secret into a file in this repository, a
 commit or an issue.
 
+Other guides: [Hosting for other households](hosting-for-others.md) (inviting people who are not your
+family, what you can see, limits, moving to a custom domain), [Connecting Claude](claude-connector.md),
+[Upgrading](upgrading.md) and [Security](../SECURITY.md) (how households are kept apart).
+
 Developed and tested on macOS. Linux should work the same. On Windows use WSL.
 
 ## Using the admin tool
@@ -386,6 +390,7 @@ The settings are optional:
 | `APP_URL` | The site's own address, `https://host` with no path, used only in invitation emails (never taken from a request). Setup sets it. | Missing or invalid: invitations are recorded but not emailed, and the tool says so. |
 | `EMAIL_SENDING` | The exact value `off` stops every email the Worker would send, invitations and sign-in codes alike. | Anything else, or unset, sends. For testing only. |
 | `ADMIN_SIGN_IN_CODES` | The exact value `on` lets the admin tool's `sign-in-code` command work. | Anything else: the route answers as if it did not exist and the tool says codes are switched off. Setup never sets it. |
+| `CONTACT_EMAIL` | The address the privacy page (`/privacy`) gives people to write to. Not a secret. Set it as `contactEmail` in `.provisions.local.json` and deploy; do not use `wrangler secret put`. | Unset: the page says to ask the person who invited you. |
 | `ALLOWED_EMAILS` | Old deployments only: an additional gate on who may sign in. See [people](#people). | Takes effect at once. |
 
 Locally, `npm run dev` and the browser tests use a LOCAL form of the generated Wrangler config

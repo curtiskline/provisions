@@ -144,6 +144,12 @@ export interface Answers {
   workerName: string;
   appName: string;
   customDomain: string | undefined;
+  /**
+   * Settings setup never asks about but must not lose when it rewrites .provisions.local.json:
+   * dropping keepWorkersDev would switch the workers.dev address off on the next deploy.
+   */
+  contactEmail?: string;
+  keepWorkersDev?: boolean;
 }
 
 export interface SecretAnswers {
@@ -481,7 +487,16 @@ async function gatherPlan(run: Run): Promise<Plan> {
     "no domain: pass --domain <host> or --domain none",
   );
   const customDomain = validateDomain(domainText);
-  const answers: Answers = { workerName, appName, customDomain };
+  const answers: Answers = {
+    workerName,
+    appName,
+    customDomain,
+    ...(existing.contactEmail !== undefined ? { contactEmail: existing.contactEmail } : {}),
+    // Only with a custom domain: the file is refused otherwise (validateLocal).
+    ...(existing.keepWorkersDev === true && customDomain !== undefined
+      ? { keepWorkersDev: true }
+      : {}),
+  };
 
   const saved = existing.d1DatabaseId;
   const savedDatabaseId =
@@ -605,6 +620,8 @@ function localConfigText(answers: Answers, databaseId: string): string {
     workerName: answers.workerName,
     appName: answers.appName,
     ...(answers.customDomain ? { customDomain: answers.customDomain } : {}),
+    ...(answers.contactEmail !== undefined ? { contactEmail: answers.contactEmail } : {}),
+    ...(answers.keepWorkersDev === true ? { keepWorkersDev: true } : {}),
     d1DatabaseId: databaseId,
   };
   return `${JSON.stringify(config, null, 2)}\n`;
