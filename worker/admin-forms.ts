@@ -58,7 +58,7 @@ import { operatorInvitesSince } from "./households.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** An internal id (a user id or an invitation id): letters, digits, hyphen, underscore. Checked before any query. */
-const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_NAME_FIELD = 200;
 const MAX_ADDRESSES_FIELD = 4000;
 const MAX_ADDRESS_FIELD = 254;
@@ -66,12 +66,12 @@ const MAX_ADDRESS_FIELD = 254;
 // ---- small shared pieces ----------------------------------------------------------------------------
 
 /** One form field: present, a string, and no longer than `max`; else null. */
-function field(form: URLSearchParams | undefined, name: string, max: number): string | null {
+export function field(form: URLSearchParams | undefined, name: string, max: number): string | null {
   const value = form?.get(name);
   return typeof value === "string" && value.length <= max ? value : null;
 }
 
-const confirmed = (form: URLSearchParams | undefined) => form?.get("confirm") === "yes";
+export const confirmed = (form: URLSearchParams | undefined) => form?.get("confirm") === "yes";
 
 /**
  * What the actions get. `origin` only becomes the base URL and trusted origin of the Better Auth
@@ -79,7 +79,7 @@ const confirmed = (form: URLSearchParams | undefined) => form?.get("confirm") ==
  * it here. It must never be the admin host name, so it is the app's own address (APP_URL) when that
  * is set and valid, and the request's origin only when it is not.
  */
-function depsOf(ctx: AdminContext): ActionDeps {
+export function depsOf(ctx: AdminContext): ActionDeps {
   return {
     env: ctx.env,
     origin: siteAddress(ctx.env.APP_URL) ?? ctx.url.origin,
@@ -88,7 +88,7 @@ function depsOf(ctx: AdminContext): ActionDeps {
 }
 
 /** The one line for a performed action. Counts and the household id only. */
-function logAction(action: string, log: ActionLog | undefined, household?: string): void {
+export function logAction(action: string, log: ActionLog | undefined, household?: string): void {
   if (log === undefined) return;
   const id = log.household ?? household;
   console.log(
@@ -101,7 +101,7 @@ function logAction(action: string, log: ActionLog | undefined, household?: strin
   );
 }
 
-const fail = (ctx: AdminContext) => notFoundPage({ env: ctx.env, operator: ctx.operator });
+export const fail = (ctx: AdminContext) => notFoundPage({ env: ctx.env, operator: ctx.operator });
 
 function respond(
   ctx: AdminContext,
@@ -116,11 +116,13 @@ function respond(
   );
 }
 
-const paragraphs = (lines: string[]) => lines.map((l) => `<p>${esc(l)}</p>`).join("");
-const back = (href: string, text: string) => `<p><a href="${href}">${esc(text)}</a></p>`;
+export const paragraphs = (lines: string[]) => lines.map((l) => `<p>${esc(l)}</p>`).join("");
+export const back = (href: string, text: string) => `<p><a href="${href}">${esc(text)}</a></p>`;
 
-type Confirm = {
+export type Confirm = {
   title: string;
+  /** The navigation link to mark as the current page (default: Households). */
+  current?: NavKey;
   lines: string[];
   action: string;
   hidden: [string, string][];
@@ -132,18 +134,19 @@ type Confirm = {
 };
 
 /** The confirmation page every action uses: says what will happen, and does nothing. */
-function confirmPage(ctx: AdminContext, c: Confirm): Response {
+export function confirmPage(ctx: AdminContext, c: Confirm): Response {
   const body =
     `<h1>${esc(c.title)}</h1>${paragraphs(c.lines)}${c.extra ?? ""}` +
     `<div class="row">${postForm(c.action, [...c.hidden, ["confirm", "yes"]], c.button, {
       primary: true,
       ...(c.danger ? { danger: true } : {}),
     })}<a href="${c.backHref}">Back</a></div>`;
-  return respond(ctx, c.title, body);
+  return respond(ctx, c.title, body, 200, c.current);
 }
 
-type Result = {
+export type Result = {
   title: string;
+  current?: NavKey;
   kind: "info" | "warning" | "error";
   message: string;
   status: number;
@@ -153,11 +156,11 @@ type Result = {
 };
 
 /** The result page every action uses. */
-function resultPage(ctx: AdminContext, r: Result): Response {
+export function resultPage(ctx: AdminContext, r: Result): Response {
   const body =
     `<h1>${esc(r.title)}</h1>${notice(r.kind, r.message)}${r.extra ?? ""}` +
     back(r.backHref, r.backLabel);
-  return respond(ctx, r.title, body, r.status);
+  return respond(ctx, r.title, body, r.status, r.current);
 }
 
 /** Refuses an invitation request over the day's ceiling: nothing is made. */
@@ -264,9 +267,13 @@ export type PersonAction = {
   ): Promise<{ log?: ActionLog; result: Omit<Result, "title" | "backHref" | "backLabel"> }>;
 };
 
-const info = (message: string, status = 200) => ({ kind: "info" as const, message, status });
-const problem = (message: string, status: number) => ({ kind: "error" as const, message, status });
-const BAD = problem("That request could not be understood. Nothing was changed.", 400);
+export const info = (message: string, status = 200) => ({ kind: "info" as const, message, status });
+export const problem = (message: string, status: number) => ({
+  kind: "error" as const,
+  message,
+  status,
+});
+export const BAD = problem("That request could not be understood. Nothing was changed.", 400);
 
 /** Every action that names a person on a household's page (the invite and create forms are their own handlers). */
 export const PERSON_ACTIONS: PersonAction[] = [];

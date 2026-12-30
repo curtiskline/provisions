@@ -9,6 +9,7 @@
 //   removeMemberAction      remove a member (an owner too: only the operator may)
 //   endSessionsAction       end every session of a person
 //   revokeConnectorKeyAction  revoke a member's connector key
+//   createLinkAction, listLinksAction, revokeLinkAction  make, list and revoke invite links
 //
 // What stays with the caller: resolving WHICH household (the `household` parameter, "the only
 // household", `no_household`, `household_required`), reading and capping the request, and
@@ -24,7 +25,7 @@
 import { FIRST_HOUSEHOLD_ID, normalizeAddress } from "../shared/household-rules.ts";
 import { listPermits, normalizeEmail } from "./allowlist.ts";
 import { revokeKeyOfMember } from "./connector-keys.ts";
-import { emailInvitation, type InvitationOutcome } from "./email/invitation.ts";
+import { emailInvitation, type InvitationOutcome, siteAddress } from "./email/invitation.ts";
 import type { Env } from "./env.ts";
 import { existingHouseholdId, type HouseholdId, householdStub } from "./household-ref.ts";
 import {
@@ -40,6 +41,7 @@ import {
   resetCodeAllowance,
   rollBackNewHousehold,
 } from "./households.ts";
+import { type LinkRow, listLinks, makeLink, revokeLink } from "./invite-links.ts";
 import { authConfigured, authForEnv } from "./session.ts";
 
 /**
@@ -94,10 +96,25 @@ export const emailAnswer = (outcome: InvitationOutcome): EmailAnswer =>
 
 // ---- create a household ---------------------------------------------------------------------------
 
+/** `via-link`: no email is sent for a household made through an invite link (the person asks for their own code). */
 export type CreateInvitationResult =
   | { email: string; outcome: "void" }
   | { email: string; outcome: "emailed" }
-  | { email: string; outcome: "not-emailed"; reason: Exclude<NotEmailedReason, "void"> };
+  | {
+      email: string;
+      outcome: "not-emailed";
+      reason: Exclude<NotEmailedReason, "void"> | "via-link";
+    };
+
+/** How a household is made when it is not the operator naming it. */
+export interface CreateHouseholdOptions {
+  /**
+   * The invite link the household is made through. The invitation rows carry it, the address's
+   * code allowance is NOT reset (a stranger holding a link must not be able to reset anyone's) and no
+   * invitation email is sent: the person is about to ask for a sign-in code themselves.
+   */
+  linkId?: string;
+}
 
 export type CreateHouseholdError =
   | "invalid_name"
@@ -124,11 +141,13 @@ export type CreateHouseholdResult =
  * own a new household, makes the rows, readies the household's object, emails each usable
  * invitation (its outcome and reason are in the result, per address) and takes everything back if
  * the household cannot be made whole. `name` and `emails` are whatever the caller received.
+ * With `options.linkId` it is made through an invite link: see `CreateHouseholdOptions`.
  */
 export async function createHouseholdAction(
   deps: ActionDeps,
   name: unknown,
   emails: unknown,
+  options?: CreateHouseholdOptions,
 ): Promise<CreateHouseholdResult> {
   const { env } = deps;
   if (typeof name !== "string" || name.length > MAX_NAME_INPUT) {
@@ -149,7 +168,15 @@ export async function createHouseholdAction(
       log: { counts: { created: 0, ownerVoid: 1 } },
     };
   }
-  const created = await createHousehold(env.DB, name, emails as string[], env.ALLOWED_EMAILS);
+  const linkId = options?.linkId ?? null;
+  const created = await createHousehold(
+    env.DB,
+    name,
+    emails as string[],
+    env.ALLOWED_EMAILS,
+    Date.now(),
+    linkId,
+  );
   if (created.outcome !== "created") {
     return {
       ok: false,
@@ -223,6 +250,21 @@ export async function createHouseholdAction(
     };
   }
   const householdName = stored?.name ?? "";
+  if (linkId !== null) {
+    // Through a link: nothing is sent and no allowance is reset (see CreateHouseholdOptions).
+    return {
+      ok: true,
+      id: hid,
+      name: householdName,
+      invitations: ordered.map(
+        (address): CreateInvitationResult =>
+          voided.has(address)
+            ? { email: address, outcome: "void" }
+            : { email: address, outcome: "not-emailed", reason: "via-link" },
+      ),
+      log: { counts: { created: 1, addresses: ordered.length, emailed: 0 }, household: hid },
+    };
+  }
   // The operator gave these addresses a usable invitation: each starts a fresh code allowance.
   await resetCodeAllowance(env.DB, created.toEmail);
   const outcomes = new Map<string, InvitationOutcome>();
@@ -450,4 +492,75 @@ export async function revokeConnectorKeyAction(
   if (email === null) return { ok: false, error: "bad_request" };
   const revoked = await revokeKeyOfMember(deps.env.DB, household, email);
   return { ok: true, revoked, log: { counts: { revoked: revoked ? 1 : 0 }, household } };
+}
+
+// ---- invite links ---------------------------------------------------------------------------------
+
+/** The longest link id accepted before it is looked up. */
+const MAX_LINK_ID_LENGTH = 64;
+
+export type CreateLinkResult =
+  | {
+      ok: true;
+      id: string;
+      /** The whole link, built from APP_URL. It exists nowhere else: the caller shows it once and never logs it. */
+      url: string;
+      createdAt: number;
+      expiresAt: number;
+      maxUses: number;
+      log: ActionLog;
+    }
+  | { ok: false; error: "no_site_address" };
+
+/**
+ * Makes an invite link. The address in it is the deployment's own (`APP_URL`), never the host the
+ * request arrived on (which could be the admin host, or whatever a client chose): without a usable
+ * `APP_URL` nothing is made.
+ */
+export async function createLinkAction(deps: ActionDeps): Promise<CreateLinkResult> {
+  const site = siteAddress(deps.env.APP_URL);
+  if (site === null) return { ok: false, error: "no_site_address" };
+  const made = await makeLink(deps.env.DB);
+  return {
+    ok: true,
+    id: made.id,
+    url: `${site}/join/${made.token}`,
+    createdAt: made.createdAt,
+    expiresAt: made.expiresAt,
+    maxUses: made.maxUses,
+    log: { counts: { created: 1 } },
+  };
+}
+
+export type ListLinksResult = { ok: true; links: LinkRow[]; log: ActionLog };
+
+/** Every link, newest first, with its status. Never a token or a hash: the database holds neither. */
+export async function listLinksAction(deps: ActionDeps): Promise<ListLinksResult> {
+  const links = await listLinks(deps.env.DB);
+  return { ok: true, links, log: { counts: { links: links.length } } };
+}
+
+export type RevokeLinkResult =
+  | { ok: true; revoked: boolean; log: ActionLog }
+  | { ok: false; error: "bad_request" }
+  | { ok: false; error: "not_found"; log: ActionLog };
+
+/**
+ * Revokes a link. `revoked` is false when it already was (nothing changes, the first time stays on
+ * record). Households already made from it stay, and people who already gave their address can still
+ * finish signing in: only new uses stop.
+ */
+export async function revokeLinkAction(
+  deps: ActionDeps,
+  rawId: unknown,
+): Promise<RevokeLinkResult> {
+  if (typeof rawId !== "string" || rawId === "" || rawId.length > MAX_LINK_ID_LENGTH) {
+    return { ok: false, error: "bad_request" };
+  }
+  const outcome = await revokeLink(deps.env.DB, rawId);
+  if (outcome === "not-found") {
+    return { ok: false, error: "not_found", log: { counts: { revoked: 0 } } };
+  }
+  const revoked = outcome === "revoked";
+  return { ok: true, revoked, log: { counts: { revoked: revoked ? 1 : 0 } } };
 }

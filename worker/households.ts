@@ -794,10 +794,16 @@ export async function canOwnNewHousehold(
  * Read-only: how many invitation rows the operator made (`invited_by` IS NULL) at or after
  * `sinceMs`: every one, whether made from the command-line tool, by `household create` or from the
  * admin web pages, void and cancelled ones included. It counts requests to invite, not emails sent.
+ * Rows made through an invite link (`link_id` set) are not counted: a stranger redeeming a link is
+ * not the operator inviting, and must not use up the admin pages' daily ceiling (the link's own
+ * 10 uses are its limit).
  */
 export async function operatorInvitesSince(db: D1Database, sinceMs: number): Promise<number> {
   const row = await db
-    .prepare('SELECT COUNT(*) AS n FROM "invite" WHERE "invited_by" IS NULL AND "created_at" >= ?1')
+    .prepare(
+      `SELECT COUNT(*) AS n FROM "invite"
+       WHERE "invited_by" IS NULL AND "link_id" IS NULL AND "created_at" >= ?1`,
+    )
     .bind(sinceMs)
     .first<{ n: number }>();
   return row?.n ?? 0;
@@ -837,6 +843,9 @@ const isConstraintError = (error: unknown) =>
  * `household`, with the old family in it) before anything else can take that id. Only when no marker
  * exists after that (a fresh deployment with an empty list) does the new household take the id
  * `household`; otherwise it gets a random id.
+ *
+ * `linkId` is the invite link the household is made through, or null (the default). It is stored on
+ * every invitation row made here (`invite.link_id`) and changes nothing else.
  */
 export async function createHousehold(
   db: D1Database,
@@ -844,6 +853,7 @@ export async function createHousehold(
   rawAddresses: string[],
   rawAllowList: string | undefined | null,
   now: number = Date.now(),
+  linkId: string | null = null,
 ): Promise<CreateHouseholdResult> {
   await ensureFirstHousehold(db, rawAllowList, now);
   const name = cleanHouseholdName(rawName);
@@ -873,6 +883,7 @@ export async function createHousehold(
         index === 0 ? "owner" : "member",
         now,
         now + INVITE_TTL_MS,
+        linkId,
       ];
       statements.push(
         prepareBound(db, CANCEL_EXPIRED, values),
@@ -880,9 +891,9 @@ export async function createHousehold(
         db
           .prepare(
             `INSERT INTO "invite" ("id", "email", "household_id", "role", "invited_by", "created_at",
-                                   "expires_at", "used_at", "cancelled_at", "void")
+                                   "expires_at", "used_at", "cancelled_at", "void", "link_id")
              SELECT ?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, NULL,
-                    CASE WHEN ${KNOWN_ADDRESS} THEN 1 ELSE 0 END`,
+                    CASE WHEN ${KNOWN_ADDRESS} THEN 1 ELSE 0 END, ?7`,
           )
           .bind(...values),
       );

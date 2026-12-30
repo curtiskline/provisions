@@ -27,6 +27,7 @@ import { ADMIN_ROUTES } from "../../worker/admin.ts";
 import { createAuth } from "../../worker/auth.ts";
 import { createHousehold, inviteAsMember, inviteAsOperator } from "../../worker/households.ts";
 import app, { AUTH_ROUTES } from "../../worker/index.ts";
+import { makeLink } from "../../worker/invite-links.ts";
 import { op } from "../shared/op-helpers.ts";
 import { admin, batchesOf, becomeMemberWith, memberKey } from "./admin-helpers.ts";
 import {
@@ -344,6 +345,36 @@ const ROUTES: Record<string, Exercise> = {
   "GET /api/health": async (w) => ({
     text: await bodyOf(await call("/api/health", { env: w.env }), 200),
   }),
+  // Invite links are public and signed out: they read no household, and a household made through one
+  // is a new one that neither existing household can see. The answers carry no household data.
+  "POST /api/join/check": async (w) => {
+    const link = await makeLink(env.DB);
+    return {
+      text: await bodyOf(
+        await call("/api/join/check", { env: w.env, body: { token: link.token } }),
+        200,
+      ),
+    };
+  },
+  "POST /api/join": async (w) => {
+    const link = await makeLink(env.DB);
+    // With the plain environment, as household/create does: the household made is a new one, so its
+    // object is rightly not the actor's.
+    const res = await call("/api/join", {
+      env: NO_LIST,
+      body: { token: link.token, email: "cedar-owner@example.com", name: "Cedar Family" },
+    });
+    const text = await bodyOf(res, 200);
+    expect(JSON.parse(text)).toEqual({ ok: true });
+    const rows = (
+      await env.DB.prepare('SELECT "household_id" FROM "invite" WHERE "email" = ?1')
+        .bind("cedar-owner@example.com")
+        .all<{ household_id: string }>()
+    ).results;
+    expect(rows).toHaveLength(1);
+    expect([w.actor.householdId, w.victim.householdId]).not.toContain(rows[0]?.household_id);
+    return { text };
+  },
   "GET /api/session": async (w) => {
     const s = steering(w);
     const res = await call(`/api/session${s.query}`, {
@@ -976,6 +1007,30 @@ const ADMIN: Record<string, AdminCase> = {
       return { text, reachesObject: true };
     },
   },
+  // Links belong to the deployment, not to a household: made, listed and revoked by the operator.
+  "POST /api/admin/link/create": {
+    scope: "deployment",
+    status: 200,
+    run: async (w) => {
+      const res = await admin(
+        "/link/create",
+        {},
+        { env: { ...w.env, APP_URL: "https://list.example.com" } },
+      );
+      return { text: await bodyOf(res, 200) };
+    },
+  },
+  "POST /api/admin/links": { scope: "deployment", status: 200 },
+  "POST /api/admin/link/revoke": {
+    scope: "deployment",
+    status: 200,
+    run: async (w) => {
+      const link = await makeLink(env.DB);
+      return {
+        text: await bodyOf(await admin("/link/revoke", { id: link.id }, { env: w.env }), 200),
+      };
+    },
+  },
   "POST /api/admin/households": {
     scope: "deployment",
     status: 200,
@@ -1085,6 +1140,8 @@ const EXPECTED_HANDLERS = [
   "ALL /api/*", // the CSRF guard
   "ALL /api/auth/*",
   "GET /api/health",
+  "POST /api/join/check", // invite links: public, signed out, reads and writes no household list
+  "POST /api/join",
   "ALL /api/admin",
   "ALL /api/admin/*",
   "ALL /api/mcp",

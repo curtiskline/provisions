@@ -416,12 +416,15 @@ describe("hosts", () => {
       "GET /admin/households",
       "GET /admin/households/:id",
       "GET /admin/households/new",
+      "GET /admin/links",
       "POST /admin/households/:id/cancel-invitation",
       "POST /admin/households/:id/invite",
       "POST /admin/households/:id/remove-member",
       "POST /admin/households/:id/revoke-key",
       "POST /admin/households/:id/sign-out",
       "POST /admin/households/new",
+      "POST /admin/links/:id/revoke",
+      "POST /admin/links/new",
     ]);
   });
 });

@@ -45,10 +45,11 @@ export function humanBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
-export type NavKey = "overview" | "households";
+export type NavKey = "overview" | "households" | "links";
 const NAV: { key: NavKey; href: string; label: string }[] = [
   { key: "overview", href: "/admin/", label: "Overview" },
   { key: "households", href: "/admin/households", label: "Households" },
+  { key: "links", href: "/admin/links", label: "Invite links" },
 ];
 
 export type LayoutOptions = {
@@ -299,5 +300,7 @@ thead th.num { white-space: normal; }
 .acts .btn { min-height: 32px; padding: 0.15rem 0.6rem; font-size: 0.85rem; }
 @media (pointer: coarse) { .acts .btn { min-height: 44px; } }
 .row { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: center; margin: 1rem 0; }
+/* An invite link, shown once: one click selects all of it, so it can be copied without script. */
+.link { display: block; user-select: all; overflow-wrap: anywhere; font-family: ui-monospace, monospace; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem 0.8rem; margin: 0.75rem 0; }
 .pager { display: flex; gap: 1rem; align-items: center; margin: 1rem 0; }
 `;

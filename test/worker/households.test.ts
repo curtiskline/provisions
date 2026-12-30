@@ -221,6 +221,7 @@ describe("migration 0003", () => {
       "0002_connector_keys.sql",
       "0003_households.sql",
       "0004_connector_keys_by_user.sql",
+      "0005_invite_links.sql",
     ]);
     const squash = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
 
@@ -236,7 +237,8 @@ describe("migration 0003", () => {
         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'd1_%'
           AND name NOT IN ('household','member','invite','deployment_state','member_household_idx',
                            'invite_pending_email','invite_household_idx','invite_created_idx',
-                           'connector_user_key','connector_key_request','connector_key_request_user_idx')`,
+                           'connector_user_key','connector_key_request','connector_key_request_user_idx',
+                           'invite_link')`,
     );
     expect(existing.map((r) => r.name).sort()).toEqual(
       [

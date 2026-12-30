@@ -14,6 +14,7 @@ import {
   handleHouseholdRename,
 } from "./household-routes.ts";
 import { getHousehold } from "./households.ts";
+import { handleJoin, handleJoinCheck } from "./join-routes.ts";
 import { PRIVACY_HEADERS, renderPrivacyPage } from "./privacy.ts";
 import {
   type AppEnv,
@@ -113,6 +114,11 @@ app.all("/api/auth/*", async (c) => {
 
 app.get("/api/health", (c) => c.json({ ok: true }));
 
+// Invite links, for a person who opened one and has no session yet: after the CSRF guard (Origin and
+// JSON body checked), before requireHousehold. See worker/join-routes.ts.
+app.post("/api/join/check", handleJoinCheck);
+app.post("/api/join", handleJoin);
+
 // The deployer's admin routes. Exempt from csrfGuard and requireHousehold by design: the token check
 // inside handleAdmin is the only wall, and it decides by the raw path.
 app.all("/api/admin", handleAdmin);
@@ -158,7 +164,7 @@ app.all("/api/*", (c) => c.json({ error: "not_found" }, 404));
  * carrying the URL, the query string or anything else the client chose.
  */
 export function routeLabel(rawPath: string): string {
-  const match = /^\/api\/(sync|session|household|auth|admin|mcp|health)(?:\/|$)/.exec(rawPath);
+  const match = /^\/api\/(sync|session|household|auth|admin|mcp|health|join)(?:\/|$)/.exec(rawPath);
   return match?.[1] ?? "other";
 }
 

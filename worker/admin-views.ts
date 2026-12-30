@@ -29,6 +29,7 @@ import {
   type MemberDetail,
 } from "./admin-stats.ts";
 import type { HouseholdCounts } from "./household.ts";
+import { countActiveLinks } from "./invite-links.ts";
 import { APP_VERSION } from "./version.ts";
 
 const NOT_AVAILABLE = "not available";
@@ -52,7 +53,11 @@ const orNotSet = (value: string | undefined) => (value?.trim() ? value.trim() : 
 
 export const overview: AdminHandler = async (ctx) => {
   const { env } = ctx;
-  const totals = await deploymentTotals(env.DB, Date.now());
+  const now = Date.now();
+  const [totals, activeLinks] = await Promise.all([
+    deploymentTotals(env.DB, now),
+    countActiveLinks(env.DB, now),
+  ]);
   const allowList = (env.ALLOWED_EMAILS ?? "").trim() !== "";
   const warning =
     env.ADMIN_SIGN_IN_CODES === "on"
@@ -71,6 +76,7 @@ export const overview: AdminHandler = async (ctx) => {
       ["Active in the last 7 days", String(totals.active7)],
       ["Active in the last 30 days", String(totals.active30)],
       ["Invitations waiting", String(totals.invitationsWaiting)],
+      ["Invite links", `${activeLinks} active`],
       ["Sign-in codes sent in the last 24 hours", String(totals.codesSent24h)],
     ]) +
     "<h2>Service</h2>" +
@@ -85,7 +91,7 @@ export const overview: AdminHandler = async (ctx) => {
       ],
       "lines",
     ) +
-    `<p><a href="/admin/households">Households</a></p>`;
+    `<p><a href="/admin/households">Households</a> \u00b7 <a href="/admin/links">Invite links</a></p>`;
   return page(ctx, "Overview", "overview", body);
 };
 

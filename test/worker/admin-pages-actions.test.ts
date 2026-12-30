@@ -227,7 +227,7 @@ const ADMIN_404 = "<h1>Not found</h1>";
 // ---- the table ---------------------------------------------------------------------------------
 
 describe("the table of admin pages", () => {
-  test("is exactly these routes: six actions, their form, and the read pages", () => {
+  test("is exactly these routes: six actions, their form, the invite link pages and the read pages", () => {
     expect(ADMIN_PAGES.map((r) => `${r.method} ${r.pattern}`)).toEqual([
       "GET /admin/",
       "GET /admin",
@@ -240,6 +240,9 @@ describe("the table of admin pages", () => {
       "POST /admin/households/:id/sign-out",
       "POST /admin/households/:id/revoke-key",
       "POST /admin/households/:id/remove-member",
+      "GET /admin/links",
+      "POST /admin/links/new",
+      "POST /admin/links/:id/revoke",
       "GET /admin/admin.css",
     ]);
   });

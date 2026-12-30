@@ -152,6 +152,7 @@ export function resetDatabase() {
         "household",
         "member",
         "invite",
+        "invite_link",
         "deployment_state",
       ].map((t) => env.DB.prepare(`DELETE FROM "${t}"`)),
     );
