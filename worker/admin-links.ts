@@ -71,10 +71,10 @@ const RULES = (allowList: string | undefined | null) => [
     "Whoever uses it enters an email address and a household name, and becomes the owner of the " +
     "household they make. " +
     WHO_CAN(allowList),
-  "A use is taken when someone submits an address that gets a household (before they sign in), " +
-    "and is given back if the household cannot be made; an address that already has an account or " +
-    "a waiting invitation uses nothing. " +
-    `The invitation made this way waits ${WAIT_DAYS} days. During that time your own invitation, or a new household, for that same address cannot be used until you cancel the waiting invitation from that household's page.`,
+  "A use is counted when someone submits their address and a household is made for it, before " +
+    "they sign in. If they never sign in, the use stays counted and the empty household stays in " +
+    "the Households list.",
+  `The invitation made for them waits ${WAIT_DAYS} days. Until it is used or you cancel it from that household's page, another invitation or a new household for the same address is refused.`,
   "The link is shown once, when you make it: copy it then.",
 ];
 

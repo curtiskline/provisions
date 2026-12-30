@@ -217,10 +217,10 @@ describe("GET /admin/links", () => {
     );
     expect(without).not.toContain("allow-list");
     expect(without).toContain(
-      "A use is taken when someone submits an address that gets a household",
+      "A use is counted when someone submits their address and a household is made for it",
     );
-    expect(without).toContain("The invitation made this way waits 7 days.");
-    expect(without).toContain("cancel the waiting invitation from that household");
+    expect(without).toContain("The invitation made for them waits 7 days.");
+    expect(without).toContain("you cancel it from that household's page");
     const withList = (await get("/admin/links", { settings: { ALLOWED_EMAILS: "a@example.com" } }))
       .text;
     expect(withList).toContain("Addresses that are not on the allow-list cannot use the link.");
