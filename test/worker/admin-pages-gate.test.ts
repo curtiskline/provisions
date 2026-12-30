@@ -74,6 +74,9 @@ describe("a good request", () => {
       "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     );
     expect(res.headers.get("cache-control")).toBe("no-store");
+    // Not "no-referrer": under that a browser sends "Origin: null" with a same-origin form POST,
+    // and the gate then refuses every button on these pages (see shared/admin-headers.ts).
+    expect(res.headers.get("referrer-policy")).toBe("same-origin");
     expect(refusals()).toEqual([]);
   });
 

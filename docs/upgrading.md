@@ -259,6 +259,15 @@ the pages are off unless you set `adminDomain` and the three Access secrets, and
 admin pages show), and its "Last changed" date is 29 December 2026. If you host other people, read
 it again as they will.
 
+## Upgrading to 0.11.1 (admin page buttons)
+
+Version 0.11.1 fixes the admin pages: in 0.10.0 to 0.11.0 every button on them (invite, remove,
+create a household, make or revoke an invite link) answered "Not found", because the pages were
+sent with a header that made browsers leave the page's address out of the form they posted, and
+the Worker refuses an admin form that does not come from the admin pages. Reading the pages
+worked, and the command-line tool was not affected. There is no migration and nothing to set:
+deploy, then reload any admin page you have open.
+
 ## Upgrading to 0.11.0 (invite links)
 
 Version 0.11.0 adds invite links (see [Invite links](hosting-for-others.md#invite-links)). It has
