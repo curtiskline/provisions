@@ -5,8 +5,8 @@ offline, and the things you buy every week become one tap away as the list learn
 
 Provisions is for a small household that wants to own its list. You deploy your own copy to your own
 Cloudflare account. There is no hosted service and no sign-up page: people get in because someone
-invited them. You can also invite other households to use your deployment (see
-[Hosting for other households](docs/hosting-for-others.md)).
+invited them. You can also invite other households to use your deployment, by address or with an
+invite link (see [Hosting for other households](docs/hosting-for-others.md#invite-links)).
 
 <p align="center">
   <img src="docs/screenshots/list.png" width="230" alt="The shopping list: lines to buy, with checked lines below">
@@ -30,7 +30,8 @@ invited them. You can also invite other households to use your deployment (see
 - Households and invitations. One deployment can hold several households, and none can see
   another's list. The operator makes a household with the admin tool. After that its members invite
   people, cancel invitations, rename the household and remove people from Settings. Invitations
-  go out by email, and a household has at most 10 members.
+  go out by email, and a household has at most 10 members. The operator can also make an invite
+  link, which lasts 30 days and lets up to 10 people each start a household of their own.
 - Sign-in is a six-digit code sent by email to a member's address, or to an address that has been
   invited. There are no passwords.
 - Imports a simple CSV you can make from any list, or a Todoist export, so the grid starts out
@@ -142,7 +143,7 @@ If the sign-in email does not arrive, see
 - [Connecting Claude](docs/claude-connector.md): let Claude add items to the list.
 - [Upgrading](docs/upgrading.md), including the step from the single-household release.
 - [Hosting for other households](docs/hosting-for-others.md): inviting people who are not your family,
-  what you can see, limits, and moving to a custom domain.
+  invite links, what you can see, limits, and moving to a custom domain.
 - [Contributing](CONTRIBUTING.md), including how to run the tests
 - [Reporting a security problem](SECURITY.md), and how households are kept apart
 - [Testing a new deployment on real phones](docs/go-live-checklist.md)

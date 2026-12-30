@@ -29,7 +29,8 @@ the second form. The tool's commands are:
   revoke only; see [Connecting Claude](claude-connector.md)), all of them on one household;
 - on households: `households`, `household create`, `household delete`, `household restore-to` and
   `household new-epoch`;
-- on the whole deployment: `end-sessions` and `sign-in-code`.
+- on the whole deployment: `end-sessions`, `sign-in-code` and `link` (`link create`, `link list` and
+  `link revoke`: [invite links](hosting-for-others.md#invite-links)).
 
 A command that works on one household takes `--household <id>`. The ids are listed by
 `node scripts/admin.ts households`. Leave it out and the tool uses the deployment's only household;
@@ -301,6 +302,10 @@ node scripts/admin.ts household create "<name>" <address> [<address>...]
 It prints the household's id and, for each address, whether the invitation email was sent. The
 first address becomes the owner when they join. If an email could not be sent (see below), it says
 why, and you tell that person yourself: they open the site and sign in with the address.
+
+To let people start households of their own without knowing their addresses first, make an invite
+link with `node scripts/admin.ts link create`; see
+[Invite links](hosting-for-others.md#invite-links). It needs `APP_URL`, like invitation emails.
 
 A household's own members invite people from Settings in the app (Household, then "Invite someone"),
 and its owner can also remove people and rename the household there. The operator's `invite` is for

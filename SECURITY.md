@@ -13,7 +13,8 @@ real problem fixed as time allows.
 ## What is in scope
 
 - The Worker and its API: sign-in, sessions, households, membership and invitations, the sync
-  routes, the admin routes, the optional admin web pages and the connector route and its keys.
+  routes, the two public join routes (`/api/join/check` and `/api/join`), the admin routes, the
+  optional admin web pages and the connector route and its keys.
 - The admin tool and the setup script, for example a way to make them print or store a secret, or
   write household data inside the repository.
 - The app, for example a way to read or change another household's list, to get past sign-in, or to
@@ -73,6 +74,16 @@ it like a root password.
   make a new token, set it as the secret, sign everyone out, and compare exports.
 - If you host other people's households, see [Hosting for other households](docs/hosting-for-others.md)
   for what you may and may not do with it.
+
+## Invite links
+
+An invite link (see [Invite links](docs/hosting-for-others.md#invite-links)) lets someone who is not
+signed in make a household, so the two join routes are public. What protects them: the token is 256
+random bits and only its SHA-256 is stored, so reading the database gives no working link; a link
+that is unknown, expired, revoked or used up (and a body that cannot be read) gets one identical 404;
+an address that is already known gets the same answer as a success; and a link's 10 uses are taken
+by one guarded update, so simultaneous requests cannot make more. Someone who holds a link can use
+it: that is what a link is.
 
 ## The admin web pages
 

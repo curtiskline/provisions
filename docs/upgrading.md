@@ -259,6 +259,14 @@ the pages are off unless you set `adminDomain` and the three Access secrets, and
 admin pages show), and its "Last changed" date is 29 December 2026. If you host other people, read
 it again as they will.
 
+## Upgrading to 0.11.0 (invite links)
+
+Version 0.11.0 adds invite links (see [Invite links](hosting-for-others.md#invite-links)). It has
+one new migration, `0005`, which adds a table for the links and is applied by `npm run deploy`.
+There is nothing to do for an existing deployment: links are off until you make one, from the admin
+pages or with `node scripts/admin.ts link create`, and a link needs `APP_URL` to be set. The text of
+the privacy page did not change.
+
 ## Rolling back
 
 After the stores release has run, do not go back to a version from before it. That old version

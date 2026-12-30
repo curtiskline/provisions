@@ -225,7 +225,7 @@ export function JoinScreen({
           label="Household name"
           name="household-name"
           autoComplete="off"
-          placeholder="The Rivera family"
+          placeholder="For example: The Rivera family"
           maxLength={80}
           value={name}
           onChange={(event) => {

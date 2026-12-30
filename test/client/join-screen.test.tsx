@@ -136,7 +136,7 @@ describe("join screen: the form", () => {
     expect(m.el.querySelector("label[for]")).not.toBeNull();
     expect(text(m.el)).toContain("Your email");
     expect(text(m.el)).toContain("Household name");
-    expect(field(m, "household-name").placeholder).toBe("The Rivera family");
+    expect(field(m, "household-name").placeholder).toBe("For example: The Rivera family");
     expect(m.el.querySelector("a[href='/privacy']")).not.toBeNull();
     expect(button(m.el, "Send code")).not.toBeNull();
     expect(text(m.el)).not.toContain("!");
