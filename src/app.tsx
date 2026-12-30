@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   AppProvider,
   type AppServices,
@@ -6,8 +7,9 @@ import {
   useStoreSnapshot,
   useUpdateState,
 } from "./app-context.tsx";
-import { useRoute } from "./router.tsx";
+import { joinLinkFor, leaveJoinUrl, useRoute } from "./router.tsx";
 import { AddScreen } from "./screens/AddScreen.tsx";
+import { JoinScreen } from "./screens/JoinScreen.tsx";
 import { ListScreen } from "./screens/ListScreen.tsx";
 import { SignInScreen } from "./screens/SignInScreen.tsx";
 import {
@@ -56,6 +58,15 @@ function Ready() {
 function Current() {
   const { session } = useServices();
   const { phase } = useSession();
+  // An invite link, read once; its token lives only here until the person is signed in (or
+  // leaves for the ordinary sign-in), and then the address bar goes back to "/".
+  const [join, setJoin] = useState(() => joinLinkFor(window.location.pathname));
+  useEffect(() => {
+    if (join !== null && phase.kind === "ready") {
+      leaveJoinUrl();
+      setJoin(null);
+    }
+  }, [join, phase.kind]);
   switch (phase.kind) {
     case "starting":
       return <LoadingScreen />;
@@ -71,6 +82,18 @@ function Current() {
         />
       );
     case "sign-in":
+      if (join !== null) {
+        return (
+          <JoinScreen
+            token={join.token}
+            onSignedIn={(email) => session.signedIn(email)}
+            onLeave={() => {
+              leaveJoinUrl();
+              setJoin(null);
+            }}
+          />
+        );
+      }
       return (
         <SignInScreen
           needsConnection={phase.needsConnection}

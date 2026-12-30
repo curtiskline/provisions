@@ -4,6 +4,7 @@ import { createContext, type ReactNode, useContext, useSyncExternalStore } from 
 import type { LiveStore } from "../shared/stores.ts";
 import type { AuthClient } from "./auth/client.ts";
 import type { HouseholdClient } from "./auth/household.ts";
+import type { JoinClient } from "./auth/join.ts";
 import type { KeyValue } from "./auth/pending.ts";
 import { deriveStatus, type StatusChip } from "./data/status.ts";
 import type { LocalStore, StoreSnapshot } from "./data/store.ts";
@@ -19,6 +20,8 @@ export interface AppServices {
   auth: AuthClient;
   /** The household's own routes (people, invitations, name). Nothing it returns is kept. */
   household: HouseholdClient;
+  /** The invite-link routes (/join/<token>). */
+  join: JoinClient;
   storage: KeyValue;
   /** Device time in ms. */
   now(): number;
