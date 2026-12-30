@@ -52,6 +52,65 @@ your site and sign in with that exact address. The reason is printed next to the
 Choose household names that are plain words. The Worker refuses to email a name that looks like a
 link.
 
+## Invite links
+
+An invite link lets someone start their own household without you knowing their address first. You
+make a link and send it to the people you mean to invite. Whoever opens it enters an email address
+and a household name, signs in with the usual emailed code, and is the owner of the new household.
+
+Make one in either of two ways:
+
+- On the admin pages (see [Admin pages](#admin-pages-optional)), open "Invite links" and choose
+  "Make an invite link".
+- With the command-line tool:
+
+  ```sh
+  node scripts/admin.ts link create
+  ```
+
+  It prints the link, the date it stops working and how many households it can start. `link list`
+  shows your links (id, when made, when it expires, uses such as `3 of 10`, and status) and never a
+  link. `link revoke <id> --yes` stops a link from being used.
+
+The numbers are fixed: a link lasts 30 days and can start up to 10 households. There is no setting
+for either. When a link runs out, make another. The link is shown once, when you make it. Only a
+scrambled copy is kept, so it cannot be shown again; if you lose it, make a new one. A link needs
+`APP_URL` to be set (see [Self-hosting](self-hosting.md#the-secrets)), because the Worker writes the
+link from it and never from the address of a request. Without it, nothing is made and the tool and
+the page say so.
+
+**What the person sees.** The link opens a page headed "Start your household" with two boxes, their
+email address and a household name. They ask for a code, which is emailed to that address, type it,
+and are in, with an empty list, as the owner. The name can be changed later in Settings. A link that
+is unknown, expired, revoked or used up shows "This invite link no longer works." and says nothing
+about which of those it is.
+
+**How a use is counted.** A use is counted when someone submits their address and a household is
+made for it, which is before they sign in. If they never sign in, the use stays counted and the
+household stays in your list, empty. Someone who already has an account, or already holds a waiting
+invitation, is not given a household: the page answers as if it had worked, they just sign in as
+usual, and no use is counted. The same goes for an address that is not on `ALLOWED_EMAILS`, when
+that is set.
+
+**The invitation it makes.** The household is made with a waiting invitation for the address that
+was entered, and it lasts 7 days. No email is sent by the page; the person asks for their own code
+next. If they typed their address wrongly, nobody can sign in to that household and the use is
+spent. To correct it, cancel the invitation and invite the right address, from that household's
+page on the admin pages or with the tool (the household has no members yet, so `invite` works):
+
+```sh
+node scripts/admin.ts invite cancel <wrong-address> --yes --household <id>
+node scripts/admin.ts invite <right-address> --household <id>
+```
+
+**Revoking.** A revoked link stops working for anyone new. Households already made from it stay, and
+people who have already entered their address can still finish signing in.
+
+**Limits you should know about.** Anyone who holds the link can use it, and it is only a link: it
+can be forwarded or copied into another chat. Share it only with people you mean to invite, and
+revoke it when you are done. A link cannot be guessed (it is 256 random bits), but anyone who is
+handed one can use it.
+
 ## What members do themselves
 
 After the owner joins, the household looks after itself in the app's Settings.
@@ -139,7 +198,8 @@ deployment, a list of households, and a page for each household. They are option
 set them up. A single-household deployment does not need them.
 
 **What they are.** Pages at `/admin/` on a host name of their own, for you only. They show you how
-much the deployment is used and who is in it, and they offer six everyday actions.
+much the deployment is used and who is in it, and they offer six everyday actions, plus a page for
+[invite links](#invite-links).
 
 **What they are not.** They are not a second way into anyone's list, and not a replacement for the
 admin tool. None of their actions reads or changes what is on a list.
@@ -170,6 +230,8 @@ Each action asks you to confirm first:
 - remove a member;
 - sign a member out everywhere;
 - revoke a member's Claude connector key.
+
+The "Invite links" page makes and revokes invite links, with the same confirmation.
 
 The pages limit how many invitations you can ask for from them in a day (`MAX_PAGE_INVITES_PER_DAY`
 in `shared/limits.ts`). Everything else stays with the command-line tool, on purpose: deleting a
@@ -281,6 +343,7 @@ application in Zero Trust, and, if you like, the three secrets (`npx wrangler se
 | The email provider's quota, or an outage at Plunk | Sign-in codes and invitation emails do not arrive. The sign-in screen says, as always, "If this address was invited, a code is on its way"; nothing tells the person it failed. People already signed in stay signed in. | Check your Plunk account's quota and status (see [The sign-in email does not arrive](self-hosting.md#the-sign-in-email-does-not-arrive)). Tell people to wait. As a last resort for one stuck person, turn on `ADMIN_SIGN_IN_CODES`, use `sign-in-code <address>`, and turn it off again. |
 | Invitations: 10 members in a household, 10 invitations waiting at once, 10 invitations a day from one household, 100 invitations a day across the whole deployment (the constants are in `shared/household-rules.ts`) | The invitation is refused. A household that is full cannot add people until someone leaves or an invitation ends. | Wait until tomorrow, cancel an invitation that is no longer needed, or remove a member. An invitation lasts 7 days. |
 | Sign-in codes: 5 an hour and 10 in 24 hours for a member; 3 in 24 hours for an invited person who has not signed in yet (`worker/code-limit.ts`) | The code does not arrive, and the screen looks the same as before. | Wait. For an invited person who used up their 3: `invite cancel <address> --yes` and then `invite <address>` (or `household create`) gives a fresh allowance. It never does this for a member. |
+| An invite link: 30 days, 10 households | The page says "This invite link no longer works." | Make a new link (see [Invite links](#invite-links)). |
 | Too many tries on one network address | "Too many tries. Wait a minute and try again." | Wait a minute. |
 
 ## Moving to a custom domain

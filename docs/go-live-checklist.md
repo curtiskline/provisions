@@ -27,7 +27,9 @@ Commands that work on one household take `--household <id>` when the deployment 
 ## On each phone
 
 - [ ] The invitation email arrived (or `members` says it was not sent: check that `APP_URL` is set,
-      see [self-hosting](self-hosting.md#the-secrets)).
+      see [self-hosting](self-hosting.md#the-secrets)). If you use invite links instead, make one
+      with `node scripts/admin.ts link create`, open it on the phone, and check the sign-in code
+      arrives (see [invite links](hosting-for-others.md#invite-links)).
 - [ ] Open the address, ask for a code, and sign in with the invited address. Note how long the
       email took, and whether the phone offered to fill the code in.
 - [ ] Add the app to the home screen and open it from there.

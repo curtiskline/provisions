@@ -4055,3 +4055,211 @@ describe("review fixes in the admin tool", () => {
     expect(result.out).toContain("ADMIN_SIGN_IN_CODES=on");
   });
 });
+
+// ---- invite links ------------------------------------------------------------------------------
+
+// Made up and obviously wordy: not a real token.
+const LINK_URL = "https://list.example.com/join/this-is-only-a-made-up-link-for-the-tests";
+const LINK_ID = "11111111-2222-3333-4444-555555555555";
+const LINK_ROW = {
+  id: LINK_ID,
+  createdAt: 1_700_000_000_000,
+  expiresAt: 1_702_592_000_000,
+  maxUses: 10,
+  uses: 3,
+  revokedAt: null,
+  status: "active",
+};
+
+describe("the link commands", () => {
+  test("link create prints the link, the date it stops working, the number of households and that it is shown once", async () => {
+    const result = await run(["link", "create"], {
+      handler: () => ({
+        body: { ok: true, id: LINK_ID, url: LINK_URL, expiresAt: 1_702_592_000_000, maxUses: 10 },
+      }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toBe(
+      `Invite link: ${LINK_URL}\n` +
+        "It stops working on 2023-12-14 and can start up to 10 households.\n" +
+        "This is the only time the link is shown: it cannot be shown again, so copy it now (make another if it is lost).\n",
+    );
+    expect(result.calls.map((c) => [c.path, c.query, c.body])).toEqual([
+      ["/api/admin/link/create", "", {}],
+    ]);
+  });
+
+  test("link create is never repeated, and says plainly when APP_URL is not set", async () => {
+    const result = await run(["link", "create"], {
+      handler: () => ({ status: 409, body: { error: "no_site_address" } }),
+    });
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain("APP_URL) is not set on the server");
+    expect(result.err).toContain("Nothing was made");
+    expect(result.err).toContain("wrangler secret put APP_URL");
+    expect(result.calls).toHaveLength(1);
+    const down = await run(["link", "create"], { handler: () => ({ status: 503, body: {} }) });
+    expect(down.code).toBe(1);
+    expect(down.calls).toHaveLength(1);
+  });
+
+  test("link create refuses a refused token, a bad answer and extra words", async () => {
+    const refused = await run(["link", "create"], { handler: () => ({ status: 401, body: {} }) });
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain("refused the admin token");
+    for (const body of [
+      { ok: true, id: LINK_ID, url: "https://evil.example.net/other", expiresAt: 1, maxUses: 10 },
+      { ok: true, id: LINK_ID, url: "javascript:alert(1)/join/x", expiresAt: 1, maxUses: 10 },
+      { ok: true, id: LINK_ID, url: LINK_URL, expiresAt: "soon", maxUses: 10 },
+      { ok: true, id: LINK_ID, url: LINK_URL, expiresAt: 1, maxUses: "ten" },
+      {},
+    ]) {
+      const result = await run(["link", "create"], { handler: () => ({ body }) });
+      expect(result.code).toBe(1);
+      expect(result.err).toBe("unexpected answer to a link create request\n");
+      expect(result.out).toBe("");
+    }
+    const extra = await run(["link", "create", "now"]);
+    expect(extra.code).toBe(2);
+    expect(extra.calls).toEqual([]);
+  });
+
+  test("link list prints a small table and never a link", async () => {
+    const result = await run(["link", "list"], {
+      handler: () => ({
+        body: {
+          ok: true,
+          links: [
+            LINK_ROW,
+            {
+              ...LINK_ROW,
+              id: "second",
+              uses: 10,
+              status: "used-up",
+              url: LINK_URL,
+              token: "never-printed",
+            },
+            { ...LINK_ROW, id: "third", uses: 0, status: "revoked", revokedAt: 1_700_000_500_000 },
+          ],
+        },
+      }),
+    });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(
+      "id  made  expires  used  status\n" +
+        `${LINK_ID}  2023-11-14  2023-12-14  3 of 10  active\n` +
+        "second  2023-11-14  2023-12-14  10 of 10  used-up\n" +
+        "third  2023-11-14  2023-12-14  0 of 10  revoked\n",
+    );
+    expect(result.all).not.toContain("/join/");
+    expect(result.all).not.toContain("never-printed");
+    expect(result.calls.map((c) => [c.path, c.query])).toEqual([["/api/admin/links", ""]]);
+  });
+
+  test("link list says when there are none, and refuses a bad answer", async () => {
+    const none = await run(["link", "list"], {
+      handler: () => ({ body: { ok: true, links: [] } }),
+    });
+    expect(none.code).toBe(0);
+    expect(none.out).toBe("No invite links.\n");
+    for (const links of [
+      "nope",
+      [{ ...LINK_ROW, status: "weird" }],
+      [{ ...LINK_ROW, id: "bad id!" }],
+      [{ ...LINK_ROW, createdAt: "no" }],
+      [{ ...LINK_ROW, uses: -1 }],
+      [{ ...LINK_ROW, maxUses: null }],
+    ]) {
+      const result = await run(["link", "list"], {
+        handler: () => ({ body: { ok: true, links } }),
+      });
+      expect(result.code).toBe(1);
+      expect(result.err).toBe("unexpected answer to a link list request\n");
+    }
+    const failed = await run(["link", "list"], {
+      handler: () => ({ status: 404, body: { error: "not_found" } }),
+    });
+    expect(failed.code).toBe(1);
+    expect(failed.err).toContain("(404)");
+    const extra = await run(["link", "list", "all"]);
+    expect(extra.code).toBe(2);
+    expect(extra.calls).toEqual([]);
+  });
+
+  test("link revoke needs --yes and sends nothing without it", async () => {
+    const result = await run(["link", "revoke", LINK_ID]);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("Run it again with --yes to go ahead");
+    expect(result.calls).toEqual([]);
+  });
+
+  test("link revoke revokes, says when it already was, and explains an unknown id", async () => {
+    const done = await run(["link", "revoke", LINK_ID, "--yes"], {
+      handler: () => ({ body: { ok: true, revoked: true } }),
+    });
+    expect(done.code).toBe(0);
+    expect(done.out).toBe(
+      "Link revoked. Nobody new can use it; households already made from it stay.\n",
+    );
+    expect(done.calls.map((c) => [c.path, c.query, c.body])).toEqual([
+      ["/api/admin/link/revoke", "", { id: LINK_ID }],
+    ]);
+    const again = await run(["link", "revoke", LINK_ID, "--yes"], {
+      handler: () => ({ body: { ok: true, revoked: false } }),
+    });
+    expect(again.code).toBe(0);
+    expect(again.out).toBe("That link was already revoked. Nothing was changed.\n");
+    const unknown = await run(["link", "revoke", "nothing", "--yes"], {
+      handler: () => ({ status: 404, body: { error: "not_found" } }),
+    });
+    expect(unknown.code).toBe(1);
+    expect(unknown.out).toContain("There is no invite link with that id");
+    expect(unknown.out).toContain("Nothing was changed.");
+    expect(unknown.calls).toHaveLength(1);
+    const odd = await run(["link", "revoke", LINK_ID, "--yes"], {
+      handler: () => ({ body: { ok: true } }),
+    });
+    expect(odd.code).toBe(1);
+    expect(odd.err).toBe("unexpected answer to a link revoke request\n");
+  });
+
+  test("argument mistakes exit 2 and send nothing", async () => {
+    for (const argv of [
+      ["link"],
+      ["link", "make"],
+      ["link", "revoke", "--yes"],
+      ["link", "revoke", "a", "b", "--yes"],
+      ["link", "revoke", "not an id!", "--yes"],
+      ["link", "revoke", "a".repeat(65), "--yes"],
+    ]) {
+      const result = await run(argv);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+  });
+
+  test("--household is refused by every link command, and only link create prints a link", async () => {
+    for (const argv of [
+      ["link", "create"],
+      ["link", "list"],
+      ["link", "revoke", LINK_ID, "--yes"],
+    ]) {
+      const result = await run([...argv, "--household", "household"]);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.calls, argv.join(" ")).toEqual([]);
+    }
+    // The server is made to answer with a link on every route: only link create may print it.
+    const handler: Handler = () => ({
+      body: { ok: true, url: LINK_URL, links: [{ ...LINK_ROW, url: LINK_URL }], revoked: true },
+    });
+    for (const argv of [
+      ["link", "list"],
+      ["link", "revoke", LINK_ID, "--yes"],
+    ]) {
+      const result = await run(argv, { handler });
+      expect(result.all, argv.join(" ")).not.toContain(LINK_URL);
+    }
+  });
+});

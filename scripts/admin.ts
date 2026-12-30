@@ -17,6 +17,9 @@
 //   node scripts/admin.ts member remove <address> --yes [--household <id>]
 //   node scripts/admin.ts end-sessions <address>
 //   node scripts/admin.ts sign-in-code <address>
+//   node scripts/admin.ts link create
+//   node scripts/admin.ts link list
+//   node scripts/admin.ts link revoke <id> --yes
 //   node scripts/admin.ts connector-key list [--household <id>]
 //   node scripts/admin.ts connector-key revoke <address> [--household <id>]
 //
@@ -24,9 +27,14 @@
 // --household <id>; left out, it means the only household, and it is refused (listing the ids) when
 // there are several. The household is chosen ONCE at the start of a command, and every request that
 // command makes carries it, so one command can never mix households. end-sessions, sign-in-code,
-// households and household create are deployment-wide and refuse --household. connector-key list and
+// households, household create and the link commands are deployment-wide and refuse --household. connector-key list and
 // revoke work on one household (a key is made by its member in the app; there is no create here).
 // household delete REQUIRES --household, even when only one household exists.
+//
+// An invite link lasts 30 days and can start up to 10 households (the server fixes both). `link
+// create` prints the link itself, the one command that ever does: the server keeps only a hash, so
+// the link is shown once. `link list` shows ids, dates, uses and status, never a link. `link revoke`
+// stops new uses (households already made stay) and needs --yes.
 //
 // Every command except `import --dry-run` talks to the deployment named by --url or PROVISIONS_URL
 // (https only; plain http for localhost and 127.0.0.1) with the admin token from the owner-only
@@ -142,6 +150,9 @@ const USAGE = `Usage: node scripts/admin.ts <command> [options]
   member remove <address> --yes
   end-sessions <address>
   sign-in-code <address>
+  link create
+  link list
+  link revoke <id> --yes
   connector-key list
   connector-key revoke <address>
 
@@ -151,7 +162,7 @@ Household: init, import, export, restore, check, rekey, members, invite, member 
 connector-key list, connector-key revoke, household delete, household restore-to and household new-epoch work on one household. Pass
 --household <id> (ids are listed by the households command) to choose it; left out, the
 deployment's only household is used, and the command stops and lists the ids when there are
-several. end-sessions, sign-in-code, households and household create are
+several. end-sessions, sign-in-code, households, household create and the link commands are
 deployment-wide and refuse --household. import --dry-run sends nothing and ignores the choice.
 
 invite records an invitation and emails it (when the server has APP_URL set and email is not
@@ -193,6 +204,14 @@ through but its last step did not, so that phones fetch the list afresh. The lis
 While ALLOWED_EMAILS is set it is a gate on top of membership: an address not on it is refused,
 nothing is deleted. members marks the people and invitations it blocks; remove them (member remove,
 invite cancel) before deleting the list.
+
+link create makes an invite link: whoever opens it enters an address and a household name, signs
+in with the usual emailed code and owns the new household. It lasts 30 days and can start up to
+10 households (a household counts as used when it is made, even if the person never signs in). The
+link is printed once, by link create only; the server keeps just a hash, so make another if it is
+lost. It needs APP_URL set on the server. link list shows the newest links: id, when made, when it
+expires, uses and status (active, expired, used-up or revoked), never a link. link revoke <id> --yes
+stops new uses of a link (ids are in link list); households already made from it stay.
 
 sign-in-code only works while the server's ADMIN_SIGN_IN_CODES setting is on.
 
@@ -636,6 +655,7 @@ const BATCH_REPORT_EVERY = 10;
 
 const MAX_HOUSEHOLDS_READ = 10_000;
 const MAX_MEMBERS_READ = 10_000;
+const MAX_LINKS_READ = 1_000;
 
 interface HouseholdRow {
   id: string;
@@ -1295,6 +1315,113 @@ async function cmdConnectorKey(base: Context, args: string[], opts: Options): Pr
     return 0;
   }
   throw new UsageError("connector-key takes list or revoke <address>");
+}
+
+const LINK_STATUSES = new Set(["active", "expired", "used-up", "revoked"]);
+
+/** A link address from the server, for printing: an http(s) address with a /join/ path, or null. */
+function shownLink(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const ok = url.protocol === "https:" || url.protocol === "http:";
+  return ok && url.pathname.startsWith("/join/") ? value : null;
+}
+
+const NO_SITE_ADDRESS =
+  'The app\'s address (APP_URL) is not set on the server, so there is no address to put in a link. Nothing was made. Set it (docs/self-hosting.md shows how: echo "https://<your-address>" | npx wrangler secret put APP_URL --name <worker-name>), then run link create again.';
+
+async function cmdLink(ctx: Context, args: string[], opts: Options): Promise<number> {
+  const [sub, ...rest] = args;
+  if (sub === "create") {
+    if (rest.length > 0) throw new UsageError("link create takes no arguments");
+    // Not retried: a repeated request would make a second link.
+    const reply = await ctx.client().post("/api/admin/link/create", {}, 0);
+    if (reply.status === 409 && reply.body.error === "no_site_address") {
+      throw new ToolError(NO_SITE_ADDRESS);
+    }
+    if (reply.status !== 200) throw new ToolError(failure(reply));
+    const { url, expiresAt, maxUses } = reply.body;
+    const link = shownLink(url);
+    const expires = shownDate(expiresAt);
+    if (link === null || expires === null || !isCount(maxUses)) {
+      throw new ToolError("unexpected answer to a link create request");
+    }
+    ctx.say(
+      `Invite link: ${link}`,
+      `It stops working on ${expires} and can start up to ${maxUses} households.`,
+      "This is the only time the link is shown: it cannot be shown again, so copy it now (make another if it is lost).",
+    );
+    return 0;
+  }
+  if (sub === "list") {
+    if (rest.length > 0) throw new UsageError("link list takes no arguments");
+    const reply = await ctx.client().post("/api/admin/links", {});
+    if (reply.status !== 200) throw new ToolError(failure(reply));
+    const { links } = reply.body;
+    const bad = () => new ToolError("unexpected answer to a link list request");
+    if (!Array.isArray(links) || links.length > MAX_LINKS_READ) throw bad();
+    if (links.length === 0) {
+      ctx.say("No invite links.");
+      return 0;
+    }
+    const lines = ["id  made  expires  used  status"];
+    for (const entry of links as unknown[]) {
+      const row = (typeof entry === "object" && entry !== null ? entry : {}) as Json;
+      const made = shownDate(row.createdAt);
+      const expires = shownDate(row.expiresAt);
+      if (
+        typeof row.id !== "string" ||
+        !ID_PATTERN.test(row.id) ||
+        made === null ||
+        expires === null ||
+        !isCount(row.uses) ||
+        !isCount(row.maxUses) ||
+        typeof row.status !== "string" ||
+        !LINK_STATUSES.has(row.status)
+      ) {
+        throw bad();
+      }
+      lines.push(`${row.id}  ${made}  ${expires}  ${row.uses} of ${row.maxUses}  ${row.status}`);
+    }
+    ctx.say(...lines);
+    return 0;
+  }
+  if (sub === "revoke") {
+    const [id, ...extra] = rest;
+    if (id === undefined || extra.length > 0 || !ID_PATTERN.test(id)) {
+      throw new UsageError(
+        "link revoke takes one link id, as listed by link list: link revoke <id> --yes",
+      );
+    }
+    if (opts.yes !== true) {
+      throw new UsageError(
+        "link revoke stops anyone new from using that link; households already made from it stay. Nothing was sent. Run it again with --yes to go ahead.",
+      );
+    }
+    const reply = await ctx.client().post("/api/admin/link/revoke", { id }, 0);
+    if (reply.status === 404 && reply.body.error === "not_found") {
+      ctx.say(
+        "There is no invite link with that id (run link list to see the ids), or this server is older than this tool and has no invite links. Nothing was changed.",
+      );
+      return 1;
+    }
+    if (reply.status !== 200) throw new ToolError(failure(reply));
+    if (typeof reply.body.revoked !== "boolean") {
+      throw new ToolError("unexpected answer to a link revoke request");
+    }
+    ctx.say(
+      reply.body.revoked
+        ? "Link revoked. Nobody new can use it; households already made from it stay."
+        : "That link was already revoked. Nothing was changed.",
+    );
+    return 0;
+  }
+  throw new UsageError("link takes create, list or revoke <id> --yes");
 }
 
 async function cmdHouseholds(ctx: Context, args: string[]): Promise<number> {
@@ -2175,6 +2302,8 @@ export async function main(
         return await cmdEndSessions(ctx, args);
       case "sign-in-code":
         return await cmdSignInCode(ctx, args);
+      case "link":
+        return await cmdLink(ctx, args, opts);
       case "connector-key":
         return await cmdConnectorKey(ctx, args, opts);
       default:
