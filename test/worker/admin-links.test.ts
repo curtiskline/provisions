@@ -210,6 +210,34 @@ describe("GET /admin/links", () => {
     expect(text).toContain("No invite links yet.");
   });
 
+  test("the wording: known addresses get no household, the allow-list line only when a list is set, uses and the 7-day wait", async () => {
+    const without = (await get("/admin/links")).text;
+    expect(without).toContain(
+      "Someone who already has an account or a waiting invitation is not given a new household: they just sign in.",
+    );
+    expect(without).not.toContain("allow-list");
+    expect(without).toContain(
+      "A use is taken when someone submits an address that gets a household",
+    );
+    expect(without).toContain("The invitation made this way waits 7 days.");
+    expect(without).toContain("cancel the waiting invitation from that household");
+    const withList = (await get("/admin/links", { settings: { ALLOWED_EMAILS: "a@example.com" } }))
+      .text;
+    expect(withList).toContain("Addresses that are not on the allow-list cannot use the link.");
+    const confirmText = (
+      await post("/admin/links/new", {}, { settings: { ALLOWED_EMAILS: "a@example.com" } })
+    ).text;
+    expect(confirmText).toContain("they just sign in.");
+    expect(confirmText).toContain("not on the allow-list cannot use the link");
+    expect((await post("/admin/links/new", {})).text).not.toContain("allow-list");
+  });
+
+  test("when 100 links are shown a note says only the newest are", async () => {
+    expect((await get("/admin/links")).text).not.toContain("Only the newest");
+    for (let i = 0; i < 100; i++) await makeLink(db, Date.now() - i);
+    expect((await get("/admin/links")).text).toContain("Only the newest 100 links are shown.");
+  });
+
   test("the table: created, expires, used as N of 10, status, and a revoke button only for active links", async () => {
     const active = await makeLink(db);
     const used = await makeLink(db);

@@ -121,23 +121,45 @@ export async function releaseUse(db: D1Database, linkId: string): Promise<void> 
     .run();
 }
 
-/** Every link, newest first, with its status at `now`. Never a token or a hash. */
+const toRow = (r: StoredLink, now: number): LinkRow => ({
+  id: r.id,
+  createdAt: r.created_at,
+  expiresAt: r.expires_at,
+  maxUses: r.max_uses,
+  uses: r.uses,
+  revokedAt: r.revoked_at,
+  status: statusOf(r, now),
+});
+
+/** The most links `listLinks` returns (the newest). */
+export const LINK_LIST_LIMIT = 100;
+
+/** The newest LINK_LIST_LIMIT links, newest first, with their status at `now`. Never a token or a hash. */
 export async function listLinks(db: D1Database, now: number = Date.now()): Promise<LinkRow[]> {
   const { results } = await db
     .prepare(
       `SELECT "id", "created_at", "expires_at", "max_uses", "uses", "revoked_at" FROM "invite_link"
-       ORDER BY "created_at" DESC, "id"`,
+       ORDER BY "created_at" DESC, "id" LIMIT ?1`,
     )
+    .bind(LINK_LIST_LIMIT)
     .all<StoredLink>();
-  return results.map((r) => ({
-    id: r.id,
-    createdAt: r.created_at,
-    expiresAt: r.expires_at,
-    maxUses: r.max_uses,
-    uses: r.uses,
-    revokedAt: r.revoked_at,
-    status: statusOf(r, now),
-  }));
+  return results.map((r) => toRow(r, now));
+}
+
+/** One link by id, with its status at `now`, or null when there is none. Never a token or a hash. */
+export async function getLink(
+  db: D1Database,
+  id: string,
+  now: number = Date.now(),
+): Promise<LinkRow | null> {
+  const row = await db
+    .prepare(
+      `SELECT "id", "created_at", "expires_at", "max_uses", "uses", "revoked_at" FROM "invite_link"
+       WHERE "id" = ?1`,
+    )
+    .bind(id)
+    .first<StoredLink>();
+  return row === null ? null : toRow(row, now);
 }
 
 /**

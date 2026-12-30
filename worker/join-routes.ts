@@ -19,9 +19,13 @@
 // owner invitation made here is what makes that person the household's owner. No email is sent from
 // here (they ask for their own code next), and the allowance of sign-in codes is not reset.
 //
-// Logging: one line for each request that got as far as the address check: { event: "join_link",
-// counts: { created } } and the household's id when one was made. Never the address, the name or the
-// token. Every answer carries Cache-Control: no-store.
+// Knowingly not hidden: the status and body of the made and not-made answers are identical, but
+// their timing is not (making a household takes longer), and a link holder could measure it. This is
+// accepted because every probe of an unknown address spends one of the link's uses.
+//
+// Logging: one flat line (like the `admin` and `household.*` lines) for each request that got as far
+// as the address check: { event: "join_link", created: 0 | 1 } and `household` (the id) when one was
+// made. Never the address, the name or the token. Every answer carries Cache-Control: no-store.
 
 import type { Context } from "hono";
 import {
@@ -70,10 +74,22 @@ const logJoin = (created: number, household?: string) =>
   console.log(
     JSON.stringify({
       event: "join_link",
-      counts: { created },
+      created,
       ...(household === undefined ? {} : { household }),
     }),
   );
+
+/**
+ * Gives a use back without ever throwing: a failing release must not change the answer or skip the
+ * log line (the use then stays taken, the safe side).
+ */
+async function giveBack(db: D1Database, linkId: string): Promise<void> {
+  try {
+    await releaseUse(db, linkId);
+  } catch {
+    // Nothing more can be done here; the caller still answers and logs.
+  }
+}
 
 export async function handleJoinCheck(c: Context<AppEnv>): Promise<Response> {
   const body = await readBody(c);
@@ -127,7 +143,7 @@ export async function handleJoin(c: Context<AppEnv>): Promise<Response> {
     result = await createHouseholdAction(deps, name, [address], { linkId });
   } catch {
     // Nothing is known about what was written: give the use back and say only that it failed.
-    await releaseUse(env.DB, linkId);
+    await giveBack(env.DB, linkId);
     logJoin(0);
     return answer(c, { error: "internal" }, 500);
   }
@@ -137,7 +153,7 @@ export async function handleJoin(c: Context<AppEnv>): Promise<Response> {
   }
   // A household that could not be taken back may still exist, so its use stays taken; every other
   // refusal left nothing behind and gives the use back.
-  if (result.error !== "rollback_failed") await releaseUse(env.DB, linkId);
+  if (result.error !== "rollback_failed") await giveBack(env.DB, linkId);
   logJoin(0);
   // Someone else made the address a member or invited it a moment ago: the same answer as step 3.
   if (result.error === "owner_unusable") return done(c);

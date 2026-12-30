@@ -328,8 +328,176 @@ describe("join screen: back from the code step", () => {
     expect(text(m.el)).toContain(ADDRESS);
   });
 
+  it("after the server accepted an address its name is settled: read-only, explained, and not sent again", async () => {
+    const { app, join } = setup();
+    app.auth.sendCode.mockResolvedValueOnce("rate-limited");
+    const m = await screen(app);
+    await fill(m);
+    await send(m);
+    const nameField = field(m, "household-name");
+    expect(nameField.readOnly).toBe(true);
+    expect(nameField.getAttribute("aria-readonly")).toBe("true");
+    expect(nameField.value).toBe(HOME);
+    const help = m.el.querySelector(`#${nameField.getAttribute("aria-describedby")}`);
+    expect(help?.textContent).toBe("You can change the name later in Settings.");
+    // A typing attempt changes nothing, and a resubmit only asks for a code.
+    await type(nameField, "Another name");
+    expect(field(m, "household-name").value).toBe(HOME);
+    await send(m);
+    expect(join.redeemLink).toHaveBeenCalledOnce();
+    expect(app.auth.sendCode).toHaveBeenCalledTimes(2);
+    expect(m.el.querySelector("input[name=code]")).not.toBeNull();
+  });
+
+  it("the same address in other letters is still the settled one", async () => {
+    const { app, join } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    await type(field(m, "email"), "  River@Example.COM ");
+    expect(field(m, "household-name").readOnly).toBe(true);
+    await send(m);
+    expect(join.redeemLink).toHaveBeenCalledOnce();
+  });
+
+  it("a different address makes the name editable from the name shown, and redeems with the new name", async () => {
+    const { app, join } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    await type(field(m, "email"), OTHER);
+    const nameField = field(m, "household-name");
+    expect(nameField.readOnly).toBe(false);
+    expect(nameField.hasAttribute("aria-readonly")).toBe(false);
+    expect(nameField.value).toBe(HOME);
+    expect(text(m.el)).not.toContain(JOIN_MESSAGES.nameSettled);
+    await type(nameField, "The Lopez family");
+    await send(m);
+    expect(join.redeemLink).toHaveBeenLastCalledWith(LINK_PART, OTHER, "The Lopez family");
+    // And now that address is the settled one, with its own name.
+    await click(button(m.el, "Use a different address"));
+    expect(field(m, "household-name").value).toBe("The Lopez family");
+    expect(field(m, "household-name").readOnly).toBe(true);
+  });
+
+  it("going back to the first address shows its settled name again", async () => {
+    const { app } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    await type(field(m, "email"), OTHER);
+    await type(field(m, "household-name"), "Scratch name");
+    await type(field(m, "email"), ADDRESS);
+    expect(field(m, "household-name").readOnly).toBe(true);
+    expect(field(m, "household-name").value).toBe(HOME);
+  });
+
+  it("the form before any success has an editable name and no helper sentence", async () => {
+    const { app } = setup();
+    const m = await screen(app);
+    await fill(m);
+    expect(field(m, "household-name").readOnly).toBe(false);
+    expect(text(m.el)).not.toContain(JOIN_MESSAGES.nameSettled);
+  });
+
   // The sign-in screen without the prop is unchanged: the existing test "'Use a different address'
   // clears the record and returns to the address step" in sign-in.test.tsx covers it.
+});
+
+describe("join screen: a reload on the code step", () => {
+  const PENDING_KEY = "provisions.sign-in";
+
+  function savePending(app: TestApp, email = ADDRESS, ageMs = 1000) {
+    app.storage.setItem(
+      PENDING_KEY,
+      JSON.stringify({ email, step: "code", at: app.services.now() - ageMs }),
+    );
+  }
+
+  it("starts on the code step for the saved address without asking for another code", async () => {
+    const { app, join } = setup();
+    savePending(app);
+    const m = await screen(app);
+    expect(m.el.querySelector("input[name=code]")).not.toBeNull();
+    expect(text(m.el)).toContain(ADDRESS);
+    expect(m.el.querySelector("input[name=household-name]")).toBeNull();
+    expect(app.auth.sendCode).not.toHaveBeenCalled();
+    expect(join.redeemLink).not.toHaveBeenCalled();
+    // The link is still checked, once, in the background.
+    expect(join.checkLink).toHaveBeenCalledExactlyOnceWith(LINK_PART);
+  });
+
+  it("stays on the code step even when the link no longer works", async () => {
+    const { app } = setup({ check: { kind: "invalid" } });
+    savePending(app);
+    const m = await screen(app);
+    expect(m.el.querySelector("input[name=code]")).not.toBeNull();
+    expect(text(m.el)).not.toContain(JOIN_MESSAGES.deadEnd);
+  });
+
+  it("'Use a different address' then shows what the link check decided", async () => {
+    const dead = setup({ check: { kind: "invalid" } });
+    savePending(dead.app);
+    const m = await screen(dead.app);
+    await click(button(m.el, "Use a different address"));
+    expect(m.el.querySelector("h1")?.textContent).toBe(JOIN_MESSAGES.deadEnd);
+
+    const live = setup();
+    savePending(live.app);
+    const m2 = await screen(live.app);
+    await click(button(m2.el, "Use a different address"));
+    expect(text(m2.el)).toContain(JOIN_MESSAGES.heading);
+    expect(field(m2, "email").value).toBe("");
+    expect(field(m2, "household-name").readOnly).toBe(false);
+    expect(live.app.storage.data.has(PENDING_KEY)).toBe(false);
+  });
+
+  it("a check still out when 'Use a different address' is pressed settles into the form", async () => {
+    const { app, join } = setup();
+    let release: (value: CheckLinkResult) => void = () => undefined;
+    join.checkLink.mockReturnValue(new Promise<CheckLinkResult>((r) => (release = r)));
+    savePending(app);
+    const m = await screen(app);
+    await click(button(m.el, "Use a different address"));
+    expect(text(m.el)).toContain("Loading");
+    release({ kind: "valid" });
+    await settle();
+    expect(text(m.el)).toContain(JOIN_MESSAGES.heading);
+    expect(join.checkLink).toHaveBeenCalledOnce();
+  });
+
+  it("an expired or unreadable record starts at the form", async () => {
+    const old = setup();
+    savePending(old.app, ADDRESS, 16 * 60_000);
+    const m = await screen(old.app);
+    expect(text(m.el)).toContain(JOIN_MESSAGES.heading);
+    const junk = setup();
+    junk.app.storage.setItem(PENDING_KEY, "{not json");
+    const m2 = await screen(junk.app);
+    expect(text(m2.el)).toContain(JOIN_MESSAGES.heading);
+  });
+
+  it("the link's token is in no page text, storage key or value, nor the pending record", async () => {
+    const { app } = setup();
+    const m = await screen(app);
+    await fill(m);
+    await send(m);
+    expect(m.el.innerHTML).not.toContain(LINK_PART);
+    for (const [key, value] of app.storage.data) {
+      expect(key).not.toContain(LINK_PART);
+      expect(value).not.toContain(LINK_PART);
+    }
+    expect(JSON.parse(app.storage.data.get(PENDING_KEY) ?? "{}")).toEqual({
+      email: ADDRESS,
+      step: "code",
+      at: expect.any(Number),
+    });
+    // The settled (read-only) form and a reloaded code step show it nowhere either.
+    await click(button(m.el, "Use a different address"));
+    expect(m.el.innerHTML).not.toContain(LINK_PART);
+    const reloaded = setup();
+    savePending(reloaded.app);
+    const m2 = await screen(reloaded.app);
+    expect(m2.el.innerHTML).not.toContain(LINK_PART);
+    expect(sessionStorage.length + localStorage.length).toBe(0);
+  });
 });
 
 describe("routing", () => {

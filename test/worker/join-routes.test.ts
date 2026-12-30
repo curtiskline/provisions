@@ -43,6 +43,29 @@ const joinLogs = () =>
     .filter((l) => l.includes('"join_link"'))
     .map((l) => JSON.parse(l) as Record<string, unknown>);
 
+/** A DB whose `prepare` hides or breaks the statements the matcher picks; everything else is real. */
+function proxyDb(hide: (sql: string) => "empty" | "throw" | null) {
+  return new Proxy(db, {
+    get(target, key) {
+      if (key === "prepare") {
+        return (sql: string) => {
+          const action = hide(sql);
+          if (action === "throw") throw new Error("forced failure");
+          return action === "empty"
+            ? { bind: () => ({ first: async () => null }) }
+            : target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+const RELEASE_SQL = '"uses" = "uses" - 1';
+const BROKEN_HOUSEHOLD = {
+  getByName: () => ({ adminInit: async () => ({ ok: false, error: "internal" }) }),
+};
+
 const check = (token: unknown, settings: Record<string, unknown> = NO_LIST) =>
   call("/api/join/check", { body: { token }, env: settings });
 const join = (body: unknown, settings: Record<string, unknown> = NO_LIST) =>
@@ -287,7 +310,7 @@ describe("POST /api/join: addresses that must make nothing", () => {
     expect(await households()).toBe(before.households);
     expect(await count('SELECT COUNT(*) AS n FROM "invite"')).toBe(before.invites);
     expect(plunk.calls).toEqual([]);
-    expect(joinLogs().at(-1)).toEqual({ event: "join_link", counts: { created: 0 } });
+    expect(joinLogs().at(-1)).toEqual({ event: "join_link", created: 0 });
   }
 
   test("an address the allow-list does not permit", async () => {
@@ -385,9 +408,7 @@ describe("POST /api/join: the uses of a link", () => {
     expect(await count('SELECT COUNT(*) AS n FROM "invite" WHERE "link_id" = ?1', link.id)).toBe(
       10,
     );
-    expect(joinLogs().filter((l) => (l.counts as { created: number }).created === 1)).toHaveLength(
-      10,
-    );
+    expect(joinLogs().filter((l) => l.created === 1)).toHaveLength(10);
     // The link is used up: the check says so, in the one way it says everything.
     await expectAnswer(await check(link.token), 404, INVALID_LINK);
   });
@@ -432,7 +453,7 @@ describe("POST /api/join: the uses of a link", () => {
     expect(await usesOf(link.id)).toBe(0);
     expect(await households()).toBe(0);
     expect(await invitesOf(PERSON)).toBe(0);
-    expect(joinLogs().at(-1)).toEqual({ event: "join_link", counts: { created: 0 } });
+    expect(joinLogs().at(-1)).toEqual({ event: "join_link", created: 0 });
     // Nothing leaked into the answer or the log, and the next try works.
     expect(logs.join("\n")).not.toContain(PERSON);
     await expectAnswer(await join({ token: link.token, email: PERSON, name: NAME }), 200, OK);
@@ -482,7 +503,113 @@ describe("POST /api/join: the uses of a link", () => {
     expect(await usesOf(link.id)).toBe(0);
     expect(await households()).toBe(1);
     expect(await invitesOf(PERSON)).toBe(1);
-    expect(joinLogs().at(-1)).toEqual({ event: "join_link", counts: { created: 0 } });
+    expect(joinLogs().at(-1)).toEqual({ event: "join_link", created: 0 });
+  });
+});
+
+describe("POST /api/join: a link never cancels a member's invitation, even in a race", () => {
+  test("a member invites the address between the look and the create: nothing is made, the member's invitation survives and still signs the person in", async () => {
+    const owner = "maple-owner@example.com";
+    const hid = (await createHousehold(db, "Maple Family", [owner], "")) as { id: string };
+    await becomeMemberWith(owner, NO_LIST);
+    const user = await db
+      .prepare('SELECT "id" FROM "user" WHERE "email" = ?1')
+      .bind(owner)
+      .first<{ id: string }>();
+    expect((await inviteAsMember(db, hid.id, PERSON, user?.id ?? "")).outcome).toBe("invited");
+    const link = await makeLink(db);
+    // The route's own look at waiting invitations finds nothing (as if the member invited a moment
+    // after it): the create then meets the member's usable invitation.
+    const blind = proxyDb((sql) =>
+      sql.includes('SELECT 1 AS found FROM "invite"') ? "empty" : null,
+    );
+    const res = await join(
+      { token: link.token, email: PERSON, name: NAME },
+      { ...NO_LIST, DB: blind },
+    );
+    await expectAnswer(res, 200, OK);
+    expect(await usesOf(link.id)).toBe(0);
+    expect(await households()).toBe(1);
+    expect(await invitesOf(PERSON)).toBe(1);
+    expect(
+      await db
+        .prepare(
+          'SELECT "household_id", "cancelled_at", "void", "used_at", "invited_by", "link_id" FROM "invite" WHERE "email" = ?1',
+        )
+        .bind(PERSON)
+        .first(),
+    ).toEqual({
+      household_id: hid.id,
+      cancelled_at: null,
+      void: 0,
+      used_at: null,
+      invited_by: user?.id,
+      link_id: null,
+    });
+    expect(joinLogs().at(-1)).toEqual({ event: "join_link", created: 0 });
+    // The invited person signs in the normal way and joins the member's household.
+    await requestCode(PERSON, { env: NO_LIST });
+    expect((await submitCode(PERSON, plunk.lastCode(), { env: NO_LIST })).status).toBe(200);
+    expect(
+      await db
+        .prepare(
+          'SELECT "household_id", "role" FROM "member" m JOIN "user" u ON u."id" = m."user_id" WHERE u."email" = ?1',
+        )
+        .bind(PERSON)
+        .first(),
+    ).toEqual({ household_id: hid.id, role: "member" });
+  });
+});
+
+describe("POST /api/join: what happens to the use", () => {
+  test("rollback_failed keeps the use taken; internal gives it back", async () => {
+    const link = await makeLink(db);
+    // The household object cannot be made ready and the rows cannot be taken back.
+    const stuck = proxyDb((sql) =>
+      sql.includes('DELETE FROM "household" WHERE') ? "throw" : null,
+    );
+    const res = await join(
+      { token: link.token, email: PERSON, name: NAME },
+      { ...NO_LIST, DB: stuck, HOUSEHOLD: BROKEN_HOUSEHOLD },
+    );
+    await expectAnswer(res, 500, { error: "internal" });
+    expect(await usesOf(link.id)).toBe(1);
+    expect(joinLogs().at(-1)).toEqual({ event: "join_link", created: 0 });
+    // The same failure with a rollback that works gives the use back.
+    const other = await makeLink(db);
+    const again = await join(
+      { token: other.token, email: "second-person@example.com", name: NAME },
+      { ...NO_LIST, HOUSEHOLD: BROKEN_HOUSEHOLD },
+    );
+    await expectAnswer(again, 500, { error: "internal" });
+    expect(await usesOf(other.id)).toBe(0);
+  });
+
+  test("a release that throws still gives the fixed 500 answer and writes the log line", async () => {
+    const link = await makeLink(db);
+    const failing = proxyDb((sql) => (sql.includes(RELEASE_SQL) ? "throw" : null));
+    const res = await join(
+      { token: link.token, email: PERSON, name: NAME },
+      { ...NO_LIST, DB: failing, HOUSEHOLD: BROKEN_HOUSEHOLD },
+    );
+    await expectAnswer(res, 500, { error: "internal" });
+    expect(joinLogs()).toEqual([{ event: "join_link", created: 0 }]);
+    expect(await usesOf(link.id)).toBe(1);
+  });
+
+  test("a release that throws after a refused owner still answers 200 ok and logs", async () => {
+    const link = await makeLink(db);
+    await createHousehold(db, "Maple Family", [PERSON], "");
+    const failing = proxyDb((sql) => {
+      if (sql.includes('SELECT 1 AS found FROM "invite"')) return "empty";
+      return sql.includes(RELEASE_SQL) ? "throw" : null;
+    });
+    const res = await join(
+      { token: link.token, email: PERSON, name: NAME },
+      { ...NO_LIST, DB: failing },
+    );
+    await expectAnswer(res, 200, OK);
+    expect(joinLogs()).toEqual([{ event: "join_link", created: 0 }]);
   });
 });
 
@@ -496,8 +623,8 @@ describe("POST /api/join: logs", () => {
     const lines = joinLogs();
     const hid = (await db.prepare('SELECT "id" FROM "household"').first<{ id: string }>())?.id;
     expect(lines).toEqual([
-      { event: "join_link", counts: { created: 1 }, household: hid },
-      { event: "join_link", counts: { created: 0 } },
+      { event: "join_link", created: 1, household: hid },
+      { event: "join_link", created: 0 },
     ]);
     const everything = logs.join("\n");
     for (const secret of [PERSON, NAME, "Willow", link.token, await hashKey(link.token)]) {

@@ -41,7 +41,7 @@ import {
   resetCodeAllowance,
   rollBackNewHousehold,
 } from "./households.ts";
-import { type LinkRow, listLinks, makeLink, revokeLink } from "./invite-links.ts";
+import { getLink, type LinkRow, listLinks, makeLink, revokeLink } from "./invite-links.ts";
 import { authConfigured, authForEnv } from "./session.ts";
 
 /**
@@ -158,8 +158,8 @@ export async function createHouseholdAction(
   if (!emails.every((e) => typeof e === "string" && e.length <= MAX_ADDRESS_LENGTH)) {
     return { ok: false, error: "invalid_address" };
   }
-  // Decided before anything is written: createHousehold cancels member-made invitations for every
-  // address in the batch, and a rollback cannot put them back. (The check after it stays as a
+  // Decided before anything is written: createHousehold (when not through a link) cancels
+  // member-made invitations for every address in the batch, and a rollback cannot put them back. (The check after it stays as a
   // backstop for a race.)
   if (!(await canOwnNewHousehold(env.DB, emails[0] as string))) {
     return {
@@ -534,10 +534,21 @@ export async function createLinkAction(deps: ActionDeps): Promise<CreateLinkResu
 
 export type ListLinksResult = { ok: true; links: LinkRow[]; log: ActionLog };
 
-/** Every link, newest first, with its status. Never a token or a hash: the database holds neither. */
+/** The newest links (at most LINK_LIST_LIMIT), newest first, with their status. Never a token or a hash: the database holds neither. */
 export async function listLinksAction(deps: ActionDeps): Promise<ListLinksResult> {
   const links = await listLinks(deps.env.DB);
   return { ok: true, links, log: { counts: { links: links.length } } };
+}
+
+/** One link by id (null when none, or when the id is not a plausible one). Never a token or a hash. */
+export async function getLinkAction(
+  deps: ActionDeps,
+  rawId: unknown,
+): Promise<{ link: LinkRow | null }> {
+  if (typeof rawId !== "string" || rawId === "" || rawId.length > MAX_LINK_ID_LENGTH) {
+    return { link: null };
+  }
+  return { link: await getLink(deps.env.DB, rawId) };
 }
 
 export type RevokeLinkResult =

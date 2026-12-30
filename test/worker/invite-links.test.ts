@@ -9,15 +9,18 @@ import {
   type ActionDeps,
   createHouseholdAction,
   createLinkAction,
+  getLinkAction,
   listLinksAction,
   revokeLinkAction,
 } from "../../worker/admin-actions.ts";
 import { hashKey } from "../../worker/connector-keys.ts";
-import { operatorInvitesSince } from "../../worker/households.ts";
+import { createHousehold, operatorInvitesSince } from "../../worker/households.ts";
 import {
   claimUse,
   countActiveLinks,
   findUsableLink,
+  getLink,
+  LINK_LIST_LIMIT,
   LINK_MAX_USES,
   LINK_TTL_MS,
   listLinks,
@@ -331,5 +334,118 @@ describe("createHouseholdAction through a link", () => {
     expect(r).toMatchObject({ ok: false, error: "invalid_name" });
     expect((await one('SELECT COUNT(*) AS n FROM "invite"'))?.n).toBe(0);
     expect((await one('SELECT COUNT(*) AS n FROM "household"'))?.n).toBe(0);
+  });
+});
+
+describe("one link and the cap on the list", () => {
+  test("getLink returns the one link with its status, or null; getLinkAction rejects bad ids without a read", async () => {
+    const made = await makeLink(db, NOW);
+    await makeLink(db, NOW + 1);
+    expect(await getLink(db, made.id, NOW)).toEqual({
+      id: made.id,
+      createdAt: NOW,
+      expiresAt: NOW + LINK_TTL_MS,
+      maxUses: 10,
+      uses: 0,
+      revokedAt: null,
+      status: "active",
+    });
+    expect((await getLink(db, made.id, NOW + LINK_TTL_MS))?.status).toBe("expired");
+    expect(await getLink(db, "no-such-link", NOW)).toBeNull();
+    expect(JSON.stringify(await getLink(db, made.id, NOW))).not.toMatch(/token|hash/i);
+    expect((await getLinkAction(depsWith(), made.id)).link?.id).toBe(made.id);
+    for (const bad of [undefined, 5, "", "x".repeat(65), "no-such-link"]) {
+      expect(await getLinkAction(depsWith(), bad), String(bad)).toEqual({ link: null });
+    }
+  });
+
+  test("the list holds the newest 100 links only", async () => {
+    for (let i = 0; i < LINK_LIST_LIMIT + 3; i++) await makeLink(db, NOW + i);
+    const listed = await listLinks(db, NOW);
+    expect(listed).toHaveLength(LINK_LIST_LIMIT);
+    expect(listed[0]?.createdAt).toBe(NOW + LINK_LIST_LIMIT + 2);
+    expect(listed.at(-1)?.createdAt).toBe(NOW + 3);
+    expect((await listLinksAction(depsWith())).log).toEqual({
+      counts: { links: LINK_LIST_LIMIT },
+    });
+  });
+});
+
+describe("createHousehold with and without a link id, for an address a member invited", () => {
+  const PERSON = "willow-person@example.com";
+  async function memberInvite() {
+    await db
+      .prepare('INSERT INTO "household" ("id", "name", "created_at") VALUES (?1, ?2, ?3)')
+      .bind("household-of-maple", "Maple Family", NOW)
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO "invite" ("id", "email", "household_id", "role", "invited_by", "created_at", "expires_at", "used_at", "cancelled_at", "void")
+         VALUES ('member-made-invite', ?1, 'household-of-maple', 'member', 'some-member', ?2, ?3, NULL, NULL, 0)`,
+      )
+      .bind(PERSON, Date.now(), Date.now() + 1000 * 60 * 60)
+      .run();
+  }
+  const memberRow = () =>
+    one('SELECT "cancelled_at", "void" FROM "invite" WHERE "id" = \'member-made-invite\'');
+
+  test("through a link the member's invitation is left alone and the new row comes out void", async () => {
+    await memberInvite();
+    const link = await makeLink(db);
+    const r = await createHousehold(db, "Willow Family", [PERSON], "", Date.now(), link.id);
+    expect(r).toMatchObject({ outcome: "created", toEmail: [], voided: [PERSON] });
+    expect(await memberRow()).toEqual({ cancelled_at: null, void: 0 });
+    expect(
+      await one(
+        'SELECT "void", "link_id" FROM "invite" WHERE "household_id" = ?1',
+        (r as { id: string }).id,
+      ),
+    ).toEqual({ void: 1, link_id: link.id });
+  });
+
+  test("the operator's own path (no link id) still cancels it, as before", async () => {
+    await memberInvite();
+    const r = await createHousehold(db, "Willow Family", [PERSON], "");
+    expect(r).toMatchObject({ outcome: "created", toEmail: [PERSON], voided: [] });
+    expect((await memberRow())?.cancelled_at).not.toBeNull();
+  });
+});
+
+describe("migration 0005 on a database that already has invitations", () => {
+  test("old rows have a NULL link_id and are still counted by operatorInvitesSince", async () => {
+    const migrations = (
+      env as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }
+    ).TEST_MIGRATIONS;
+    const alter = migrations
+      .find((m) => m.name === "0005_invite_links.sql")
+      ?.queries.map((q) => q.replace(/--.*$/gm, "").trim())
+      .filter((q) => /^alter table/i.test(q));
+    expect(alter).toHaveLength(1);
+    // The suite applies every migration up front, so the state before 0005 is made by taking the
+    // column off again, then the migration's own ALTER statement is run.
+    await db.prepare('ALTER TABLE "invite" DROP COLUMN "link_id"').run();
+    try {
+      await db
+        .prepare(
+          `INSERT INTO "invite" ("id", "email", "household_id", "role", "invited_by", "created_at", "expires_at", "used_at", "cancelled_at", "void")
+           VALUES ('old-operator-row', 'old-one@example.com', 'any-household', 'owner', NULL, ?1, NULL, NULL, NULL, 0),
+                  ('old-member-row', 'old-two@example.com', 'any-household', 'member', 'some-member', ?1, NULL, NULL, NULL, 0)`,
+        )
+        .bind(NOW)
+        .run();
+      await db.prepare(alter?.[0] as string).run();
+      const rows = await db.prepare('SELECT "id", "link_id" FROM "invite" ORDER BY "id"').all();
+      expect(rows.results).toEqual([
+        { id: "old-member-row", link_id: null },
+        { id: "old-operator-row", link_id: null },
+      ]);
+      // Only the operator's old row counts (member-made rows never did).
+      expect(await operatorInvitesSince(db, NOW - 1)).toBe(1);
+    } finally {
+      const has = await db
+        .prepare("SELECT 1 AS found FROM pragma_table_info('invite') WHERE name = 'link_id'")
+        .first();
+      if (has === null) await db.prepare('ALTER TABLE "invite" ADD COLUMN "link_id" text').run();
+    }
   });
 });

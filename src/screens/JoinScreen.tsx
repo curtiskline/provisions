@@ -2,7 +2,7 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import { isInvitableAddress, normalizeAddress } from "../../shared/household-rules.ts";
 import { useServices } from "../app-context.tsx";
 import type { RedeemLinkResult } from "../auth/join.ts";
-import { savePendingSignIn } from "../auth/pending.ts";
+import { loadPendingSignIn, savePendingSignIn } from "../auth/pending.ts";
 import { checkHouseholdName, NAME_REFUSED } from "../components/householdForms.ts";
 import { APP_NAME } from "../config.ts";
 import { Button } from "../ui/Button.tsx";
@@ -20,6 +20,9 @@ export const JOIN_MESSAGES = {
   heading: "Start your household",
   intro: `${APP_NAME} is a shared shopping list. We'll email you a code to sign in. You'll be the owner of your household and can invite the people you shop with.`,
   noName: "Enter a name for your household.",
+  // True because the owner can rename the household in Settings (Household), and whoever joins
+  // through a link is the owner of the household it makes.
+  nameSettled: "You can change the name later in Settings.",
 } as const;
 
 type Check = "checking" | "valid" | "invalid" | "offline" | "problem";
@@ -54,10 +57,16 @@ export function JoinScreen({
   const [nameError, setNameError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [codeStep, setCodeStep] = useState(false);
+  // A reload on the code step comes back to it: the saved record says a code was asked for.
+  const [codeStep, setCodeStep] = useState(() => loadPendingSignIn(storage, now()) !== null);
   const inFlight = useRef(false);
-  /** The address and name the server has already accepted, so a retry only asks for the code. */
-  const accepted = useRef<{ email: string; name: string } | null>(null);
+  const nameHelpId = `${formId}-name-help`;
+  /**
+   * The address and name the server has accepted. The server makes nothing a second time for the
+   * same address, so for that address the name is settled and a retry only asks for the code.
+   */
+  const [accepted, setAccepted] = useState<{ email: string; name: string } | null>(null);
+  const nameSettled = accepted !== null && normalizeAddress(address) === accepted.email;
   const heading = useRef<HTMLHeadingElement>(null);
 
   const runCheck = useCallback(async () => {
@@ -93,14 +102,14 @@ export function JoinScreen({
     inFlight.current = true;
     setBusy(true);
     try {
-      const done = accepted.current;
-      if (done === null || done.email !== email || done.name !== checkedName.name) {
+      if (accepted === null || accepted.email !== email) {
         const result = await join.redeemLink(token, email, checkedName.name);
         if (result.kind === "invalid-link") return setCheck("invalid");
         if (result.kind === "invalid-address") return setAddressError(MESSAGES.badAddress);
         if (result.kind === "invalid-name") return setNameError(NAME_REFUSED);
         if (result.kind !== "ok") return setFormError(retryMessage(result.kind));
-        accepted.current = { email, name: checkedName.name };
+        setAccepted({ email, name: checkedName.name });
+        setName(checkedName.name);
       }
       // The server answers the same whether or not a household was made, so all that can be said
       // is that a code is asked for. The sign-in screen's code step says it in the same words.
@@ -201,7 +210,15 @@ export function JoinScreen({
           spellCheck={false}
           autoFocus
           value={address}
-          onChange={(event) => setAddress(event.target.value)}
+          onChange={(event) => {
+            const typed = event.target.value;
+            setAddress(typed);
+            // Back on the accepted address, its settled name is the one shown.
+            if (accepted !== null && normalizeAddress(typed) === accepted.email) {
+              setName(accepted.name);
+              setNameError(null);
+            }
+          }}
           error={addressError}
         />
         <TextField
@@ -211,9 +228,19 @@ export function JoinScreen({
           placeholder="The Rivera family"
           maxLength={80}
           value={name}
-          onChange={(event) => setName(event.target.value)}
-          error={nameError}
+          onChange={(event) => {
+            if (!nameSettled) setName(event.target.value);
+          }}
+          error={nameSettled ? null : nameError}
+          readOnly={nameSettled}
+          aria-readonly={nameSettled ? true : undefined}
+          {...(nameSettled ? { "aria-describedby": nameHelpId } : {})}
         />
+        {nameSettled ? (
+          <p id={nameHelpId} className="-mt-3 text-muted">
+            {JOIN_MESSAGES.nameSettled}
+          </p>
+        ) : null}
         <p aria-live="polite" className="min-h-[1.5em] text-danger">
           {formError ?? ""}
         </p>

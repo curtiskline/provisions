@@ -369,7 +369,8 @@ export async function deleteHouseholdRows(
  * the first-household marker too, so the next one made is again the first and gets the id
  * `household`. The marker goes only while no household exists. Leaves nothing of it behind. One
  * thing is not restored (accepted): an invitation a MEMBER made for one of the addresses, which
- * `createHousehold` cancelled so the operator's would be the usable one.
+ * `createHousehold` cancelled so the operator's would be the usable one (a household made through an
+ * invite link cancels none, so there is nothing to restore after one of those).
  */
 export async function rollBackNewHousehold(
   db: D1Database,
@@ -845,7 +846,9 @@ const isConstraintError = (error: unknown) =>
  * `household`; otherwise it gets a random id.
  *
  * `linkId` is the invite link the household is made through, or null (the default). It is stored on
- * every invitation row made here (`invite.link_id`) and changes nothing else.
+ * every invitation row made here (`invite.link_id`). It also means a usable invitation a MEMBER made
+ * for an address is never cancelled (the statement above is not run): the new row comes out void
+ * instead, so a link can never take away an invitation somebody is waiting on.
  */
 export async function createHousehold(
   db: D1Database,
@@ -885,9 +888,13 @@ export async function createHousehold(
         now + INVITE_TTL_MS,
         linkId,
       ];
+      statements.push(prepareBound(db, CANCEL_EXPIRED, values));
+      // Through an invite link nothing a member made is cancelled ("the operator's wins" is for the
+      // operator only): if a member invited the address after the route looked, KNOWN_ADDRESS below
+      // makes this row void, and the caller takes the household back with the member's invitation
+      // untouched.
+      if (linkId === null) statements.push(prepareBound(db, CANCEL_MEMBER_MADE, values));
       statements.push(
-        prepareBound(db, CANCEL_EXPIRED, values),
-        prepareBound(db, CANCEL_MEMBER_MADE, values),
         db
           .prepare(
             `INSERT INTO "invite" ("id", "email", "household_id", "role", "invited_by", "created_at",

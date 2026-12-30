@@ -12,7 +12,14 @@
 //
 // Logging: one line per CONFIRMED request, { event: "admin_page", action, ...counts }, from the
 // action's own log descriptor. Never the link, the token or the operator.
-import { createLinkAction, listLinksAction, revokeLinkAction } from "./admin-actions.ts";
+
+import { INVITE_TTL_MS } from "../shared/household-rules.ts";
+import {
+  createLinkAction,
+  getLinkAction,
+  listLinksAction,
+  revokeLinkAction,
+} from "./admin-actions.ts";
 import {
   BAD,
   confirmed,
@@ -37,10 +44,20 @@ import {
   raw,
   table,
 } from "./admin-render.ts";
-import { LINK_MAX_USES, LINK_TTL_MS, type LinkRow } from "./invite-links.ts";
+import { parseAllowList } from "./allowlist.ts";
+import { LINK_LIST_LIMIT, LINK_MAX_USES, LINK_TTL_MS, type LinkRow } from "./invite-links.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DAYS = Math.round(LINK_TTL_MS / DAY_MS);
+const WAIT_DAYS = Math.round(INVITE_TTL_MS / DAY_MS);
+
+/** Whether the allow-list is in force (a non-empty list): only then does it limit who can use a link. */
+const listIsSet = (raw: string | undefined | null) => parseAllowList(raw).size > 0;
+
+/** What a link does to an address that is already known, and what the allow-list does (when set). */
+const WHO_CAN = (allowList: string | undefined | null) =>
+  "Someone who already has an account or a waiting invitation is not given a new household: they just sign in." +
+  (listIsSet(allowList) ? " Addresses that are not on the allow-list cannot use the link." : "");
 
 const STATUS_WORDS: Record<LinkRow["status"], string> = {
   active: "active",
@@ -49,10 +66,17 @@ const STATUS_WORDS: Record<LinkRow["status"], string> = {
   revoked: "revoked",
 };
 
-const RULES =
+const RULES = (allowList: string | undefined | null) => [
   `Each link lasts ${DAYS} days and can start up to ${LINK_MAX_USES} households. ` +
-  "Whoever uses it enters an email address and a household name, and becomes the owner of the " +
-  "household they make. The link is shown once, when you make it: copy it then.";
+    "Whoever uses it enters an email address and a household name, and becomes the owner of the " +
+    "household they make. " +
+    WHO_CAN(allowList),
+  "A use is taken when someone submits an address that gets a household (before they sign in), " +
+    "and is given back if the household cannot be made; an address that already has an account or " +
+    "a waiting invitation uses nothing. " +
+    `The invitation made this way waits ${WAIT_DAYS} days. During that time your own invitation, or a new household, for that same address cannot be used until you cancel the waiting invitation from that household's page.`,
+  "The link is shown once, when you make it: copy it then.",
+];
 
 export const linksPage: AdminHandler = async (ctx) => {
   const { links } = await listLinksAction(depsOf(ctx));
@@ -72,7 +96,7 @@ export const linksPage: AdminHandler = async (ctx) => {
   ]);
   const body =
     "<h1>Invite links</h1>" +
-    paragraphs([RULES]) +
+    paragraphs(RULES(ctx.env.ALLOWED_EMAILS)) +
     postForm("/admin/links/new", [], "Make an invite link", { primary: true }) +
     "<h2>Links</h2>" +
     (rows.length === 0
@@ -88,7 +112,10 @@ export const linksPage: AdminHandler = async (ctx) => {
             { label: "Actions", actions: true },
           ],
           rows,
-        ));
+        )) +
+    (links.length >= LINK_LIST_LIMIT
+      ? `<p>Only the newest ${LINK_LIST_LIMIT} links are shown.</p>`
+      : "");
   return htmlResponse(
     layout({
       env: ctx.env,
@@ -122,6 +149,7 @@ export const newLink: AdminHandler = async (ctx) => {
       lines: [
         `The link will last ${DAYS} days and can start up to ${LINK_MAX_USES} households.`,
         "Whoever uses it becomes the owner of the household they make.",
+        WHO_CAN(ctx.env.ALLOWED_EMAILS),
         "The link is shown once, on the next page. Copy it then: it cannot be shown again.",
       ],
       action: "/admin/links/new",
@@ -149,9 +177,8 @@ export const newLink: AdminHandler = async (ctx) => {
 export const revokeLink: AdminHandler = async (ctx) => {
   const id = ctx.params.id;
   if (id === undefined || !ID_PATTERN.test(id)) return fail(ctx);
-  const { links } = await listLinksAction(depsOf(ctx));
-  const link = links.find((l) => l.id === id);
-  if (link === undefined) return fail(ctx);
+  const { link } = await getLinkAction(depsOf(ctx), id);
+  if (link === null) return fail(ctx);
   const backHref = "/admin/links";
   const made = dayOfMs(link.createdAt);
   if (!confirmed(ctx.form)) {
