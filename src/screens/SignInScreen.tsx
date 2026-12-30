@@ -53,6 +53,7 @@ export function SignInScreen({
   onSignedIn,
   onCancel,
   autoFocusCode = false,
+  onChangeAddress,
 }: {
   /** First use on this phone, with no connection. */
   needsConnection: boolean;
@@ -62,6 +63,8 @@ export function SignInScreen({
   onCancel: () => void;
   /** Put the cursor in the code field when the code step shows (the invite-link screen does). */
   autoFocusCode?: boolean;
+  /** Where "Use a different address" goes instead of this screen's own address step (the invite-link screen's form). */
+  onChangeAddress?: () => void;
 }) {
   const { auth, storage, now, environment } = useServices();
   const formId = useId();
@@ -144,6 +147,7 @@ export function SignInScreen({
 
   function chooseAnotherAddress() {
     clearPendingSignIn(storage);
+    if (onChangeAddress) return onChangeAddress();
     setPending(null);
     setCode("");
     setError(null);

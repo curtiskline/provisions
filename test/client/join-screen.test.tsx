@@ -271,6 +271,67 @@ describe("join screen: on to the code", () => {
   });
 });
 
+describe("join screen: back from the code step", () => {
+  const PENDING_KEY = "provisions.sign-in";
+  const OTHER = "rivera@example.com";
+
+  async function backToForm(m: { el: HTMLElement }) {
+    await fill(m);
+    await send(m);
+    await click(button(m.el, "Use a different address"));
+  }
+
+  it("'Use a different address' returns to the join form with both values kept and the address focused", async () => {
+    const { app } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    expect(text(m.el)).toContain(JOIN_MESSAGES.heading);
+    expect(m.el.querySelector("input[name=code]")).toBeNull();
+    expect(field(m, "email").value).toBe(ADDRESS);
+    expect(field(m, "household-name").value).toBe(HOME);
+    expect(document.activeElement).toBe(field(m, "email"));
+  });
+
+  it("clears the pending sign-in record when going back", async () => {
+    const { app } = setup();
+    const m = await screen(app);
+    await fill(m);
+    await send(m);
+    expect(app.storage.data.has(PENDING_KEY)).toBe(true);
+    await click(button(m.el, "Use a different address"));
+    expect(app.storage.data.has(PENDING_KEY)).toBe(false);
+  });
+
+  it("a corrected address redeems again with the new address and reaches the code step for it", async () => {
+    const { app, join } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    await type(field(m, "email"), OTHER);
+    await send(m);
+    expect(join.redeemLink).toHaveBeenCalledTimes(2);
+    expect(join.redeemLink).toHaveBeenLastCalledWith(LINK_PART, OTHER, HOME);
+    expect(app.auth.sendCode).toHaveBeenLastCalledWith(OTHER);
+    expect(m.el.querySelector("input[name=code]")).not.toBeNull();
+    expect(text(m.el)).toContain(OTHER);
+    expect(text(m.el)).not.toContain(ADDRESS);
+  });
+
+  it("the same address and name again asks for a new code without using the link again", async () => {
+    const { app, join } = setup();
+    const m = await screen(app);
+    await backToForm(m);
+    await send(m);
+    expect(join.redeemLink).toHaveBeenCalledOnce();
+    expect(app.auth.sendCode).toHaveBeenCalledTimes(2);
+    expect(app.auth.sendCode).toHaveBeenLastCalledWith(ADDRESS);
+    expect(m.el.querySelector("input[name=code]")).not.toBeNull();
+    expect(text(m.el)).toContain(ADDRESS);
+  });
+
+  // The sign-in screen without the prop is unchanged: the existing test "'Use a different address'
+  // clears the record and returns to the address step" in sign-in.test.tsx covers it.
+});
+
 describe("routing", () => {
   it("joinLinkFor reads one URL-safe segment, up to the cap, and nothing else", () => {
     expect(joinLinkFor("/join/abc-DEF_123")).toEqual({ token: "abc-DEF_123" });

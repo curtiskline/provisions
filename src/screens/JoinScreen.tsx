@@ -130,6 +130,7 @@ export function JoinScreen({
         needsConnection={false}
         canCancel={false}
         autoFocusCode
+        onChangeAddress={() => setCodeStep(false)}
         onSignedIn={onSignedIn}
         onCancel={onLeave}
       />
