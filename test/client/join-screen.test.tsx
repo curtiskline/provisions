@@ -48,7 +48,7 @@ async function screen(
   const m = await mount(
     <AppProvider services={app.services}>
       <JoinScreen
-        token={props.token === undefined ? TOKEN : props.token}
+        token={props.token === undefined ? LINK_PART : props.token}
         onSignedIn={props.onSignedIn ?? (() => undefined)}
         onLeave={props.onLeave ?? (() => undefined)}
       />
@@ -87,7 +87,7 @@ describe("join screen: the link check", () => {
   it("checks the token it was given, once", async () => {
     const { app, join } = setup();
     await screen(app);
-    expect(join.checkLink).toHaveBeenCalledExactlyOnceWith(TOKEN);
+    expect(join.checkLink).toHaveBeenCalledExactlyOnceWith(LINK_PART);
   });
 
   it("a link that does not work is a dead end with a way to the ordinary sign-in", async () => {
@@ -146,9 +146,9 @@ describe("join screen: the form", () => {
     const { app } = setup();
     const m = await screen(app);
     await fill(m);
-    expect(m.el.innerHTML).not.toContain(TOKEN);
+    expect(m.el.innerHTML).not.toContain(LINK_PART);
     const dead = await screen(setup({ check: { kind: "invalid" } }).app);
-    expect(dead.el.innerHTML).not.toContain(TOKEN);
+    expect(dead.el.innerHTML).not.toContain(LINK_PART);
   });
 
   it("checks the fields before sending anything", async () => {
@@ -233,7 +233,7 @@ describe("join screen: on to the code", () => {
     const m = await screen(app);
     await fill(m, `  River@Example.com `, "  The   Rivera family ");
     await send(m);
-    expect(join.redeemLink).toHaveBeenCalledExactlyOnceWith(TOKEN, ADDRESS, HOME);
+    expect(join.redeemLink).toHaveBeenCalledExactlyOnceWith(LINK_PART, ADDRESS, HOME);
     expect(app.auth.sendCode).toHaveBeenCalledExactlyOnceWith(ADDRESS);
     expect(m.el.querySelector("input[type=email]")).toBeNull();
     expect(m.el.querySelector("input[name=code]")).not.toBeNull();
@@ -241,7 +241,7 @@ describe("join screen: on to the code", () => {
     expect(text(m.el)).toContain(MESSAGES.codeOnItsWay);
     expect(text(m.el)).not.toMatch(/created|was made/i);
     expect(document.activeElement).toBe(m.el.querySelector("input[name=code]"));
-    expect(m.el.innerHTML).not.toContain(TOKEN);
+    expect(m.el.innerHTML).not.toContain(LINK_PART);
   });
 
   it("a code that cannot be sent keeps the form, and a retry does not use the link again", async () => {
@@ -303,18 +303,18 @@ describe("routing", () => {
   }
 
   it("a signed-out visitor at /join/<token> sees the join screen, not the sign-in screen", async () => {
-    history.replaceState(null, "", `/join/${TOKEN}`);
+    history.replaceState(null, "", `/join/${LINK_PART}`);
     const { app, join } = await signedOutApp();
     const m = await renderApp(app);
-    expect(join.checkLink).toHaveBeenCalledWith(TOKEN);
+    expect(join.checkLink).toHaveBeenCalledWith(LINK_PART);
     expect(text(m.el)).toContain(JOIN_MESSAGES.heading);
     expect(text(m.el)).not.toContain("Sign in with your email address");
     // The token stays in the bar until the person is signed in.
-    expect(window.location.pathname).toBe(`/join/${TOKEN}`);
+    expect(window.location.pathname).toBe(`/join/${LINK_PART}`);
   });
 
   it("signing in through the link takes the token out of the address bar and shows the app", async () => {
-    history.replaceState(null, "", `/join/${TOKEN}`);
+    history.replaceState(null, "", `/join/${LINK_PART}`);
     const { app } = await signedOutApp();
     const m = await renderApp(app);
     await fill(m);
@@ -328,7 +328,7 @@ describe("routing", () => {
   });
 
   it("someone already signed in never redeems: the app shows and the address bar is cleaned", async () => {
-    history.replaceState(null, "", `/join/${TOKEN}`);
+    history.replaceState(null, "", `/join/${LINK_PART}`);
     const join = fakeJoin();
     const app = makeApp({ join, store: await seededStore() });
     const m = await renderApp(app);
@@ -350,7 +350,7 @@ describe("routing", () => {
   );
 
   it("'Already have an account? Sign in' shows the ordinary sign-in and cleans the address bar", async () => {
-    history.replaceState(null, "", `/join/${TOKEN}`);
+    history.replaceState(null, "", `/join/${LINK_PART}`);
     const { app } = await signedOutApp();
     const m = await renderApp(app);
     await click(button(m.el, "Already have an account? Sign in"));
