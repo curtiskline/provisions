@@ -27,6 +27,7 @@
 // for example { id: isHouseholdId }. A POST handler gets the parsed form in `ctx.form`.
 import type { MiddlewareHandler } from "hono";
 import type { JWTVerifyGetKey } from "jose";
+import { ADMIN_HEADERS } from "../shared/admin-headers.ts";
 import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_ADMIN_FORM_BYTES } from "../shared/limits.ts";
 import { verifyAccessToken } from "./access.ts";
@@ -38,15 +39,7 @@ import type { Env } from "./env.ts";
 import { type AppEnv, rawPathname } from "./session.ts";
 import { readCapped } from "./sync.ts";
 
-export const ADMIN_HEADERS: Record<string, string> = {
-  "Content-Security-Policy":
-    "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  "Cache-Control": "no-store",
-  "Referrer-Policy": "no-referrer",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Strict-Transport-Security": "max-age=31536000",
-};
+export { ADMIN_HEADERS };
 
 /** What a page handler gets. `operator` is the verified, lower-case address. */
 export type AdminContext = {
