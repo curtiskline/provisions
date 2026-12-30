@@ -53,6 +53,19 @@ export async function signInCodeStatus(email: string): Promise<number> {
   return res.status;
 }
 
+export interface InviteLink {
+  id: string;
+  /** The full `/join/<token>` link. */
+  url: string;
+  expiresAt: number;
+  maxUses: number;
+}
+
+/** Makes an invite link, as the operator does (an empty body: the server picks the limits). */
+export async function createInviteLink(): Promise<InviteLink> {
+  return await adminPost<InviteLink>("link/create", {});
+}
+
 export interface HouseholdSummary {
   id: string;
   name: string;

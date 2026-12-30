@@ -18,6 +18,7 @@ import type {
   RemoveResult,
   RenameResult,
 } from "../../src/auth/household.ts";
+import type { JoinClient } from "../../src/auth/join.ts";
 import type { KeyValue } from "../../src/auth/pending.ts";
 import { LocalStore } from "../../src/data/store.ts";
 import type { ChannelLike, SyncEngine, SyncSnapshot } from "../../src/data/sync.ts";
@@ -310,6 +311,14 @@ export function fakeHousehold(initial?: Partial<HouseholdView>) {
   } & { state: typeof state };
 }
 
+/** The invite-link routes as a test double: valid links, a successful send. */
+export function fakeJoin(): JoinClient & { [K in keyof JoinClient]: ReturnType<typeof vi.fn> } {
+  return {
+    checkLink: vi.fn(async () => ({ kind: "valid" }) as const),
+    redeemLink: vi.fn(async () => ({ kind: "ok" }) as const),
+  };
+}
+
 /** A broadcast bus: a message posted on one channel reaches every other channel of that name. */
 export function channelBus() {
   const channels = new Set<ChannelLike & { id: number }>();
@@ -398,6 +407,7 @@ export interface TestAppOptions {
   calls?: string[];
   auth?: ReturnType<typeof fakeAuth>;
   household?: HouseholdClient;
+  join?: JoinClient;
   bus?: ReturnType<typeof channelBus>;
   environment?: InstallEnvironment;
   online?: boolean;
@@ -464,6 +474,7 @@ export function makeApp(options: TestAppOptions = {}): TestApp {
     install: options.install ?? fakeInstall(),
     auth,
     household: options.household ?? fakeHousehold(),
+    join: options.join ?? fakeJoin(),
     storage,
     now: () => clock.ms,
     environment: () => options.environment ?? DESKTOP,

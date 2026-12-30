@@ -8,6 +8,27 @@ export function routeFor(pathname: string): Route {
   return pathname === "/add" || pathname === "/add/" ? "/add" : "/";
 }
 
+/** The longest invite token the app will look at. */
+export const MAX_JOIN_TOKEN_LENGTH = 128;
+const JOIN_PATH = /^\/join(?:\/|$)/;
+const JOIN_TOKEN = new RegExp(`^/join/([A-Za-z0-9_-]{1,${MAX_JOIN_TOKEN_LENGTH}})/?$`);
+
+/**
+ * An invite link in the address bar: `/join/<token>` (one path segment of URL-safe characters).
+ * Any other path under /join has no token, and is shown as a link that does not work. Null for
+ * every other path. Read once at start-up: the token is kept in memory, not read from the bar again.
+ */
+export function joinLinkFor(pathname: string): { token: string | null } | null {
+  if (!JOIN_PATH.test(pathname)) return null;
+  return { token: JOIN_TOKEN.exec(pathname)?.[1] ?? null };
+}
+
+/** Takes the invite link out of the address bar and the history entry (no new entry, no reload). */
+export function leaveJoinUrl(): void {
+  history.replaceState({ app: true }, "", "/");
+  notify();
+}
+
 const listeners = new Set<() => void>();
 const notify = () => {
   for (const listener of [...listeners]) listener();

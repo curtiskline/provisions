@@ -52,6 +52,7 @@ export function SignInScreen({
   canCancel,
   onSignedIn,
   onCancel,
+  autoFocusCode = false,
 }: {
   /** First use on this phone, with no connection. */
   needsConnection: boolean;
@@ -59,6 +60,8 @@ export function SignInScreen({
   canCancel: boolean;
   onSignedIn: (email: string) => void | Promise<void>;
   onCancel: () => void;
+  /** Put the cursor in the code field when the code step shows (the invite-link screen does). */
+  autoFocusCode?: boolean;
 }) {
   const { auth, storage, now, environment } = useServices();
   const formId = useId();
@@ -218,6 +221,7 @@ export function SignInScreen({
               inputMode="numeric"
               pattern="[0-9]*"
               maxLength={CODE_LENGTH}
+              autoFocus={autoFocusCode}
               value={code}
               onChange={(event) => setCode(event.target.value.replace(/\D/g, ""))}
               error={error}
