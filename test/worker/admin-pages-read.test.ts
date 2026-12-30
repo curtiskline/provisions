@@ -497,7 +497,7 @@ describe("the pager", () => {
     for (const html of [one, two]) {
       for (const [, href] of html.matchAll(/href="([^"]*)"/g)) {
         expect(href, href).toMatch(
-          /^(\/admin\/households\/[A-Za-z0-9_-]+|\/admin\/households\?page=\d+|\/admin\/|\/admin\/admin\.css|\/cdn-cgi\/access\/logout|\/admin\/households)$/,
+          /^(\/admin\/households\/[A-Za-z0-9_-]+|\/admin\/households\?page=\d+|\/admin\/|\/admin\/admin\.css|\/admin\/links|\/cdn-cgi\/access\/logout|\/admin\/households)$/,
         );
       }
     }

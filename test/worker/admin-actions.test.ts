@@ -338,6 +338,21 @@ describe("operatorInvitesSince", () => {
     expect(await operatorInvitesSince(env.DB, start - 1000)).toBe(3);
     expect(await existingHouseholdId(env.DB, id)).toBe(id);
   });
+
+  test("never counts a row made through an invite link, so redemptions cannot use up the admin pages' ceiling", async () => {
+    const id = await newHousehold(); // one operator invitation (the owner's)
+    const start = Date.now() - 1000;
+    // An invitation row with no inviter, made through a link: the shape `createHousehold` writes for one.
+    await env.DB.prepare(
+      `INSERT INTO "invite" ("id","email","household_id","role","invited_by","created_at","expires_at","void","link_id")
+       VALUES ('l1', 'by-link@example.com', ?1, 'owner', NULL, ?2, ?3, 0, 'some-link')`,
+    )
+      .bind(id, Date.now(), Date.now() + 1000)
+      .run();
+    expect(await operatorInvitesSince(env.DB, start)).toBe(1);
+    await inviteAction(depsWith(), id, GUEST);
+    expect(await operatorInvitesSince(env.DB, start)).toBe(2);
+  });
 });
 
 describe("inviteAction: the end date cannot be read", () => {

@@ -27,7 +27,7 @@ import { ensureFirstHousehold } from "./households.ts";
 export const MAX_KEYS_PER_DAY = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function base64url(bytes: Uint8Array): string {
+export function base64url(bytes: Uint8Array): string {
   let text = "";
   for (const byte of bytes) text += String.fromCharCode(byte);
   return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

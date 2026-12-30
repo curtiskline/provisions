@@ -31,7 +31,8 @@ import { isHouseholdId } from "../shared/household-rules.ts";
 import { MAX_ADMIN_FORM_BYTES } from "../shared/limits.ts";
 import { verifyAccessToken } from "./access.ts";
 import { type AdminPagesConfig, adminPagesConfig } from "./admin-config.ts";
-import { createHousehold, householdActions, newHouseholdForm } from "./admin-forms.ts";
+import { createHousehold, householdActions, ID_PATTERN, newHouseholdForm } from "./admin-forms.ts";
+import { linksPage, newLink, revokeLink } from "./admin-links.ts";
 import { householdPage, households, overview, stylesheet } from "./admin-views.ts";
 import type { Env } from "./env.ts";
 import { type AppEnv, rawPathname } from "./session.ts";
@@ -127,6 +128,9 @@ export const ADMIN_PAGES: AdminRoute[] = [
     { id: isHouseholdId },
     householdActions.removeMember,
   ),
+  route("GET", "/admin/links", {}, linksPage),
+  route("POST", "/admin/links/new", {}, newLink),
+  route("POST", "/admin/links/:id/revoke", { id: (v) => ID_PATTERN.test(v) }, revokeLink),
   route("GET", "/admin/admin.css", {}, stylesheet),
 ];
 

@@ -80,6 +80,15 @@
 //                                                         behind and nothing is sent). `outcome` is `void`,
 //                                                         `emailed` or `not-emailed` (with `reason` as above).
 //   /api/admin/households     {}                       -> { households: [{ id, name, createdAt, memberCount }] }
+//   /api/admin/link/create    {}                       -> { ok: true, id, url, expiresAt, maxUses }
+//                                                         | 409 no_site_address (APP_URL is not set: a link is never
+//                                                         built from the request's host). The url holds the token, is
+//                                                         in this answer only and is never logged.
+//   /api/admin/links          {}                       -> { ok: true, links: [{ id, createdAt, expiresAt, maxUses,
+//                                                         uses, revokedAt, status }] } (newest first; `status` is
+//                                                         active, expired, used-up or revoked; never a token)
+//   /api/admin/link/revoke    { id }                   -> { ok: true, revoked } (false: it already was)
+//                                                         | 400 bad_request | 404 not_found
 //   /api/admin/sessions/end   { email }                -> { ok: true }
 //   /api/admin/sign-in-code   { email }                -> { code, expiresInSeconds } | 403 not_listed
 //                                                         (not permitted by the list, or neither a member
@@ -109,12 +118,15 @@ import {
   type CreateHouseholdError,
   cancelInviteAction,
   createHouseholdAction,
+  createLinkAction,
   endSessionsAction,
   inviteAction,
+  listLinksAction,
   MAX_CREATE_ADDRESSES,
   parseAddress,
   removeMemberAction,
   revokeConnectorKeyAction,
+  revokeLinkAction,
 } from "./admin-actions.ts";
 import { listPermits, parseAllowList } from "./allowlist.ts";
 import { CODE_SECONDS, issueSignInCode } from "./auth.ts";
@@ -519,6 +531,34 @@ route("/household/create", "household-create", async (c, body) => {
   logResult("household-create", result);
   if (!result.ok) return c.json({ error: result.error }, CREATE_STATUS[result.error]);
   return c.json({ id: result.id, name: result.name, invitations: result.invitations });
+});
+
+route("/link/create", "link-create", async (c) => {
+  const result = await createLinkAction(depsOf(c));
+  if (!result.ok) return c.json({ error: result.error }, 409);
+  // The line holds a count only: the url carries the token.
+  logResult("link-create", result);
+  return c.json({
+    ok: true,
+    id: result.id,
+    url: result.url,
+    expiresAt: result.expiresAt,
+    maxUses: result.maxUses,
+  });
+});
+
+route("/links", "links", async (c) => {
+  const result = await listLinksAction(depsOf(c));
+  logResult("links", result);
+  return c.json({ ok: true, links: result.links });
+});
+
+route("/link/revoke", "link-revoke", async (c, body) => {
+  const result = await revokeLinkAction(depsOf(c), body.id);
+  if (!result.ok && result.error === "bad_request") return badRequest(c);
+  logResult("link-revoke", result);
+  if (!result.ok) return notFound(c);
+  return c.json({ ok: true, revoked: result.revoked });
 });
 
 scoped("/household/delete", "household-delete", async (c, body, hid) => {

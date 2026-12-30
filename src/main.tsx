@@ -5,6 +5,7 @@ import { App } from "./app.tsx";
 import type { AppServices } from "./app-context.tsx";
 import { createAuthClient } from "./auth/client.ts";
 import { createHouseholdClient } from "./auth/household.ts";
+import { createJoinClient } from "./auth/join.ts";
 import { defaultStorage } from "./auth/pending.ts";
 import { requestPersistence } from "./data/device.ts";
 import { LocalStore } from "./data/store.ts";
@@ -59,6 +60,7 @@ if (root) {
     install: captureInstallPrompt(),
     auth,
     household: createHouseholdClient(),
+    join: createJoinClient(),
     storage,
     now: () => Date.now(),
     environment: currentEnvironment,
